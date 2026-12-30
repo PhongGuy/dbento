@@ -317,6 +317,38 @@ fn a_link_refused_under_a_staged_edit_leaves_the_explorer_on_the_tabs_table(
     }
 }
 
+// The user picks connection `lite` in the explorer while the link loads, and keeps it.
+#[gpui_kit::test]
+fn a_link_given_up_keeps_a_row_picked_meanwhile(cx: &mut TestAppContext) {
+    for way in ["staged", "sorted"] {
+        let o = on_a(cx);
+        let m = o.model(cx);
+        go(cx, &o, |s, w, cx| {
+            link(s, "b", "id = 'x", w, cx);
+            let sidebar = s.sidebar().unwrap().clone();
+            sidebar.update(cx, |s, cx| s.select(0, cx));
+            match way {
+                "staged" => {
+                    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages")
+                }
+                _ => sort(s, true, cx),
+            }
+        });
+        if way == "staged" {
+            wait_real(cx, "the refusal", |cx| {
+                m.read_with(cx, |m, _| m.notice().is_some())
+            });
+        } else {
+            assert_eq!(steps(cx, &o, 1), ("a id = '1'".into(), true, false));
+        }
+        let picked = o.shell.read_with(cx, |s, cx| {
+            let sidebar = s.sidebar().unwrap().read(cx);
+            (sidebar.selected(), sidebar.selected_node())
+        });
+        assert_eq!(picked, (Some(0), None), "{way}");
+    }
+}
+
 #[gpui_kit::test]
 fn a_link_the_tab_gives_up_leaves_no_step(cx: &mut TestAppContext) {
     for way in ["unanswered", "sorted"] {

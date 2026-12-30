@@ -475,6 +475,26 @@ fn parameters_withdrawn_under_the_question_leave_it_up(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_statements_question_withdrawn_under_the_question_leaves_it_up(cx: &mut TestAppContext) {
+    let o = opened(cx, "CREATE TABLE t(x);", "", 0);
+    o.run(cx, "DELETE FROM t");
+    wait_real(cx, "the statement's question", |cx| {
+        present(cx, o.win, "confirm-run")
+    });
+    close(cx, &o);
+    assert!(asked(cx, o.win).is_some());
+    o.model(cx).update(cx, |m, _| m.cancel());
+    wait_real(cx, "the run to end", |cx| {
+        o.model(cx).read_with(cx, |m, _| !m.running())
+    });
+    assert!(!present(cx, o.win, "confirm-run"), "its own dialog closed");
+    assert!(
+        present(cx, o.win, "discard-keep"),
+        "the question is still up"
+    );
+}
+
+#[gpui_kit::test]
 fn work_begun_under_the_question_asks_again(cx: &mut TestAppContext) {
     let o = opened(cx, "", "read_only = true", 0);
     let m = o.model(cx);
@@ -628,6 +648,86 @@ fn a_closed_dialog_is_not_asked_about(cx: &mut TestAppContext) {
     })
     .unwrap();
     wait_real(cx, "the window to close", closed);
+}
+
+#[gpui_kit::test]
+fn a_switch_leaves_a_running_import_going(cx: &mut TestAppContext) {
+    let o = import_dialog::opened(cx, "");
+    let other = fixture("", "");
+    let before = folder(cx, &o);
+    import_dialog::run(cx, &o, &import_dialog::million());
+    wait_real(cx, "the run", |cx| present(cx, o.win, "import-progress"));
+    switch(cx, &o, &other);
+    assert_ne!(folder(cx, &o), before, "nothing it ends is asked about");
+    let sent = |cx: &mut TestAppContext| support::label_of(cx, o.win, "import-progress");
+    // Rows already on their way when the workspace closed could move it once, not twice.
+    for _ in 0..2 {
+        let before = sent(cx);
+        assert!(before.is_some(), "still running");
+        wait_real(cx, "more rows", |cx| sent(cx) != before);
+    }
+    assert!(sent(cx).is_some(), "still running");
+    click_id(cx, o.win, "import-stop");
+    wait_real(cx, "the rollback", |_| unlocked(&o));
+}
+
+// The download's endpoint takes the connection and never answers, so it runs until it is told
+// to stop.
+#[cfg(feature = "s3")]
+#[gpui_kit::test]
+fn a_switch_leaves_a_running_download_going(cx: &mut TestAppContext) {
+    use dbento_app::downloads::DownloadRequest;
+    use dbento_core::ObjectKey;
+    let o = launched(cx, "", "");
+    let other = fixture("", "");
+    let before = folder(cx, &o);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_ws, spec) = crate::downloads::stall_spec(listener.local_addr().unwrap().port());
+    let to = o.files.path().join("k.txt");
+    let d = o.shell.read_with(cx, |s, _| s.downloads().clone());
+    d.update(cx, |d, cx| {
+        d.start(
+            DownloadRequest::new(spec, ObjectKey::new("b", "k.txt"), to),
+            cx,
+        )
+    });
+    switch(cx, &o, &other);
+    assert_ne!(folder(cx, &o), before, "nothing it ends is asked about");
+    // The session has connected by the time the endpoint hears of it, so a cancel had its chance.
+    listener.accept().unwrap();
+    cx.run_until_parked();
+    assert_eq!(d.read_with(cx, |d, _| d.running()), ["k.txt"]);
+    drop(d.update(cx, |d, cx| d.close_all(cx)));
+}
+
+/// While Close asks again about an export begun under the first question, the operating system
+/// opens another file: the second question takes it as the first would.
+#[gpui_kit::test]
+fn a_file_handed_over_during_the_second_question_is_the_one_opened(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(T, "read_only = true"), tempfile::tempdir().unwrap());
+    let (l, m) = parked(cx, &fx);
+    start_export(cx, &m, l.files.path().join("a.csv"));
+    let files = ["one", "two"].map(|name| {
+        let dir = d.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        app_sqlite(&dir)
+    });
+    let request = |cx: &mut TestAppContext, file: &PathBuf| {
+        let file = file.clone();
+        act(cx, l.win, &l.shell, |s, w, cx| {
+            s.open_requested(file, w, cx)
+        });
+    };
+    request(cx, &files[0]);
+    assert!(asked(cx, l.win).is_some());
+    stop_export(cx, &m);
+    start_export(cx, &m, l.files.path().join("huge.csv"));
+    click_id(cx, l.win, "discard-close");
+    assert_eq!(asked(cx, l.win).as_deref(), Some(TO_HUGE), "asked again");
+    request(cx, &files[1]);
+    click_id(cx, l.win, "discard-close");
+    let file = (l.shell).read_with(cx, |s, _| s.file().map(|f| f.path.clone()));
+    assert_eq!(file.as_ref(), Some(&files[1]));
 }
 
 #[gpui_kit::test]

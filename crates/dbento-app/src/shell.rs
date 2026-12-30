@@ -829,6 +829,9 @@ pub struct Shell {
     // The explorer's selection serial as the last tab activation left it, so `new_tab` can
     // tell a selection the user made since.
     activated_serial: u64,
+    // The same serial as `show_in_explorer` left it, which tells whether the explorer still shows
+    // what the shell selected.
+    shown_serial: u64,
     // The tab handle last right-clicked, which the strip's one context menu acts on.
     tab_menu_target: Option<usize>,
     // The tab menu is open; tab tooltips are off while it is.
@@ -1139,6 +1142,7 @@ impl Shell {
             next_query: 1,
             left_out: Vec::new(),
             activated_serial: 0,
+            shown_serial: 0,
             tab_menu_target: None,
             tab_menu_open: false,
             start_level: 0,
@@ -1213,7 +1217,7 @@ impl Shell {
                 self.asking = Some(q);
                 return false;
             }
-            Some(q) => q.dialog.close(window, cx),
+            Some(q) => q.dialog.dialog.close(window, cx),
             None => {}
         }
         let agreed = self.close_agreed.take();
@@ -2129,7 +2133,7 @@ impl Shell {
 
     // A table tab reveals its relation in the explorer, a key tab selects its key, and any
     // other tab selects its connection.
-    fn show_in_explorer(&self, ix: usize, cx: &mut Context<Self>) {
+    fn show_in_explorer(&mut self, ix: usize, cx: &mut Context<Self>) {
         let (Some(tab), Some(sidebar), Some(ws)) =
             (self.tabs.get(ix), &self.sidebar, &self.workspace)
         else {
@@ -2149,6 +2153,7 @@ impl Shell {
             (None, Some(ix), None) => s.select(ix, cx),
             (None, None, _) => {}
         });
+        self.shown_serial = sidebar.read(cx).selection_serial();
     }
 
     // The name of the connection selected in the explorer: a declared one or a derived child.
@@ -2675,7 +2680,8 @@ impl Shell {
     }
 
     // `tab` stayed on its table: a step that did not land is taken back, and the explorer
-    // selects the active tab's table again. A newer step still loading is left to its own end.
+    // selects the active tab's table again, unless the user has picked another row since the
+    // step. A newer step still loading is left to its own end.
     fn step_given_up(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
         let m = t.model().read(cx);
@@ -2689,7 +2695,11 @@ impl Shell {
         {
             tab.update(cx, |t, _| t.nav_mut().give_up());
         }
-        if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(tab)) {
+        let picked = (self.sidebar.as_ref())
+            .is_some_and(|s| s.read(cx).selection_serial() != self.shown_serial);
+        if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(tab))
+            && !picked
+        {
             self.show_in_explorer(ix, cx);
         }
         cx.notify();
@@ -6506,8 +6516,9 @@ impl Shell {
     }
 
     /// Asks once when a tab on `conn` or a child of it holds staged edits or runs a statement,
-    /// then disconnects those tabs and catalogs; children share the parent's credentials. Close drops the staged edits and cancels the statements; the tabs
-    /// stay open and reconnect on their next run.
+    /// then disconnects those tabs and catalogs; children share the parent's credentials. Agreeing
+    /// drops the staged edits and cancels the statements; the tabs stay open and reconnect on
+    /// their next run.
     pub fn disconnect(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
             return;

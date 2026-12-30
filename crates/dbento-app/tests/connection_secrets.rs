@@ -334,6 +334,8 @@ fn a_window_that_waits_for_a_session_takes_the_dialog_away(cx: &mut TestAppConte
                 .collect::<Vec<_>>()
         })
         .unwrap();
+    let waits = cx.update_window(o.win, |_, _, _| ()).is_ok();
+    assert!(waits, "the window waits for its session");
     assert_eq!(after, vec![""; inputs.len()]);
 }
 
@@ -350,6 +352,8 @@ fn a_question_over_the_dialog_goes_with_it(cx: &mut TestAppContext) {
         assert!(w.try_find("conn-dialog").is_none(), "and so is the form");
     })
     .unwrap();
+    let waits = cx.update_window(o.win, |_, _, _| ()).is_ok();
+    assert!(waits, "the window waits for its session");
     assert_empty(cx, &inputs, "after the close");
 }
 

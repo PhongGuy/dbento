@@ -280,7 +280,14 @@ impl Shell {
             }
             let now = s.stakes(Leaving::Workspace, w, cx);
             if !now.within(&risk) {
-                return s.guard_discard(verb, w, cx, then);
+                // Asked again: a file the operating system opens now still replaces the one
+                // that waits on the answer. The answered question was the latest one.
+                let os_open = s.os_open_question == Some(s.questions);
+                s.guard_discard(verb, w, cx, then);
+                if os_open && s.os_open_pending.is_some() {
+                    s.os_open_question = s.asking.as_ref().map(|q| q.serial);
+                }
+                return;
             }
             // Closed now, so a later step finds only what was opened since.
             if now.form {
