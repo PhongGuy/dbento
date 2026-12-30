@@ -424,8 +424,8 @@ fn a_scan_stops_midway() {
         let raised = Instant::now();
         s.clear_column_filters();
         let (stopped, end) = running.join().unwrap();
-        assert!(stopped, "an answer nobody waits for");
-        end.saturating_duration_since(raised) < whole / 3
+        // A scan that ended before the flag was raised proves nothing either way.
+        stopped && end.saturating_duration_since(raised) < whole / 3
     });
     assert!(stopped_early);
 }
