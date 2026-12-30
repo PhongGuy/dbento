@@ -51,6 +51,7 @@ use crate::tokio_bridge;
 use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
+mod late_write;
 mod tab_close;
 mod tab_count;
 mod tab_filter;
@@ -499,18 +500,27 @@ pub struct Closing {
     engine: Option<Engine>,
     /// The session's tab owed a refresh when it let the session go.
     schema_owed: bool,
+    /// Records the writes that the tab no longer hears of; None without a history.
+    late: Option<late_write::LateLog>,
 }
 
 impl Closing {
     /// Reads and discards the runner's events until its channel closes: the channel is
     /// bounded, so a runner blocked on a full one could otherwise never reach its close.
+    /// A write they tell of that has no history entry yet gets one, written before this resolves.
     /// Yields the connection to refresh when the session may have changed its schema unpaid.
     pub async fn wait(self) -> Option<String> {
         let mut owed = self.schema_owed;
         if let Some(events) = self.events {
             while let Ok(event) = events.recv().await {
                 owed |= starts_schema_change(self.engine, &event);
+                if let Some(late) = &self.late {
+                    late.tell(event);
+                }
             }
+        }
+        if let Some(late) = self.late {
+            late.finish().await;
         }
         owed.then_some(self.connection)
     }
@@ -1748,6 +1758,7 @@ impl TabModel {
                 connection: self.spec.connection.clone(),
                 engine: None,
                 schema_owed: false,
+                late: None,
             };
         }
         let closing = self.retire_runner(cx);
@@ -2050,6 +2061,7 @@ impl TabModel {
             r.send(Command::Close);
             r.events()
         });
+        let late = events.as_ref().and_then(|_| self.late_log(cx));
         self.pump = None;
         self.cancel = None;
         self.connected = false;
@@ -2084,6 +2096,7 @@ impl TabModel {
             connection: self.spec.connection.clone(),
             engine: self.spec_engine(),
             schema_owed: std::mem::take(&mut self.schema_owed),
+            late,
         }
     }
 
@@ -5969,9 +5982,7 @@ impl TabModel {
         elapsed: Duration,
         outcome: HistoryOutcome,
     ) -> HistoryEntry {
-        // The statement's terminator is not part of what it ran.
-        let sql = sql.trim_end();
-        let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
+        let sql = history_sql(sql);
         let ws = &self.spec.workspace;
         HistoryEntry::new(at, ws.dir(), &self.spec.connection, sql, elapsed, outcome)
     }
@@ -6232,6 +6243,12 @@ impl TabModel {
         }
         self.runner = Some(runner);
     }
+}
+
+// A statement's text as the history keeps it: its terminator is not part of what it ran.
+fn history_sql(sql: &str) -> &str {
+    let sql = sql.trim_end();
+    sql.strip_suffix(';').unwrap_or(sql).trim_end()
 }
 
 /// Same names and types in the same order: rows of one shape can stand in for the other's.

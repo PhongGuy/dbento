@@ -740,6 +740,25 @@ fn closing_the_tab_before_it_heard_of_the_connection_ends_the_statement(cx: &mut
     tab.m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
 }
 
+/// The write is on the server while its start still waits to be heard, and a closed tab hears no
+/// more, so what its session tells while it closes is what the history gets.
+#[gpui_kit::test]
+fn a_write_unheard_of_as_its_tab_closes_is_recorded_once(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let Unheard { m, path, _keep, .. } = Unheard::asleep(cx, &rt);
+    let closing = m.update(cx, |m, cx| m.close(cx));
+    drop(m);
+    let drained = cx.executor().spawn(closing.wait());
+    wait_real(cx, "the session to close", |_| drained.is_ready());
+    let e = entries(&path);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!((e[0].sql(), e[0].connection()), ("CALL p()", "pg"));
+    let unsure = ExecuteError::cancelled_write(Engine::Postgres, "CALL p()").unwrap();
+    let doubts = [failed(&unsure), failed(CUT_WRITE)];
+    assert!(doubts.contains(e[0].outcome()), "{:?}", e[0].outcome());
+}
+
 /// The tab still holds the ended session's handle, which reaches nothing of the reopened one.
 #[gpui_kit::test]
 fn a_run_replaced_before_the_tab_heard_of_its_reopened_session_is_stopped(cx: &mut TestAppContext) {
