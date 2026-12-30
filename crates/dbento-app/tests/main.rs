@@ -237,6 +237,9 @@ mod query_tab;
 mod quiet_refresh;
 mod quit;
 mod quit_ask;
+mod quit_save;
+#[cfg(target_os = "linux")]
+mod quit_signals;
 mod readonly_note;
 mod recent_tabs;
 mod reconnect;

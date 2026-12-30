@@ -864,7 +864,7 @@ struct ReplaceUndo {
 }
 
 // A draft write or removal, ready to run off the main thread.
-type DraftOp = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+pub(crate) type DraftOp = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 impl QueryTab {
     /// A tab over `model` for `conn`, with the editor focused. With `sidebar`, the editor
@@ -1283,9 +1283,8 @@ impl QueryTab {
     /// Writes the draft now when edited or labelled, else removes it; Err only when such a
     /// tab's draft could not be written. Cancels any pending debounce.
     pub fn flush_draft(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
-        self.draft_task = None;
         let writes = self.edited(cx) || self.label.is_some();
-        let Some(op) = self.draft_op(cx) else {
+        let Some(op) = self.take_draft_op(cx) else {
             return Ok(());
         };
         match op() {
@@ -1295,6 +1294,13 @@ impl QueryTab {
             }
             result => result,
         }
+    }
+
+    /// The write or removal that brings the draft in line with the tab, for the caller to run;
+    /// None when the tab keeps no draft. Cancels any pending debounce.
+    pub(crate) fn take_draft_op(&mut self, cx: &mut Context<Self>) -> Option<DraftOp> {
+        self.draft_task = None;
+        self.draft_op(cx)
     }
 
     /// Removes the draft now, for a tab the user closes; a failure is logged.

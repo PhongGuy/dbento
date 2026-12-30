@@ -146,6 +146,7 @@ use crate::workspace_reload::{
 mod at_stake;
 mod focus;
 mod left_tabs;
+mod quit;
 mod replace;
 use at_stake::{Leaving, Stakes};
 use focus::FocusRepair;
@@ -1196,6 +1197,7 @@ impl Shell {
             this.update(cx, |shell, cx| shell.request_close(window, cx))
                 .unwrap_or(true)
         });
+        crate::quit_save::register(window.window_handle(), cx.weak_entity(), cx);
         match target {
             Some(Target::Workspace(dir)) => shell.open_workspace(dir, window, cx),
             Some(Target::File(path)) => shell.open_file(path, window, cx),
@@ -1213,7 +1215,7 @@ impl Shell {
     /// on screen it answers false and asks nothing.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
-            self.flush_saved();
+            self.flush_late(cx);
             return true;
         }
         match self.asking.take() {
@@ -1294,7 +1296,7 @@ impl Shell {
                     QUIT_CAP.as_secs()
                 );
             }
-            let _ = this.update(cx, |shell, _| shell.flush_saved());
+            let _ = this.update(cx, |shell, cx| shell.flush_late(cx));
             let _ = cx.update(|window, _| window.remove_window());
         })
         .detach();

@@ -69,6 +69,7 @@ pub mod plan_view;
 pub mod proxy_form;
 pub mod query_files;
 pub mod query_tab;
+pub mod quit_save;
 pub mod recent_tabs;
 pub mod record;
 pub mod record_form;
