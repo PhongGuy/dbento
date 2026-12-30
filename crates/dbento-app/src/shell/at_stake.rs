@@ -25,6 +25,8 @@ pub(super) struct TabRisk {
     fields: Vec<OpenField>,
     /// The run whose statement would be cancelled.
     run: Option<u64>,
+    /// The whole-result export that would be cancelled, and its file's name.
+    export: Option<(u64, String)>,
     /// Its title and SQL, when they could not be written as a draft.
     unkept: Option<(String, String)>,
 }
@@ -35,6 +37,7 @@ impl TabRisk {
             && self.drafts.is_empty()
             && self.fields.is_empty()
             && self.run.is_none()
+            && self.export.is_none()
             && self.unkept.is_none()
     }
 
@@ -45,8 +48,17 @@ impl TabRisk {
             && self.drafts.iter().all(|d| agreed.drafts.contains(d))
             && self.fields.iter().all(|f| agreed.fields.contains(f))
             && (self.run.is_none() || self.run == agreed.run)
+            && (self.export.is_none() || self.export == agreed.export)
             && (self.unkept.is_none() || self.unkept == agreed.unkept)
     }
+}
+
+// What the team dialog would lose. A call under way covers the text it was started with, so
+// agreeing to stop one covers what is left typed once it has failed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TeamRisk {
+    Typed,
+    Calling,
 }
 
 /// Everything that leaving would lose at one moment.
@@ -56,6 +68,7 @@ pub(super) struct Stakes {
     downloads: Vec<(DownloadId, String)>,
     work: Vec<Held>,
     form: bool,
+    team: Option<TeamRisk>,
 }
 
 impl Stakes {
@@ -64,6 +77,7 @@ impl Stakes {
             && self.downloads.is_empty()
             && self.work.is_empty()
             && !self.form
+            && self.team.is_none()
     }
 
     /// Whether agreeing to lose `agreed` covers losing this: the same work, or less of it.
@@ -73,6 +87,7 @@ impl Stakes {
             && self.downloads.iter().all(|d| agreed.downloads.contains(d))
             && (self.work.iter()).all(|w| agreed.work.iter().any(|a| a.id == w.id))
             && (!self.form || agreed.form)
+            && self.team <= agreed.team
     }
 
     // The question's title and button, then one sentence for each kind of work that `verb` ends.
@@ -86,10 +101,13 @@ impl Stakes {
             .map(|t| t.title.clone())
             .collect();
         let downloads: Vec<&str> = self.downloads.iter().map(|(_, f)| f.as_str()).collect();
-        let (mut exports, mut imports, mut typed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut exports: Vec<&str> = (tabs().filter_map(|t| t.export.as_ref()))
+            .map(|(_, file)| file.as_str())
+            .collect();
+        let (mut imports, mut typed) = (Vec::new(), Vec::new());
         for held in &self.work {
             match &held.work {
-                Work::LoadedExport(file) => exports.push(file.as_str()),
+                Work::LoadedExport(file) => exports.push(file),
                 Work::Import(table) => imports.push(table.as_str()),
                 Work::Name(title) => typed.push(format!(
                     "{verb} drops the text typed in \"{}\".",
@@ -114,6 +132,10 @@ impl Stakes {
         let form = || format!("{verb} drops unsaved changes in the connection form.");
         parts.extend(self.form.then(form));
         parts.extend(typed);
+        parts.extend(self.team.map(|team| match team {
+            TeamRisk::Typed => format!("{verb} drops what you typed in Team workspace."),
+            TeamRisk::Calling => format!("{verb} stops the team sign-in or join."),
+        }));
         parts.extend(running_detail(verb, &running));
         parts.extend(cancels(verb, "export", "to", &exports));
         parts.extend(cancels(verb, "import", "into", &imports));
@@ -167,6 +189,7 @@ impl Shell {
                     drafts: panel.read(cx).draft_texts(tab.entity_id(), cx),
                     fields,
                     run: (m.running() || m.settling()).then(|| m.run_id()),
+                    export: (m.running_export()).map(|(id, path)| (id, file_name_of(path))),
                     unkept: unkept.then(|| (t.title(), t.sql(cx))),
                 }
             })
@@ -185,7 +208,29 @@ impl Shell {
             downloads,
             work,
             form: form.is_some_and(|(f, _)| f.read(cx).unsaved(cx)),
+            team: self.team_risk(cx).filter(|_| whole),
         }
+    }
+
+    // The team dialog's call under way, else whether a field differs from what it opened with.
+    fn team_risk(&self, cx: &App) -> Option<TeamRisk> {
+        let dialog = self.team_dialog()?.read(cx);
+        if dialog.signing_in() {
+            return Some(TeamRisk::Calling);
+        }
+        let (server, user) = match dialog.mode() {
+            TeamDialogMode::Join => ("", ""),
+            TeamDialogMode::SignIn { server, username } => (server.as_str(), username.as_str()),
+        };
+        let first = [
+            (TeamField::Server, server),
+            (TeamField::User, user),
+            (TeamField::Password, ""),
+            (TeamField::Folder, ""),
+        ];
+        let typed =
+            |(field, first): (TeamField, &str)| dialog.input(field).read(cx).value() != first;
+        first.into_iter().any(typed).then_some(TeamRisk::Typed)
     }
 
     /// Asks whether closing the window may lose `now`. Close goes the title bar's way again,

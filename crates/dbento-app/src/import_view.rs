@@ -3,6 +3,8 @@
 //! commit prompt. The dialog owns the form and the run's progress, so closing it drops the form
 //! and stops the run.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ use crate::import_data::{
     Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
     done_notice, preview_cells, production_ask, progress_text,
 };
+use crate::open_work::{self, DialogSlot, Hold, Work};
 use crate::runner::{self, RunnerSpec};
 use crate::scroll::ScrollArea as _;
 use crate::{parks, settings, ssh, staged, theme, tokio_bridge, ui};
@@ -58,6 +61,8 @@ pub struct ImportDialog {
     failed: Option<String>,
     // Redraws the progress while the import runs.
     ticker: Option<Task<()>>,
+    // Where the dialog itself is, since a question may lie above it when the import ends.
+    slot: DialogSlot,
     // The preview's offset, which the header above it follows sideways.
     preview_scroll: ScrollHandle,
 }
@@ -89,14 +94,16 @@ impl ImportDialog {
                 progress: None,
                 failed: None,
                 ticker: None,
+                slot: DialogSlot::default(),
                 preview_scroll: ScrollHandle::new(),
             };
             dialog.reread(cx);
             dialog
         });
         let weak = view.downgrade();
+        let slot = view.read(cx).slot.clone();
         window.defer(cx, move |window, cx| {
-            window.open_dialog(cx, move |dialog, window, cx| {
+            slot.open(window, cx, move |dialog, window, cx| {
                 let view = view.clone();
                 capped(
                     frame(dialog, px(WIDTH), None, cx),
@@ -205,6 +212,14 @@ impl ImportDialog {
         self.failed = None;
         let spec = self.spec.clone();
         let rel = self.form.target().relation().clone();
+        // Stop reaches only an import that has not landed; one that has waits for Commit.
+        let landed = Rc::new(Cell::new(false));
+        let at_risk = {
+            let (progress, landed) = (progress.clone(), Rc::clone(&landed));
+            move |_: &App| landed.get() || !progress.cancelled()
+        };
+        let work = Work::Import(rel.name().to_owned());
+        let held = open_work::hold(work, at_risk, window, cx);
         let work = tokio_bridge::spawn(cx, run_import(spec.clone(), req, progress));
         self.tick(cx);
         cx.notify();
@@ -215,7 +230,7 @@ impl ImportDialog {
             let open = this.update_in(cx, |dialog, window, cx| {
                 dialog.progress = None;
                 match &result {
-                    Ok(_) => window.close_dialog(cx),
+                    Ok(_) => dialog.slot.close(window, cx),
                     Err(text) => dialog.failed = Some(text.clone()),
                 }
                 cx.notify();
@@ -223,12 +238,13 @@ impl ImportDialog {
             let Ok(applied) = result else {
                 return;
             };
+            landed.set(true);
             if open.is_err() {
                 let _ = cx.update(|_, cx| tokio_bridge::spawn(cx, applied.rollback()).detach());
                 return;
             }
             // A closed window drops `applied` unasked, and its closed session rolls back.
-            let _ = cx.update(|window, cx| finish(spec, rel, applied, window, cx));
+            let _ = cx.update(|window, cx| finish(spec, rel, applied, held, window, cx));
         })
         .detach();
     }
@@ -251,8 +267,15 @@ impl ImportDialog {
 }
 
 // Asks commit or roll back over the import's open transaction, ends it the chosen way and says
-// how it ended.
-fn finish(spec: RunnerSpec, rel: RelationRef, applied: Applied, window: &mut Window, cx: &mut App) {
+// how it ended; `held` names the import as unfinished until then.
+fn finish(
+    spec: RunnerSpec,
+    rel: RelationRef,
+    applied: Applied,
+    held: Hold,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let config = spec.workspace.connection(&spec.connection);
     let production = config
         .filter(|c| c.is_production())
@@ -301,6 +324,7 @@ fn finish(spec: RunnerSpec, rel: RelationRef, applied: Applied, window: &mut Win
                     kind: ui::NoticeKind::Warning,
                 },
             };
+            drop(held);
             let _ = cx.update(|window, cx| ui::notice(window, cx, notice));
         })
         .detach();

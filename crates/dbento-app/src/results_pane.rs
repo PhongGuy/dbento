@@ -59,6 +59,7 @@ use crate::keymap::{
     VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
 use crate::link::ConnectFailure;
+use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
@@ -2563,12 +2564,14 @@ impl ResultsPane {
         };
         let whole = m.whole_export(stmt).is_some();
         let store = store.snapshot();
+        let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
                 .background_spawn(
                     async move { export_rows(&store, &format, &path, escape_formulas) },
                 )
                 .await;
+            drop(held);
             let notice = match written {
                 Ok(w) => {
                     let done = Done {

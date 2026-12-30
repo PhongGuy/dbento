@@ -54,6 +54,7 @@ use crate::message_view::{Follow, GroupRow, MessageView, Panel, dropped_text};
 use crate::nav::NavHistory;
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::objects::s3_url;
+use crate::open_work::DialogSlot;
 use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
@@ -796,6 +797,7 @@ pub struct QueryTab {
     discarding: Option<u64>,
     /// The parameter question whose dialog is on screen.
     asking_params: Option<ParamAsk>,
+    params_dialog: DialogSlot,
     /// Why the last run's placeholders could not be asked for, shown once and cleared.
     param_warning: Option<String>,
     // The text this tab last matched on disk or was generated with; empty for a fresh tab.
@@ -1014,6 +1016,7 @@ impl QueryTab {
             prompting: None,
             discarding: None,
             asking_params: None,
+            params_dialog: DialogSlot::default(),
             param_warning: None,
             baseline: String::new(),
             file: None,
@@ -1901,7 +1904,7 @@ impl QueryTab {
         let pending = self.model.read(cx).params_ask().cloned();
         if self.asking_params.is_some() && self.asking_params != pending {
             self.asking_params = None;
-            window.close_dialog(cx);
+            self.params_dialog.close(window, cx);
         }
         let Some(ask) = pending else {
             return;
@@ -1918,7 +1921,8 @@ impl QueryTab {
                 prefill: known.get(&p.name).cloned(),
             })
             .collect();
-        let reply = ask_params(rows, window, cx);
+        let (reply, dialog) = ask_params(rows, window, cx);
+        self.params_dialog = dialog;
         cx.spawn_in(window, async move |this, cx| {
             let reply = reply.recv().await.ok();
             let _ = this.update(cx, |this, cx| {

@@ -25,6 +25,7 @@ use crate::confirm::{ChoiceStyle, capped, capped_top, footer, frame, title_row, 
 use crate::ddl_handover::{HandOver, HandOverRefused};
 use crate::import_data::ImportForm;
 use crate::keymap::{RunNewIndex, chip_keys, keys_for};
+use crate::open_work::{self, Work};
 use crate::schema_tree::NodeKey;
 use crate::scroll::ScrollArea as _;
 use crate::shell::{Shell, content_size};
@@ -142,12 +143,17 @@ impl NewIndexDialog {
             dialog
         });
         let weak = view.downgrade();
+        let at_risk = {
+            let dialog = weak.clone();
+            move |cx: &App| dialog.upgrade().is_some_and(|d| d.read(cx).touched(cx))
+        };
+        let held = open_work::hold(Work::NewIndex, at_risk, window, cx);
         window.defer(cx, move |window, cx| {
             let first = view.update(cx, |dialog, cx| {
                 dialog.shown = true;
                 dialog.name.focus_handle(cx)
             });
-            window.open_dialog(cx, move |dialog, window, cx| {
+            held.open(window, cx, move |dialog, window, cx| {
                 let view = view.clone();
                 // A plain Enter that reaches the dialog answers nothing, and a stray click
                 // beside it must not lose the form.
@@ -167,6 +173,16 @@ impl NewIndexDialog {
     /// Whether the dialog is still about to appear, so the window does not know of it yet.
     pub(crate) fn opening(&self) -> bool {
         !self.shown
+    }
+
+    // Whether the form holds anything the user put in it and has not handed over yet.
+    fn touched(&self, cx: &App) -> bool {
+        let row = |r: &Row| r.column.is_some() || r.descending;
+        let filled = !self.name.read(cx).value().is_empty()
+            || self.rows.len() > 1
+            || self.rows.iter().any(row);
+        let chosen = self.unique || self.concurrently || self.method.is_some();
+        !self.given && (filled || chosen)
     }
 
     // Copies the table's columns once they are loaded. Until then every change of the explorer

@@ -2011,6 +2011,11 @@ impl TabModel {
         self.export.as_ref().map(|e| e.rows)
     }
 
+    /// The id and destination of the whole-result export in flight.
+    pub fn running_export(&self) -> Option<(u64, &std::path::Path)> {
+        self.export.as_ref().map(|e| (e.id, e.path.as_path()))
+    }
+
     /// How the last export ended, until `take_export_end`.
     pub fn export_end(&self) -> Option<&ExportEnd> {
         self.export_end.as_ref()
