@@ -1149,6 +1149,92 @@ mod renamed {
 
     #[cfg(unix)]
     #[test]
+    fn a_second_rename_after_a_stopped_save_takes_the_team_s_files_along() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/a.sql", "the team's\n");
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        let gone = "case \" $* \" in *' update-index --add '*) \"$real\" \"$@\"; \
+                    [ -n \"$GIT_INDEX_FILE\" ] || touch \"$fake/off\"; exit 0;; esac\n\
+                    [ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(gone)).unwrap_err();
+        let staged = sb.git(&w, &["diff", "--cached", "--name-only", "--no-renames"]);
+        assert!(
+            staged.contains("trade-journal/a.sql"),
+            "the set-up: {staged}"
+        );
+        rename_from(&sb, &w, "trade-journal", "other-wal");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "other-wal"), ["a.sql"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_rename_right_after_the_commit_takes_the_team_s_files_along() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/a.sql", "the team's\n");
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        // The note still has the first rename.
+        let gone = "case \" $* \" in *' commit '*) \"$real\" \"$@\"; touch \"$fake/off\"; exit 0;; \
+                    esac\n[ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(gone)).unwrap_err();
+        let saved = sb.git(&w, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(saved.contains("trade-journal/a.sql"), "the set-up: {saved}");
+        rename_from(&sb, &w, "trade-journal", "other-wal");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "other-wal"), ["a.sql"]);
+    }
+
+    #[test]
+    fn a_plain_folder_in_such_a_folder_is_not_private_after_the_rename() {
+        for shared in [false, true] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, "trade-journal");
+            if shared {
+                write(&w, "queries/trade-journal/shared.sql", "the team's\n");
+                sb.git(&w, &["add", "-f", "queries/trade-journal/shared.sql"]);
+            }
+            write(&w, "queries/trade-journal/sub/own.sql", "mine\n");
+            synced(&sb, &w);
+            rename_from(&sb, &w, "trade-journal", "live");
+            write(&w, "queries/live/sub/later.sql", "later\n");
+            stays(&sb, &w, &["queries/live/sub/own.sql"]);
+            assert!(has(&sb, &["queries/live/sub/later.sql"]), "{shared}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renames_among_side_names_ask_the_same_and_lose_nothing() {
+        for names in [
+            &["a-journal", "b-wal"][..],
+            &["a-journal", "b-wal", "c-shm"],
+            &["a-journal", "a-JOURNAL"],
+        ] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, names[0]);
+            let at = |name: &str, file: &str| format!("queries/{name}/{file}");
+            write(&w, &at(names[0], "shared.sql"), "the team's\n");
+            sb.git(&w, &["add", "-f", &at(names[0], "shared.sql")]);
+            write(&w, &at(names[0], "own.sql"), "mine\n");
+            write(&w, &at(names[0], "ledger"), "mine\n");
+            synced(&sb, &w);
+            for pair in names.windows(2) {
+                rename_from(&sb, &w, pair[0], pair[1]);
+            }
+            let last = names[names.len() - 1];
+            synced(&sb, &w);
+            assert!(held(&sb, &w).contains(&at(last, "own.sql")), "{names:?}");
+            assert_eq!(team_has(&sb, last), ["shared.sql"], "{names:?}");
+            assert_eq!(team_has(&sb, names[0]), [""; 0]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_team_s_file_that_became_a_link_after_the_rename_is_not_followed() {
         let sb = Sandbox::new();
         let w = called(&sb, SIDE, "pg");

@@ -1008,23 +1008,29 @@ pub(crate) fn carry(
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
     let from = folded(old.as_bytes());
-    let was_private = book.note.entries.contains_key(&from);
+    let before = book.note.clone();
     book.look_past(dir, old.as_bytes(), opts)?;
     // Where the old name alone hid the folder, nothing in it is private but what is there now.
-    if !was_private
-        && book.note.entries.contains_key(&from)
+    let is_new_folder = |key: &Vec<u8>, entry: &Entry| {
+        let is_new = entry.path.ends_with(b"/") && !before.entries.contains_key(key);
+        is_new && (*key == from || under(key, &from))
+    };
+    let mut entries = book.note.entries.iter();
+    if entries.any(|(key, entry)| is_new_folder(key, entry))
         && !has_own_rules(dir, old.as_bytes(), opts)?
     {
-        book.note.entries.remove(&from);
+        let entries = &mut book.note.entries;
+        entries.retain(|key, entry| !is_new_folder(key, entry));
     }
     // The old rules say nothing of the new name, so what they alone hid is judged now.
     let free = sendable(dir, opts)?;
     let mut files = free.clone();
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
-    if let Some(head) = rev(dir, "HEAD", opts)? {
+    let head = rev(dir, "HEAD", opts)?;
+    if let Some(head) = &head {
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         let judged = book.note.head.as_deref();
-        for path in hidden_since(dir, judged, &head, &files, opts)? {
+        for path in hidden_since(dir, judged, head, &files, opts)? {
             book.note.add(&path);
         }
     }
@@ -1041,6 +1047,10 @@ pub(crate) fn carry(
     book.note.carry(&from, new.as_bytes());
     // The team's files that came here with another rename just now, then those git has here.
     let inside = [old.as_bytes(), b"/"].concat();
+    let saved = match &head {
+        Some(head) if !book.note.moved.is_empty() => files_of(dir, head, opts)?,
+        _ => BTreeSet::new(),
+    };
     for (at, moved) in book.note.moved.clone() {
         if let Some(rest) = at.strip_prefix(&inside[..]) {
             let to = [new.as_bytes(), b"/", rest].concat();
@@ -1051,6 +1061,10 @@ pub(crate) fn carry(
         }
     }
     for path in paths(&local(&["ls-files", "-z", "--", &old], dir, opts)?) {
+        // One that a stopped save has only staged here still comes from where it was.
+        if before.moved.contains_key(path) && !saved.contains(path) {
+            continue;
+        }
         // One that is gone here does not move.
         if let Some(rest) = path.strip_prefix(old.as_bytes())
             && spot(dir, path)? != Spot::Missing
