@@ -175,3 +175,33 @@ fn a_list_that_cannot_be_read_gives_none() {
         assert!(closed_renames(bad, &new).is_none(), "{bad:?}");
     }
 }
+
+/// Old and new lists of `n` connections that look alike once masked, all of them renamed.
+fn look_alikes(n: usize) -> (String, String) {
+    let list = |prefix: &str| {
+        (0..n)
+            .map(|i| pg(&format!("{prefix}{i:02}"), &format!("u{i}:p"), "d", ""))
+            .collect::<String>()
+    };
+    (list("a"), list("b"))
+}
+
+#[test]
+fn a_group_over_the_cap_is_left_out_and_named() {
+    let found = |n: usize| {
+        let (old, new) = look_alikes(n);
+        let elsewhere = |name: &str| pg(name, "u", "elsewhere", "").replace("\"h\"", "\"h2\"");
+        closed_renames(
+            &text(&format!("{old}{}", elsewhere("x"))),
+            &ws(&format!("{new}{}", elsewhere("y"))),
+        )
+        .unwrap()
+    };
+    let largest = found(10);
+    assert_eq!(largest.renames.len(), 101);
+    assert!(largest.crowded.is_empty());
+    let over = found(11);
+    assert_eq!(names(&over.renames), [("x", "y")], "the others still pair");
+    let old: Vec<String> = (0..11).map(|i| format!("a{i:02}")).collect();
+    assert_eq!(over.crowded, old);
+}

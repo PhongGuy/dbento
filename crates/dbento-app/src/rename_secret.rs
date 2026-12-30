@@ -4,6 +4,7 @@
 //! and the move itself. The shell sequences them after an outside reload.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -207,14 +208,18 @@ pub enum OldList {
     Stored(String),
 }
 
+/// The renames from an [`OldList`], and the old names too alike for a look.
+#[derive(Default)]
+pub struct Listed {
+    /// Each rename with the keychain entries it pairs.
+    pub pairs: Vec<(SecretRename, RenameKeys)>,
+    /// Old names left out because too many renamed connections look alike, sorted.
+    pub crowded: Vec<String>,
+}
+
 impl OldList {
-    /// The renames from this list to `new`, each with the keychain entries it pairs. Reads
-    /// `~/.ssh/config`: off the UI thread.
-    pub fn renames(
-        &self,
-        new: &Workspace,
-        home: Option<&SshHome>,
-    ) -> Vec<(SecretRename, RenameKeys)> {
+    /// The renames from this list to `new`. Reads `~/.ssh/config`: off the UI thread.
+    pub fn renames(&self, new: &Workspace, home: Option<&SshHome>) -> Listed {
         let paired = |old: &Workspace, renames: Vec<SecretRename>| {
             let with_keys = |r: SecretRename| {
                 let keys = if matches!(r.matched, RenameMatch::Withheld { .. }) {
@@ -227,9 +232,15 @@ impl OldList {
             renames.into_iter().map(with_keys).collect()
         };
         match self {
-            OldList::Installed(old) => paired(old, secret_renames(old, new)),
+            OldList::Installed(old) => Listed {
+                pairs: paired(old, secret_renames(old, new)),
+                crowded: Vec::new(),
+            },
             OldList::Stored(seen) => closed_renames(seen, new)
-                .map(|closed| paired(&closed.old, closed.renames))
+                .map(|closed| Listed {
+                    pairs: paired(&closed.old, closed.renames),
+                    crowded: closed.crowded,
+                })
                 .unwrap_or_default(),
         }
     }
@@ -329,11 +340,42 @@ fn ssh_password_keys(
 /// Reads both names of every carried slot; an unavailable keychain reads as empty, as
 /// secret resolution treats it, and any other failure is returned.
 pub fn probe(store: &dyn SecretStore, keys: &RenameKeys) -> Result<Held, SecretError> {
-    let has = |key: &SecretKey| match store.get(key) {
-        Ok(found) => Ok(found.is_some()),
-        Err(SecretError::Unavailable { .. }) => Ok(false),
-        Err(e) => Err(e),
-    };
+    probe_with(&ReadOnce::new(store), keys)
+}
+
+/// Whether entries are held, each read from the keychain at most once, since look-alikes share
+/// most of their keys. Keeps no secret, only whether there was one.
+struct ReadOnce<'a> {
+    store: &'a dyn SecretStore,
+    read: RefCell<Vec<(SecretKey, Result<bool, SecretError>)>>,
+}
+
+impl<'a> ReadOnce<'a> {
+    fn new(store: &'a dyn SecretStore) -> Self {
+        Self {
+            store,
+            read: RefCell::default(),
+        }
+    }
+
+    fn has(&self, key: &SecretKey) -> Result<bool, SecretError> {
+        let mut read = self.read.borrow_mut();
+        if let Some((_, known)) = read.iter().find(|(k, _)| k == key) {
+            return known.clone();
+        }
+        let held = match self.store.get(key) {
+            Ok(found) => Ok(found.is_some()),
+            Err(SecretError::Unavailable { .. }) => Ok(false),
+            Err(e) => Err(e),
+        };
+        read.push((key.clone(), held.clone()));
+        held
+    }
+}
+
+/// [`probe`] through the reads made so far.
+fn probe_with(entries: &ReadOnce<'_>, keys: &RenameKeys) -> Result<Held, SecretError> {
+    let has = |key: &SecretKey| entries.has(key);
     let mut held = Held::default();
     if let Some((from, to)) = &keys.password {
         held.password = has(from)?;
@@ -434,16 +476,26 @@ impl Held {
     }
 }
 
+/// What one check of the keychain found.
+#[derive(Debug)]
+pub struct Checked {
+    /// The renames to act on.
+    pub moves: Vec<Probed>,
+    /// Old names that hold secrets some new connection could use, but not known which; sorted.
+    pub left: Vec<String>,
+}
+
 /// Binds each pair's `tls_ca` keys, probes it and settles the ambiguous withheld groups, whose
-/// pairs share a name. A pair it can't settle is left out; one that can't be read says so in
+/// pairs share a name. A pair it can't settle is no move; one that can't be read says so in
 /// `held`, unless it is ambiguous.
-pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>) -> Vec<Probed> {
+pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>) -> Checked {
+    let entries = ReadOnce::new(store);
     let probed: Vec<Probed> = pairs
         .into_iter()
         .map(|(rename, keys)| {
             let (keys, held) = match bind_rename_keys(keys.clone()) {
                 Ok(bound) => {
-                    let held = probe(store, &bound);
+                    let held = probe_with(&entries, &bound);
                     (bound, held)
                 }
                 Err(e) => (keys, Err(e)),
@@ -460,26 +512,81 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
         .map(|p| probed.iter().any(|other| shared(p, other)))
         .collect();
     if !ambiguous.contains(&true) {
-        return probed;
+        return Checked {
+            moves: probed,
+            left: Vec::new(),
+        };
     }
-    let proven = proven(store, &probed);
+    let proven = proven(&entries, &probed);
     let settled: Vec<bool> = (0..probed.len())
         .map(|i| {
             let rival = |j: usize| proven[j] && shared(&probed[i], &probed[j]);
             !ambiguous[i] || (proven[i] && !(0..probed.len()).any(rival))
         })
         .collect();
-    probed
+    let left = left_behind(&probed, &settled);
+    let moves = probed
         .into_iter()
         .zip(settled)
         .filter_map(|(p, settled)| settled.then_some(p))
-        .collect()
+        .collect();
+    Checked { moves, left }
+}
+
+/// The old names that hold something a new connection lacks, where neither of the two has a
+/// settled rename. A name whose every candidate went to another was removed, not renamed.
+fn left_behind(probed: &[Probed], settled: &[bool]) -> Vec<String> {
+    let known = |p: &Probed| {
+        probed.iter().zip(settled).any(|(other, settled)| {
+            *settled && (other.rename.from == p.rename.from || other.rename.to == p.rename.to)
+        })
+    };
+    let holds = |p: &Probed| p.held.as_ref().is_ok_and(|h| h.found.movable());
+    let left: BTreeSet<String> = probed
+        .iter()
+        .filter(|p| holds(p) && !known(p))
+        .map(|p| p.rename.from.clone())
+        .collect();
+    left.into_iter().collect()
+}
+
+/// The notice for old names whose secrets stay because their connections look alike: `left` hold
+/// some, `crowded` were not looked at. None when there are neither.
+pub fn left_behind_text(left: &[String], crowded: &[String]) -> Option<String> {
+    let mut said = Vec::new();
+    if !left.is_empty() {
+        said.push(format!(
+            "Secrets saved for {} stay under the old names: with their logins withheld, the \
+             renamed connections look alike, so Dbento can't tell which is which. Save the \
+             passwords again for the new connections in Edit connection.",
+            some_names(left)
+        ));
+    }
+    if !crowded.is_empty() {
+        said.push(format!(
+            "Dbento didn't look for secrets saved for {}: too many renamed connections look \
+             alike. If there were any, save them again for the new connections in Edit connection.",
+            some_names(crowded)
+        ));
+    }
+    (!said.is_empty()).then(|| said.join("\n"))
+}
+
+/// `names` in a sentence, the first ten and how many more.
+fn some_names(names: &[String]) -> String {
+    let (shown, more) = names.split_at(names.len().min(10));
+    match (shown, more.len()) {
+        ([], _) => String::new(),
+        ([one], 0) => one.clone(),
+        ([rest @ .., last], 0) => format!("{} and {last}", rest.join(", ")),
+        (_, more) => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 /// Per pair, whether an entry that can prove it belongs to it alone: exactly one old name holds
 /// the entry and exactly one new connection has its key.
-fn proven(store: &dyn SecretStore, probed: &[Probed]) -> Vec<bool> {
-    let holds = |key: &SecretKey| store.get(key).is_ok_and(|found| found.is_some());
+fn proven(read: &ReadOnce<'_>, probed: &[Probed]) -> Vec<bool> {
+    let holds = |key: &SecretKey| read.has(key).unwrap_or(false);
     let entries: Vec<Vec<LoginEntry>> = probed
         .iter()
         .map(|p| {

@@ -5,8 +5,9 @@ use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::rename_secret::not_moved_text;
 use dbento_app::rename_secret::{
-    Held, Probe, Probed, RenameKeys, adopt_held, bind_rename_keys, env_lines, env_notice, move_ask,
-    probe, probe_all, rename_keys, stays_line, still_renamed, withheld_keys,
+    Held, Probe, Probed, RenameKeys, adopt_held, bind_rename_keys, env_lines, env_notice,
+    left_behind_text, move_ask, probe, probe_all, rename_keys, stays_line, still_renamed,
+    withheld_keys,
 };
 use dbento_core::{
     Edit, MemoryStore, RenameMatch, Secret, SecretError, SecretKey, SecretRename, SecretStore,
@@ -1595,7 +1596,7 @@ fn withheld_keys_bind_to_the_same_ca() {
     let today = bind_rename_keys(today).unwrap();
     let store = MemoryStore::new();
     save(&store, &today.password.as_ref().unwrap().0);
-    let probed = probe_all(&store, stored(&old, &new, &home));
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
     assert_eq!(probed[0].keys, today);
     assert!(probed[0].held.as_ref().unwrap().silent.password);
 }
@@ -1614,7 +1615,7 @@ fn two_look_alikes_are_told_apart_by_the_keychain() {
     let store = MemoryStore::new();
     save(&store, &old.secret_target("a").unwrap());
     save(&store, &old.secret_target("b").unwrap());
-    let probed = probe_all(&store, stored(&old, &new, &home));
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
     assert_eq!(kept(&probed), [("a", "d"), ("b", "c")]);
     for p in &probed {
         let held = p.held.as_ref().unwrap();
@@ -1622,7 +1623,7 @@ fn two_look_alikes_are_told_apart_by_the_keychain() {
     }
     // With one password saved, only that one's pair is known.
     store.delete(&old.secret_target("b").unwrap()).unwrap();
-    let probed = probe_all(&store, stored(&old, &new, &home));
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
     assert_eq!(kept(&probed), [("a", "d")]);
 }
 
@@ -1640,17 +1641,21 @@ fn equal_pins_move_neither() {
     let store = MemoryStore::new();
     save(&store, &old.secret_target("a").unwrap());
     assert!(
-        probe_all(&store, stored(&old, &new, &home)).is_empty(),
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty(),
         "two new names have the held key"
     );
     let one = at_w(&pg("c", "alice:x", "d", ""));
     assert_eq!(
-        kept(&probe_all(&store, stored(&old, &one, &home))),
+        kept(&probe_all(&store, stored(&old, &one, &home)).moves),
         [("a", "c")]
     );
     save(&store, &old.secret_target("b").unwrap());
     assert!(
-        probe_all(&store, stored(&old, &one, &home)).is_empty(),
+        probe_all(&store, stored(&old, &one, &home))
+            .moves
+            .is_empty(),
         "two old names hold it"
     );
 }
@@ -1666,12 +1671,16 @@ fn a_shared_proxy_password_proves_nothing() {
     let store = MemoryStore::new();
     save(&store, &old.proxy_password_target("a").unwrap());
     assert_eq!(
-        kept(&probe_all(&store, stored(&old, &new, &home))),
+        kept(&probe_all(&store, stored(&old, &new, &home)).moves),
         [("a", "c")],
         "held once, it tells"
     );
     save(&store, &old.proxy_password_target("b").unwrap());
-    assert!(probe_all(&store, stored(&old, &new, &home)).is_empty());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1682,7 +1691,11 @@ fn a_shared_proxy_password_is_no_proof_of_a_withheld_login() {
     let new = at_w(&one("c", "bob:y"));
     let store = MemoryStore::new();
     save(&store, &old.proxy_password_target("a").unwrap());
-    assert!(probe_all(&store, stored(&old, &new, &home)).is_empty());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1698,7 +1711,131 @@ fn one_old_name_proven_for_two_new_ones_moves_nothing() {
     for name in ["c", "d"] {
         save(&store, &new.secret_target(name).unwrap().renamed("a"));
     }
-    assert!(probe_all(&store, stored(&old, &new, &home)).is_empty());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
+}
+
+/// Counts the reads of each key, which all fail with `fails` when that is set.
+struct Counting {
+    inner: MemoryStore,
+    fails: Option<SecretError>,
+    reads: std::sync::Mutex<Vec<SecretKey>>,
+}
+impl SecretStore for Counting {
+    fn get(&self, k: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.reads.lock().unwrap().push(k.clone());
+        match &self.fails {
+            Some(e) => Err(e.clone()),
+            None => self.inner.get(k),
+        }
+    }
+    fn set(&self, k: &SecretKey, s: &Secret) -> Result<(), SecretError> {
+        self.inner.set(k, s)
+    }
+    fn delete(&self, k: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(k)
+    }
+}
+
+/// `name` for `user` on `db` through the bastion that every such connection shares.
+fn bastioned(name: &str, user: &str, db: &str) -> String {
+    format!(
+        "{}[connections.{name}.ssh]\nhost = \"jump\"\nuser = \"ops\"\n",
+        pg(name, user, db, "")
+    )
+}
+
+#[test]
+fn a_check_reads_each_key_once() {
+    let (_d, home) = temp_home();
+    let four = |names: [&str; 4]| {
+        let one = |(i, name): (usize, &&str)| bastioned(name, &format!("u{i}:p"), "d");
+        at_w(&names.iter().enumerate().map(one).collect::<String>())
+    };
+    let (old, new) = (four(["a", "b", "c", "d"]), four(["e", "f", "g", "h"]));
+    for fails in [None, Some(locked())] {
+        let store = Counting {
+            inner: MemoryStore::new(),
+            fails,
+            reads: std::sync::Mutex::default(),
+        };
+        save(&store.inner, &old.secret_target("a").unwrap());
+        probe_all(&store, stored(&old, &new, &home));
+        let reads = store.reads.into_inner().unwrap();
+        assert!(!reads.is_empty());
+        for (i, key) in reads.iter().enumerate() {
+            assert!(!reads[..i].contains(key), "{key:?} was read again");
+        }
+    }
+}
+
+#[test]
+fn look_alikes_that_stay_behind_are_named() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d1"),
+            bastioned(b, "bob:y", "d2")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("c", "e"));
+    let ssh = |name: &str| old.ssh_password_target(name, "ops@jump:22").unwrap();
+    let left = |store: &MemoryStore| probe_all(store, stored(&old, &new, &home)).left;
+    let store = MemoryStore::new();
+    assert!(left(&store).is_empty(), "nothing is saved");
+    save(&store, &ssh("a"));
+    save(&store, &ssh("b"));
+    assert_eq!(left(&store), ["a", "b"]);
+    // One known pair leaves the other name's connection as the only one still in doubt.
+    save(&store, &old.secret_target("a").unwrap());
+    assert_eq!(left(&store), ["b"]);
+    save(&store, &old.secret_target("b").unwrap());
+    assert!(left(&store).is_empty(), "both are known");
+}
+
+#[test]
+fn an_old_name_whose_only_candidate_went_to_another_is_not_named() {
+    let (_d, home) = temp_home();
+    let old = at_w(&format!(
+        "{}{}",
+        bastioned("a", "alice:x", "d"),
+        bastioned("b", "bob:y", "d")
+    ));
+    let new = at_w(&bastioned("c", "alice:x", "d"));
+    let store = MemoryStore::new();
+    save(&store, &old.secret_target("a").unwrap());
+    save(
+        &store,
+        &old.ssh_password_target("b", "ops@jump:22").unwrap(),
+    );
+    let all = probe_all(&store, stored(&old, &new, &home));
+    assert_eq!(kept(&all.moves), [("a", "c")]);
+    assert!(all.left.is_empty(), "{:?}", all.left);
+}
+
+#[test]
+fn the_left_behind_notice_names_at_most_ten() {
+    let names = |n: usize| (0..n).map(|i| format!("c{i:02}")).collect::<Vec<_>>();
+    assert_eq!(left_behind_text(&[], &[]), None);
+    assert_eq!(
+        left_behind_text(&["a".into(), "b".into()], &[]).unwrap(),
+        "Secrets saved for a and b stay under the old names: with their logins withheld, the renamed connections look alike, so Dbento can't tell which is which. Save the passwords again for the new connections in Edit connection."
+    );
+    let crowded = left_behind_text(&[], &names(12)).unwrap();
+    assert!(
+        crowded.starts_with("Dbento didn't look for secrets saved for c00, ")
+            && crowded.contains("c09 and 2 more: too many renamed connections look alike."),
+        "{crowded}"
+    );
+    let both = left_behind_text(&["a".into()], &names(1)).unwrap();
+    assert!(
+        both.contains("for a stay") && both.contains("for c00:"),
+        "{both}"
+    );
 }
 
 /// What `probe_all` finds for `a` renamed to `b`, with the slots `saved` picks held under `a`.
@@ -1713,8 +1850,8 @@ fn split(
     for slot in saved(&pairs[0].1) {
         save(&store, &slot.as_ref().expect("the slot has a key").0);
     }
-    let mut probed = probe_all(&store, pairs);
-    assert_eq!(probed.len(), 1);
+    let mut probed = probe_all(&store, pairs).moves;
+    assert_eq!(probed.len(), 1, "one rename");
     probed.remove(0).held.unwrap()
 }
 
@@ -1819,7 +1956,7 @@ fn a_jump_host_secret_is_its_own_proof() {
     let pairs = stored(&old, &at_w(&full("b", &known)), &home);
     let store = MemoryStore::new();
     save(&store, &hpp("a", "h:3@bastion:22"));
-    let held = probe_all(&store, pairs).remove(0).held.unwrap();
+    let held = probe_all(&store, pairs).moves.remove(0).held.unwrap();
     assert!(held.silent.ssh_jump && !held.ask.movable(), "{held:?}");
 }
 
@@ -1831,7 +1968,11 @@ fn an_exact_pair_is_silent_and_a_same_login_pair_asks() {
         let keys = rename_keys(&old, &new, &r, None);
         let store = MemoryStore::new();
         save(&store, &old.secret_target("a").unwrap());
-        let held = probe_all(&store, vec![(r, keys)]).remove(0).held.unwrap();
+        let held = probe_all(&store, vec![(r, keys)])
+            .moves
+            .remove(0)
+            .held
+            .unwrap();
         assert_eq!(
             (held.silent.movable(), held.ask.movable()),
             (silent, !silent)
@@ -1844,7 +1985,7 @@ fn an_unreadable_ca_is_an_error_and_proves_nothing() {
     let (_d, home) = temp_home();
     let ca = |name: &str| pg(name, "u:1", "d", "tls_ca = \"gone.pem\"\n");
     let one = stored(&at_w(&ca("a")), &at_w(&ca("b")), &home);
-    let probed = probe_all(&MemoryStore::new(), one);
+    let probed = probe_all(&MemoryStore::new(), one).moves;
     assert!(
         matches!(probed[0].held, Err(SecretError::TlsCaUnreadable { .. })),
         "{:?}",
@@ -1853,7 +1994,7 @@ fn an_unreadable_ca_is_an_error_and_proves_nothing() {
     let old = at_w(&format!("{}{}", ca("a"), ca("b")));
     let many = stored(&old, &at_w(&ca("c")), &home);
     assert_eq!(many.len(), 2);
-    assert!(probe_all(&MemoryStore::new(), many).is_empty());
+    assert!(probe_all(&MemoryStore::new(), many).moves.is_empty());
 }
 
 #[test]
@@ -2062,4 +2203,72 @@ fn open_two_colon_users_are_compared_by_their_real_values(cx: &mut TestAppContex
     });
     assert!(!present(cx, a.win, "confirm-dialog"));
     assert!(a.holds(&a.password("c")) && !a.holds(&a.password("c2")));
+}
+
+#[gpui_kit::test]
+fn closed_look_alikes_that_stay_behind_are_said_once(cx: &mut TestAppContext) {
+    let two = |a: &str, b: &str| {
+        format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d1"),
+            bastioned(b, "bob:y", "d2")
+        )
+    };
+    let a = app(cx, &with_zw(&two("a", "b")), memory(), no_env());
+    let ssh = |name: &str| SecretKey::ssh_password(&a.dir, name, "ops@jump:22");
+    a.save(&ssh("a"));
+    a.save(&ssh("b"));
+    let masked = two("a", "b")
+        .replace("alice:x", "(withheld)")
+        .replace("bob:y", "(withheld)");
+    let seen = format!("{LITE}{}", with_zw(&masked));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &with_zw(&two("c", "e")));
+    wait_real(cx, "the notice", |cx| present(cx, win, "save-error-ok"));
+    let detail = label_of(cx, win, "confirm-detail").unwrap();
+    assert!(
+        detail.contains("Secrets saved for a and b stay") && !detail.contains(SECRET),
+        "{detail}"
+    );
+    click_id(cx, win, "save-error-ok");
+    cx.run_until_parked();
+    assert!(!present(cx, win, "confirm-dialog"), "one notice for both");
+    let saved = ["a", "b"].map(|name| a.holds(&ssh(name)));
+    let moved = ["c", "e"].map(|name| a.holds(&ssh(name)));
+    assert_eq!((saved, moved), ([true; 2], [false; 2]));
+    // The next start finds only the ride-along rename.
+    wait_real(cx, "the new snapshot", |_| {
+        a.seen_on_disk()
+            .is_some_and(|s| s.contains("[connections.e]"))
+    });
+    let body = format!("{LITE}{}{}", two("c", "e"), zw("zw2"));
+    std::fs::write(a.dir.join("dbento.toml"), body).unwrap();
+    let win = a.restart(cx);
+    a.witnessed(cx);
+    assert!(!present(cx, win, "confirm-dialog"));
+}
+
+#[gpui_kit::test]
+fn closed_a_withheld_rename_without_a_keychain_keeps_the_entry(cx: &mut TestAppContext) {
+    let store = Arc::new(Broken {
+        inner: MemoryStore::new(),
+        get: Some(unavailable()),
+        set_fails: false,
+    });
+    let shared = Arc::clone(&store) as Arc<dyn SecretStore>;
+    let a = app(cx, &pg("nopg", "alice:x", "x", ""), shared, no_env());
+    let old = a.password("nopg");
+    a.save(&old);
+    let seen = format!("{LITE}{}", pg("nopg", "(withheld)", "x", ""));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &pg("pg2", "alice:x", "x", ""));
+    wait_real(cx, "the new snapshot", |_| {
+        a.seen_on_disk()
+            .is_some_and(|s| s.contains("[connections.pg2]"))
+    });
+    cx.run_until_parked();
+    assert!(
+        !present(cx, win, "confirm-dialog"),
+        "no error and no question"
+    );
+    assert!(store.inner.get(&old).unwrap().is_some());
+    assert!(store.inner.get(&a.password("pg2")).unwrap().is_none());
 }

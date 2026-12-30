@@ -106,8 +106,8 @@ use crate::query_tab::{
 };
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
-    OldList, Probed, adopt_held, env_lines, env_notice, move_ask, not_moved_text, probe_all,
-    stays_line, still_renamed,
+    Listed, OldList, Probed, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
+    not_moved_text, probe_all, stays_line, still_renamed,
 };
 use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
 use crate::results::ResultLedger;
@@ -5392,15 +5392,18 @@ impl Shell {
         let env = Arc::clone(&self.services.env);
         cx.spawn_in(window, async move |this, cx| {
             let (probing, listed) = (Arc::clone(&store), Arc::clone(&new));
-            let jobs = cx
+            let (checked, crowded) = cx
                 .background_executor()
                 .spawn(async move {
-                    let renames = old.renames(&listed, home.as_ref());
-                    probe_all(&*probing, renames)
+                    let Listed { pairs, crowded } = old.renames(&listed, home.as_ref());
+                    (probe_all(&*probing, pairs), crowded)
                 })
                 .await;
+            if let Some(detail) = left_behind_text(&checked.left, &crowded) {
+                let _ = cx.update(|w, cx| show_error("Passwords not moved", detail, w, cx));
+            }
             let mut lines = Vec::new();
-            for Probed { rename, keys, held } in jobs {
+            for Probed { rename, keys, held } in checked.moves {
                 let held = match held {
                     Ok(held) => held,
                     Err(e) => {

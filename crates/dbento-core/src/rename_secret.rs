@@ -75,7 +75,13 @@ pub struct ClosedRenames {
     /// The pairs, sorted by `from`, then `to`. A name is in several of them only while all of
     /// those are `Withheld`, since only the keychain can tell them apart.
     pub renames: Vec<SecretRename>,
+    /// The old names of the groups left out for having over MAX_LOOK_ALIKES pairs, sorted.
+    pub crowded: Vec<String>,
 }
+
+/// The most pairs an ambiguous group may have, ten connections on each side: every pair costs
+/// keychain reads.
+const MAX_LOOK_ALIKES: usize = 100;
 
 /// The renames between the stored list `seen` and `new`, masked on both sides. None when `seen`
 /// can't be read.
@@ -84,13 +90,18 @@ pub fn closed_renames(seen: &str, new: &Workspace) -> Option<ClosedRenames> {
     let (new, new_names) = masked_list(new.source_text(), new)?;
     let pairs = candidates(&old, &old_names, &new, &new_names, masked_pair);
     let withheld = |r: &SecretRename| matches!(r.matched, RenameMatch::Withheld { .. });
-    let mut renames: Vec<SecretRename> = groups(pairs)
+    let (crowded, kept): (Vec<_>, Vec<_>) = groups(pairs)
         .into_iter()
         .filter(|group| group.len() == 1 || group.iter().all(withheld))
-        .flatten()
-        .collect();
+        .partition(|group| group.len() > MAX_LOOK_ALIKES);
+    let crowded: BTreeSet<String> = crowded.into_iter().flatten().map(|r| r.from).collect();
+    let mut renames: Vec<SecretRename> = kept.into_iter().flatten().collect();
     renames.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
-    Some(ClosedRenames { old, renames })
+    Some(ClosedRenames {
+        old,
+        renames,
+        crowded: crowded.into_iter().collect(),
+    })
 }
 
 /// `text` masked and read as a list of `current`'s folder, and every name in it. A connection
