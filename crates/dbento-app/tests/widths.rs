@@ -67,6 +67,7 @@ fn the_grid_sizes_data_columns_from_the_first_batch(cx: &mut TestAppContext) {
             selection: Default::default(),
             range: None,
             editing: None,
+            away: Default::default(),
             menu_target: Default::default(),
             menu_cell: None,
             divider_hover: Default::default(),

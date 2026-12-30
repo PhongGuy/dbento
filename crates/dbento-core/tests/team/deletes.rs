@@ -828,7 +828,7 @@ fn an_ignored_database_comes_back_too_and_whatever_is_in_the_way_stays() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use crate::support::{Settled, alone, at_every_call};
+    use crate::support::{Settled, alone_wrapped, at_every_call};
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -942,7 +942,7 @@ mod unix {
 
     #[test]
     fn bringing_back_stopped_at_any_call_loses_nothing() {
-        alone(back_stopped_at_any_call);
+        alone_wrapped(back_stopped_at_any_call);
     }
 
     fn back_stopped_at_any_call() {

@@ -2,9 +2,10 @@
 use crate::support;
 use crate::support::{Opened, label_of, launched, present, wait_real};
 use dbento_app::app::AppPaths;
+use dbento_app::results_pane::ResultsPane;
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
                  INSERT INTO t VALUES (1, 'b'), (2, 'a');";
@@ -255,4 +256,70 @@ fn a_window_close_during_a_tab_close_question_closes_when_nothing_is_lost(cx: &m
     wait_real(cx, "the window to close", |cx| {
         cx.update(|cx| cx.windows().is_empty())
     });
+}
+
+// Types "zz" over the first row's name, leaving its editor open.
+fn type_in_cell(cx: &mut TestAppContext, o: &Opened) {
+    let pane = pane(cx, o);
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| {
+            assert!(p.begin_edit(0, 2, w, cx), "the cell opens")
+        });
+        w.render_frame(cx);
+        w.input("zz", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        pane.read_with(cx, |p, _| p.editing().is_some()),
+        "still open"
+    );
+    let edits = o.model(cx).read_with(cx, |m, _| m.edits().len());
+    assert_eq!(edits, 0, "nothing is staged yet");
+}
+fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
+    o.shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
+}
+
+#[gpui_kit::test]
+fn disconnecting_names_the_text_in_an_open_cell_editor(cx: &mut TestAppContext) {
+    let o = t(cx);
+    type_in_cell(cx, &o);
+    let disconnect = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            o.shell.update(cx, |s, cx| s.disconnect("lite", w, cx))
+        })
+        .unwrap();
+        dialog(cx, &o);
+    };
+    disconnect(cx);
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Disconnecting drops it.")
+    );
+    click(cx, &o, "discard-keep");
+    let m = o.model(cx);
+    assert_eq!(m.read_with(cx, |m, _| m.edits().len()), 1, "Keep stages it");
+    disconnect(cx);
+    click(cx, &o, "discard-close");
+    assert!(m.read_with(cx, |m, _| m.edits().is_empty() && m.events().is_none()));
+}
+
+#[gpui_kit::test]
+fn closing_several_tabs_names_the_text_in_an_open_cell_editor(cx: &mut TestAppContext) {
+    let o = t(cx);
+    type_in_cell(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| {
+            s.open_connection(0, w, cx);
+            s.close_tabs_except(None, w, cx);
+        })
+    })
+    .unwrap();
+    dialog(cx, &o);
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Closing the tabs drops it.")
+    );
 }

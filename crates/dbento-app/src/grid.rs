@@ -10,6 +10,7 @@ use std::rc::Rc;
 use dbento_core::{
     CellRef, ColumnInfo, EditValue, Engine, FilterTextError, FkDirection, display_key,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
@@ -22,6 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
+use crate::away_editor::AwayEditor;
 use crate::grid_menu::GridTarget;
 use crate::results::ResultStore;
 use crate::runner::RunnerTuning;
@@ -124,6 +126,8 @@ pub struct ResultsDelegate {
     pub range: Option<GridSelection>,
     /// The open in-cell editor: table row, full table column (data + 1) and its input.
     pub editing: Option<(usize, usize, Entity<InputState>)>,
+    /// Draws that input while its cell is out of view.
+    pub away: AwayEditor,
     /// Where the last right-click landed, shared with the pane, whose context menu reads it.
     pub menu_target: Rc<Cell<GridTarget>>,
     /// The cell inside the range that the open grid menu acts on, which holds the kit's cursor
@@ -758,6 +762,9 @@ impl TableDelegate for ResultsDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let fields = self.filter_row(cx);
+        if col_ix == 0 {
+            self.away.start();
+        }
         // The gutter is the header's first cell, so it tells the space after the last one.
         if let Some(filter) = self.filter.as_mut().filter(|_| col_ix == 0) {
             filter.band = fields;
@@ -809,7 +816,12 @@ impl TableDelegate for ResultsDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let rest = h_flex().w_3().h_full().flex_shrink_0();
+        let input = self.editing.as_ref().map(|(_, _, input)| input.clone());
+        let rest = h_flex()
+            .w_3()
+            .h_full()
+            .flex_shrink_0()
+            .children(self.away.element(input));
         let band = (self.filter.as_mut()).is_some_and(|f| std::mem::take(&mut f.band));
         if !band {
             return rest;
@@ -993,6 +1005,7 @@ impl TableDelegate for ResultsDelegate {
             // The input takes the cell's place with the text where the cell drew it; stopping
             // the click keeps the kit from escalating a click inside it to a row selection.
             let numeric = self.numeric(col_ix, cx);
+            let drawn = self.away.drawn();
             let editor = div()
                 .id("cell-editor")
                 .key_context("CellEditor")
@@ -1001,6 +1014,7 @@ impl TableDelegate for ResultsDelegate {
                 .flex()
                 .items_center()
                 .on_click(|_, _, cx| cx.stop_propagation())
+                .on_prepaint(move |_, _, _| drawn.set(true))
                 .child(
                     Input::new(input)
                         .appearance(false)

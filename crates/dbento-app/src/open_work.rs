@@ -1,14 +1,24 @@
 //! What is open or running in a window beside its tabs and would be lost with it: the dialogs
-//! someone types into, a running import and an export still writing. Whoever starts such work
+//! someone types into, a running import and a file still being written. Whoever starts such work
 //! holds an entry for as long as it lasts, and the shell asks about the entries at risk.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+use async_channel::{Receiver, Sender};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::dialog::{Dialog, DialogId};
 use gpui_kit::{App, Global, SharedString, Window, WindowId};
+
+/// How far an import has come while closing would still undo it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStage {
+    /// Rows are on their way to the table.
+    Loading,
+    /// Every row landed in a transaction that waits for Commit or Roll back.
+    Waiting,
+}
 
 /// One piece of work, by what a question calls it. Never the text typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +29,17 @@ pub enum Work {
     Params,
     /// The New index dialog.
     NewIndex,
-    /// An import into this table, running or waiting for Commit.
-    Import(String),
+    /// An import that is not committed.
+    Import {
+        /// The table it fills.
+        table: String,
+        /// Whether it loads or waits for Commit.
+        stage: ImportStage,
+    },
     /// An export of loaded rows to this file, still writing.
     LoadedExport(String),
+    /// A value being saved from the value panel to this file.
+    ValueFile(String),
 }
 
 impl Work {
@@ -30,7 +47,7 @@ impl Work {
     pub fn is_dialog(&self) -> bool {
         match self {
             Work::Name(_) | Work::Params | Work::NewIndex => true,
-            Work::Import(_) | Work::LoadedExport(_) => false,
+            Work::Import { .. } | Work::LoadedExport(_) | Work::ValueFile(_) => false,
         }
     }
 }
@@ -77,9 +94,11 @@ impl DialogSlot {
 
 struct Entry {
     id: u64,
-    work: Work,
+    work: RefCell<Work>,
     at_risk: Box<dyn Fn(&App) -> bool>,
     dialog: DialogSlot,
+    // How its Commit ended, once that was sent; until then None.
+    sent: RefCell<Option<Receiver<bool>>>,
 }
 
 /// Keeps one entry on its window's list; dropping it takes the entry off.
@@ -97,6 +116,19 @@ impl Hold {
             let _held = &self;
             build(dialog, window, cx)
         })
+    }
+
+    /// Names the work anew; it stays the same entry, so agreeing to lose it still counts.
+    pub fn set_work(&self, work: Work) {
+        self.0.work.replace(work);
+    }
+
+    /// Moves an import from [`held`] to [`commits`], since its Commit is on its way and closing
+    /// no longer undoes it. Send whether the rows were saved; dropping the sender counts as no.
+    pub fn commit_sent(&self) -> Sender<bool> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.0.sent.replace(Some(rx));
+        tx
     }
 
     /// The place of the dialog that [`open`](Self::open) opens.
@@ -125,9 +157,10 @@ pub fn hold(
     open.last += 1;
     let entry = Rc::new(Entry {
         id: open.last,
-        work,
+        work: RefCell::new(work),
         at_risk: Box::new(at_risk),
         dialog: DialogSlot::default(),
+        sent: RefCell::default(),
     });
     // Windows and work that are gone leave the list here, so it never outgrows what is open.
     open.windows.retain(|_, list| {
@@ -151,24 +184,53 @@ pub struct Held {
     pub dialog: DialogSlot,
 }
 
-/// The work of `window` that closing it now would lose, oldest first.
-pub fn held(window: &mut Window, cx: &mut App) -> Vec<Held> {
+// The entries of `window`, oldest first.
+fn entries(window: &Window, cx: &App) -> Vec<Rc<Entry>> {
     let id = window.window_handle().window_id();
-    let entries: Vec<Rc<Entry>> = cx
-        .try_global::<OpenWork>()
+    cx.try_global::<OpenWork>()
         .and_then(|open| open.windows.get(&id))
         .map(|list| list.iter().filter_map(Weak::upgrade).collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// An import whose Commit was sent and has not been answered.
+pub struct Commit {
+    /// The import's entry, as [`Held::id`].
+    pub id: u64,
+    /// The table it fills.
+    pub table: String,
+    /// Gets whether the rows were saved; closed without a word when that is unknown.
+    pub ended: Receiver<bool>,
+}
+
+/// The imports of `window` whose Commit is on its way, oldest first.
+pub fn commits(window: &Window, cx: &App) -> Vec<Commit> {
+    let sent = |e: Rc<Entry>| {
+        let ended = e.sent.borrow().clone()?;
+        let Work::Import { table, .. } = &*e.work.borrow() else {
+            return None;
+        };
+        let (id, table) = (e.id, table.clone());
+        Some(Commit { id, table, ended })
+    };
+    entries(window, cx).into_iter().filter_map(sent).collect()
+}
+
+/// The work of `window` that closing it now would lose, oldest first.
+pub fn held(window: &mut Window, cx: &mut App) -> Vec<Held> {
+    let entries = entries(window, cx);
     // A closed dialog stays mounted, and holds its entry, until it has left the screen. Asked
     // only beside a dialog's entry: a window still being built has no dialogs to ask about.
-    let dialogs = entries.iter().any(|e| e.work.is_dialog()) && window.has_active_dialog(cx);
+    let dialogs =
+        entries.iter().any(|e| e.work.borrow().is_dialog()) && window.has_active_dialog(cx);
     entries
         .into_iter()
-        .filter(|e| !e.work.is_dialog() || (dialogs && !e.dialog.closed()))
+        .filter(|e| e.sent.borrow().is_none())
+        .filter(|e| !e.work.borrow().is_dialog() || (dialogs && !e.dialog.closed()))
         .filter(|e| (e.at_risk)(cx))
         .map(|e| Held {
             id: e.id,
-            work: e.work.clone(),
+            work: e.work.borrow().clone(),
             dialog: e.dialog.clone(),
         })
         .collect()

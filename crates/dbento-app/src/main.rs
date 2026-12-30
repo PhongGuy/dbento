@@ -49,17 +49,10 @@ fn main() {
     if let Some(config) = std::env::var_os("DBENTO_APP_BENCH") {
         dbento_app::bench::main(config.into(), release_memory());
     }
-    // A panic that ends the app, or a signal, must not leave a ProxyCommand behind. A
-    // signal asks GPUI to quit, so the quit hooks flush settings and stop the proxies.
+    // A panic that ends the app, or a signal, must not leave a ProxyCommand behind. A signal
+    // asks GPUI to quit, so the quit hooks keep what was typed, flush settings and stop them.
     dbento_app::exit::stop_proxies_on_fatal_panic();
-    #[cfg(unix)]
-    let (quit_tx, quit_rx) = async_channel::bounded::<()>(1);
-    #[cfg(unix)]
-    if let Err(e) = dbento_app::exit::watch_signals(move || {
-        let _ = quit_tx.try_send(());
-    }) {
-        eprintln!("dbento: cannot watch for signals: {e}");
-    }
+    let quit_requests = dbento_app::exit::quit_on_signals();
     let opens = OpenQueue::new();
     let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
     let app = gpui_kit::application().with_assets(dbento_app::ui::AppAssets);
@@ -72,6 +65,8 @@ fn main() {
         }
     });
     app.run(move |cx| {
+        // First, so what was typed is on disk before any other quit hook runs.
+        dbento_app::quit_save::install(cx);
         dbento_app::theme::init_kit(cx);
         dbento_app::theme::install(cx);
         dbento_app::tokio_bridge::init(cx);
@@ -82,13 +77,7 @@ fn main() {
             }
         })
         .detach();
-        #[cfg(unix)]
-        cx.spawn(async move |cx| {
-            if quit_rx.recv().await.is_ok() {
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
+        quit_requests.serve(cx);
         // The real app follows outside edits to its workspace; test processes never ask to.
         dbento_app::workspace_reload::enable_watching(cx);
         // Only macOS hides the CLI in a bundle, so only there does the palette offer to link it.

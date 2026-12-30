@@ -2,10 +2,15 @@
 //! config, no system config and a home inside the sandbox.
 #![allow(dead_code)]
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use dbento_core::{
     BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, OpenConflict, Settle, StatePaths,
@@ -87,13 +92,20 @@ pub fn read(root: &Path, rel: &str) -> Option<String> {
     fs::read_to_string(root.join(rel)).ok()
 }
 
-/// The absolute path of the real git.
+/// The absolute path of the real git, looked up once per process.
 pub fn real_git() -> PathBuf {
-    let out = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .expect("sh runs");
-    PathBuf::from(String::from_utf8(out.stdout).expect("utf-8").trim())
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    let look = || {
+        if let Some(git) = std::env::var_os(REAL_GIT) {
+            return git.into();
+        }
+        let out = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("sh runs");
+        PathBuf::from(String::from_utf8(out.stdout).expect("utf-8").trim())
+    };
+    GIT.get_or_init(look).clone()
 }
 
 /// Where clone `w`, whose state is in the sandbox's `state`, keeps its conflicts.
@@ -154,7 +166,9 @@ impl Sandbox {
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new("git");
+        // Found once, and never the fake one. The shell of git for Windows has paths of its own.
+        let git = if cfg!(unix) { real_git() } else { "git".into() };
+        let mut cmd = Command::new(git);
         cmd.args(args).current_dir(cwd).envs(self.env());
         for who in ["AUTHOR", "COMMITTER"] {
             cmd.env(format!("GIT_{who}_NAME"), "Teammate");
@@ -187,8 +201,16 @@ impl Sandbox {
         format!("file://{}", self.path().join("origin.git").display())
     }
 
-    /// A bare `origin.git` on `main` holding `dbento.toml` and `queries/a.sql`.
+    /// A bare `origin.git` on `main` holding `dbento.toml` and `queries/a.sql`. Built once per
+    /// process and written from memory after that, as is the first clone of it.
     pub fn origin(&self) {
+        #[cfg(unix)]
+        seeded().origin.write(&self.path().join("origin.git"));
+        #[cfg(not(unix))]
+        self.build_origin();
+    }
+
+    fn build_origin(&self) {
         self.git(
             self.path(),
             &["init", "-q", "--bare", "-b", "main", "origin.git"],
@@ -204,6 +226,28 @@ impl Sandbox {
 
     /// A plain clone of origin at `<sandbox>/<name>` on `main`.
     pub fn clone_as(&self, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        if self.is_as_seeded() {
+            let (seeded, clone) = (seeded(), self.path().join(name));
+            seeded
+                .clone
+                .clone()
+                .moved(&seeded.root, self.path())
+                .write(&clone);
+            stamp_index(&clone, None);
+            return clone;
+        }
+        self.build_clone(name)
+    }
+
+    /// Whether a clone made now would be the first clone of [`Sandbox::origin`].
+    #[cfg(unix)]
+    fn is_as_seeded(&self) -> bool {
+        fs::read(self.path().join("gitconfig")).expect("gitconfig") == b""
+            && Tree::read(&self.path().join("origin.git")) == seeded().origin
+    }
+
+    fn build_clone(&self, name: &str) -> PathBuf {
         self.git(
             self.path(),
             &["clone", "-q", "-b", "main", &self.url(), name],
@@ -240,11 +284,20 @@ impl Sandbox {
         )
     }
 
-    /// Options whose `git` runs `body` with `$real` as the real one.
+    /// Options whose `git` runs `body` with `$real` as the real one and `$fake` as a folder of its
+    /// own. That `git` is a script in the source tree, so none has to be written for each call.
     #[cfg(unix)]
     pub fn wrapped(&self, body: &str) -> GitOptions {
-        let body = format!("real='{}'\n{body}", real_git().display());
-        self.options().env("PATH", self.fake_git("fake", &body))
+        let (real, fake) = (real_git(), self.path().join("fake"));
+        let at = fake.join("body");
+        fs::create_dir_all(&fake).expect("fake dir");
+        let vars = format!("real='{}'; fake='{}'", real.display(), fake.display());
+        fs::write(&at, format!("{vars}\n{body}\n")).expect("body");
+        let opts = self.options().env(FAKE_GIT, &at).env(REAL_GIT, real);
+        if std::env::var_os(REAL_GIT).is_some() {
+            return opts;
+        }
+        opts.env("PATH", format!("{BIN}:/usr/bin:/bin"))
     }
 
     /// Whether the server `bare` has any object with this text, in its history or not.
@@ -277,10 +330,191 @@ impl Sandbox {
         Sandbox { dir }
     }
 
+    /// A copy of this sandbox in which git takes for unchanged just what it does here. In a
+    /// [`Sandbox::copy`] every file is one that git has to read first.
+    #[cfg(unix)]
+    pub fn twin(&self, clones: &[&str]) -> Sandbox {
+        let dir = TempDir::new().expect("tempdir");
+        let tree = Tree::read(self.path()).moved(self.path(), dir.path());
+        tree.write(dir.path());
+        for clone in clones {
+            stamp_index(&dir.path().join(clone), Some(&self.path().join(clone)));
+        }
+        Sandbox { dir }
+    }
+
     #[cfg(unix)]
     pub fn hook(&self, name: &str, body: &str) {
         self.script(&self.path().join("origin.git/hooks").join(name), body);
     }
+}
+
+/// The folder with the `git` that runs [`FAKE_GIT`], the body of a [`Sandbox::wrapped`].
+#[cfg(unix)]
+const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/team/bin");
+#[cfg(unix)]
+const FAKE_GIT: &str = "DBENTO_TEAM_TEST_FAKE";
+const REAL_GIT: &str = "DBENTO_TEAM_TEST_GIT";
+
+/// What is at a path of a [`Tree`].
+#[cfg(unix)]
+#[derive(Clone, PartialEq)]
+enum Node {
+    Folder,
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+/// A folder held in memory, every path in it with its mode.
+#[cfg(unix)]
+#[derive(Clone, PartialEq)]
+struct Tree(BTreeMap<PathBuf, (u32, Node)>);
+
+#[cfg(unix)]
+impl Tree {
+    fn read(root: &Path) -> Tree {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![root.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).expect("folder") {
+                let path = entry.expect("entry").path();
+                let meta = fs::symlink_metadata(&path).expect("metadata");
+                let rel = path.strip_prefix(root).expect("inside").to_owned();
+                let node = if meta.is_symlink() {
+                    Node::Link(fs::read_link(&path).expect("link"))
+                } else if meta.is_dir() {
+                    folders.push(path);
+                    Node::Folder
+                } else {
+                    Node::File(fs::read(&path).expect("file"))
+                };
+                found.insert(rel, (meta.permissions().mode(), node));
+            }
+        }
+        Tree(found)
+    }
+
+    /// Writes it to `root`, a folder that is empty or missing. A folder sorts before its files.
+    fn write(&self, root: &Path) {
+        fs::create_dir_all(root).expect("root");
+        for (rel, (mode, node)) in &self.0 {
+            let path = root.join(rel);
+            match node {
+                Node::Folder => fs::create_dir(&path).expect("folder"),
+                Node::File(content) => fs::write(&path, content).expect("file"),
+                Node::Link(to) => {
+                    std::os::unix::fs::symlink(to, &path).expect("link");
+                    continue;
+                }
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).expect("mode");
+        }
+    }
+
+    /// The same for a sandbox at `new` instead of `old`: the configs and reflogs of clones name
+    /// their origin by its full path.
+    fn moved(mut self, old: &Path, new: &Path) -> Tree {
+        let [old, new] = [old, new].map(|path| path.to_str().expect("utf-8"));
+        for (_, node) in self.0.values_mut() {
+            if let Node::File(content) = node
+                && let Ok(text) = std::str::from_utf8(content)
+                && text.contains(old)
+            {
+                *content = text.replace(old, new).into_bytes();
+            }
+        }
+        self
+    }
+}
+
+/// What [`Sandbox::origin`] and the first [`Sandbox::clone_as`] make, built once per process.
+#[cfg(unix)]
+struct Seeded {
+    /// The sandbox it was built in, which is gone.
+    root: PathBuf,
+    origin: Tree,
+    clone: Tree,
+}
+
+#[cfg(unix)]
+fn seeded() -> &'static Seeded {
+    static SEEDED: OnceLock<Seeded> = OnceLock::new();
+    SEEDED.get_or_init(|| {
+        let sb = Sandbox::new();
+        sb.build_origin();
+        let origin = Tree::read(&sb.path().join("origin.git"));
+        let clone = Tree::read(&sb.build_clone("w"));
+        let root = sb.path().to_owned();
+        Seeded {
+            root,
+            origin,
+            clone,
+        }
+    })
+}
+
+/// Gives the entries in the index of clone `w` the file times and numbers of their files on the
+/// disk, as the checkout that wrote both would have: git takes any other file for a changed one.
+/// With `from`, the clone that `w` is a copy of, just those that were right there.
+#[cfg(unix)]
+fn stamp_index(w: &Path, from: Option<&Path>) {
+    use sha1::{Digest, Sha1};
+    use std::os::unix::ffi::OsStrExt;
+
+    let index = w.join(".git/index");
+    let mut bytes = fs::read(&index).expect("index");
+    assert!(
+        bytes.starts_with(b"DIRC\0\0\0\x02"),
+        "an index of version 2"
+    );
+    let count = u32::from_be_bytes(bytes[8..12].try_into().expect("four bytes"));
+    let mut at = 12;
+    for _ in 0..count {
+        // Ten numbers, the id of the text, two bytes of flags, then the name up to a zero.
+        let name = at + 62;
+        let len = bytes[name..].iter().position(|b| *b == 0).expect("name");
+        let rel = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[name..name + len]));
+        let is_right = from.is_none_or(|from| stat(&from.join(&rel)) == Some(old(&bytes, at)));
+        if is_right {
+            let new = stat(&w.join(&rel)).expect("a file of the index");
+            for (n, value) in PLACES.into_iter().zip(new) {
+                bytes[at + n..][..4].copy_from_slice(&value.to_be_bytes());
+            }
+        }
+        at += (62 + len + 8) / 8 * 8;
+    }
+    let end = bytes.len() - 20;
+    let sum = Sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
+    fs::write(index, bytes).expect("index");
+}
+
+/// Where an entry of the index has the numbers of [`stat`].
+#[cfg(unix)]
+const PLACES: [usize; 7] = [0, 4, 8, 12, 16, 20, 36];
+
+/// The numbers that the entry at `at` has now.
+#[cfg(unix)]
+fn old(index: &[u8], at: usize) -> [u32; 7] {
+    PLACES.map(|n| u32::from_be_bytes(index[at + n..][..4].try_into().expect("four bytes")))
+}
+
+/// Change time, write time, device, number and size of the file at `path`, cut to 32 bits as git
+/// does.
+#[cfg(unix)]
+fn stat(path: &Path) -> Option<[u32; 7]> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some([
+        meta.ctime() as u32,
+        meta.ctime_nsec() as u32,
+        meta.mtime() as u32,
+        meta.mtime_nsec() as u32,
+        meta.dev() as u32,
+        meta.ino() as u32,
+        meta.size() as u32,
+    ])
 }
 
 /// What a wrapped git leaves beside the clones to tell a test how the sync went.
@@ -309,8 +543,6 @@ impl Settled {
 /// its entries, their flags, and which of them have other file times than the disk.
 #[cfg(unix)]
 fn disk(sb: &Sandbox, w: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = sb.path().to_str().expect("utf-8");
     // A temporary file has a random name.
     let plain = |rel: &str| match rel.find("tmp") {
@@ -385,6 +617,23 @@ pub fn at_every_call(calls: usize, work: impl Fn(usize, bool) + Sync) {
 /// eight threads each take twice as long in one process. With `--test-threads=1` they run on the
 /// main thread, one after the other, and need no process.
 pub fn alone(work: impl FnOnce()) {
+    alone_with(&[], work);
+}
+
+/// [`alone`] for a test whose syncs run a [`Sandbox::wrapped`] git. The process finds that git on
+/// its own PATH: a call that brings a PATH along is started by a fork of the whole process, during
+/// which its other threads wait, and any other call is not.
+#[cfg(unix)]
+pub fn alone_wrapped(work: impl FnOnce()) {
+    let old = std::env::var("PATH").expect("PATH");
+    let real = real_git().into_os_string();
+    alone_with(
+        &[("PATH", format!("{BIN}:{old}").into()), (REAL_GIT, real)],
+        work,
+    );
+}
+
+fn alone_with(env: &[(&str, OsString)], work: impl FnOnce()) {
     const ALONE: &str = "DBENTO_TEAM_TEST_ALONE";
     let thread = std::thread::current();
     let name = thread.name().expect("a test's thread has its name");
@@ -393,6 +642,7 @@ pub fn alone(work: impl FnOnce()) {
     }
     let out = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", name, "--nocapture"])
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env(ALONE, "1")
         .output()
         .expect("test binary runs");

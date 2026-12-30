@@ -2,14 +2,23 @@
 //! process down, and SIGTERM, SIGHUP and SIGINT quit the app with a bounded wait, so no
 //! stalled tunnel outlives it.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
+
+use gpui_kit::App;
 
 /// How long after the first signal the app may take to quit before it is stopped anyway.
 pub const BACKSTOP: Duration = Duration::from_secs(3);
 
+/// How long after the first signal a second one still leaves the quit time to write what was
+/// typed. A logout sends SIGTERM and SIGHUP together, so a second signal is not impatience.
+pub const SECOND_GRACE: Duration = Duration::from_millis(1500);
+
 /// The exit code the first signal asked for, 0 until one arrives.
 static SIGNALLED: AtomicI32 = AtomicI32::new(0);
+
+/// Whether the quit has written what was typed, or run out of time for it.
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// 128 plus the first signal's number once one arrived, else `None` (always `None` off Unix).
 pub fn signalled() -> Option<i32> {
@@ -20,11 +29,53 @@ pub fn signalled() -> Option<i32> {
 }
 
 /// Watches SIGTERM, SIGHUP and SIGINT on its own thread; registered before this returns.
-/// The first signal records its code, then calls `request_quit`. A second signal, or
-/// [`BACKSTOP`] after the first, runs `stop_proxies()` and exits with the first signal's code.
+/// The first signal records its code, then calls `request_quit`. [`BACKSTOP`] after it, or on a
+/// second signal, `stop_proxies()` runs and the app exits with the first signal's code; before
+/// [`work_kept`] a second signal only cuts the wait to [`SECOND_GRACE`] after the first.
 #[cfg(unix)]
 pub fn watch_signals(request_quit: impl Fn() + Send + 'static) -> std::io::Result<()> {
     unix::watch(request_quit)
+}
+
+/// Records that what was typed is written, or was given its time: from here on a second
+/// signal ends the app at once.
+pub fn work_kept() {
+    KEPT.store(true, Ordering::SeqCst);
+}
+
+/// The quit a signal asks for, on its way to the app.
+pub struct QuitRequests(#[cfg(unix)] async_channel::Receiver<()>);
+
+/// Starts [`watch_signals`] with a quit as its request, before there is an app to quit; a
+/// failure is logged and leaves the signals alone. Off Unix nothing is watched.
+pub fn quit_on_signals() -> QuitRequests {
+    #[cfg(unix)]
+    {
+        let (ask, asked) = async_channel::bounded::<()>(1);
+        if let Err(e) = watch_signals(move || {
+            let _ = ask.try_send(());
+        }) {
+            eprintln!("dbento: cannot watch for signals: {e}");
+        }
+        QuitRequests(asked)
+    }
+    #[cfg(not(unix))]
+    QuitRequests()
+}
+
+impl QuitRequests {
+    /// Quits `cx` once a signal asked for it, one that came before this call included.
+    pub fn serve(self, cx: &App) {
+        #[cfg(unix)]
+        cx.spawn(async move |cx| {
+            if self.0.recv().await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        #[cfg(not(unix))]
+        let _ = cx;
+    }
 }
 
 /// Installs a panic hook that chains the previous one (which runs first) and, for a fatal
@@ -47,7 +98,7 @@ mod unix {
 
     use tokio::signal::unix::{SignalKind, signal};
 
-    use super::{BACKSTOP, SIGNALLED};
+    use super::{BACKSTOP, KEPT, SECOND_GRACE, SIGNALLED};
 
     /// The thread whose panic ends the app; the first install wins.
     static MAIN: OnceLock<ThreadId> = OnceLock::new();
@@ -87,7 +138,9 @@ mod unix {
                 };
                 let _ = registered.send(Ok(()));
                 runtime.block_on(async move {
+                    // In order, so a logout's TERM and HUP, seen at once, count as TERM first.
                     let kind = tokio::select! {
+                        biased;
                         Some(()) = term.recv() => SignalKind::terminate(),
                         Some(()) = hup.recv() => SignalKind::hangup(),
                         Some(()) = int.recv() => SignalKind::interrupt(),
@@ -98,14 +151,21 @@ mod unix {
                     let code = 128 + kind.as_raw_value();
                     let _ = SIGNALLED.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
                     // The backstop counts from the signal, so a slow quit request cannot delay it.
-                    let backstop = tokio::time::Instant::now() + BACKSTOP;
+                    let first = tokio::time::Instant::now();
+                    let mut until = first + BACKSTOP;
                     request_quit();
-                    // A clean quit ends the process before either of these fires.
-                    tokio::select! {
-                        Some(()) = term.recv() => {}
-                        Some(()) = hup.recv() => {}
-                        Some(()) = int.recv() => {}
-                        () = tokio::time::sleep_until(backstop) => {}
+                    // A clean quit ends the process before this loop does.
+                    loop {
+                        tokio::select! {
+                            Some(()) = term.recv() => {}
+                            Some(()) = hup.recv() => {}
+                            Some(()) = int.recv() => {}
+                            () = tokio::time::sleep_until(until) => break,
+                        }
+                        if KEPT.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        until = first + SECOND_GRACE;
                     }
                     dbento_core::stop_proxies();
                     std::process::exit(super::signalled().unwrap_or(code))
