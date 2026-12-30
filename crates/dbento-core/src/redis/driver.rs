@@ -582,6 +582,7 @@ impl Driver for RedisSession {
                     | ConnectError::Unsupported { .. }
                     | ConnectError::SshConnect { .. }
                     | ConnectError::SshAuth { .. }
+                    | ConnectError::LoginInField { .. }
                     | ConnectError::SshUnsupported { .. }
                     | ConnectError::SshHostKeyUnknown { .. }
                     | ConnectError::SshHostKeyChanged { .. }

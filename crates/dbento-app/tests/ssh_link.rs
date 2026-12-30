@@ -249,6 +249,8 @@ fn connect_auth_and_tunnel_failures_have_their_fixes() {
     };
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     let tunnel = ConnectError::SshTunnel {
         message: "forwarding off".into(),
@@ -287,6 +289,8 @@ fn an_unknown_key_becomes_a_prompt_with_its_fingerprint() {
     assert_eq!(p.key, key, "the key trusting stores");
     let other = ConnectError::SshAuth {
         message: "no".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert!(
         unknown_key("tun", &other).is_none(),
@@ -339,6 +343,8 @@ fn a_message_without_its_own_fix_line_carries_the_ssh_fix() {
     let c = ctx(dir.path());
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         connect_message("tun", &auth, &c),
@@ -423,6 +429,8 @@ fn every_ssh_variant_is_an_ssh_failure() {
         },
         ConnectError::SshAuth {
             message: "no method left".into(),
+            hop: None,
+            missing: Vec::new(),
         },
         ConnectError::SshUnsupported {
             message: "Match".into(),
@@ -453,6 +461,8 @@ fn an_ssh_failure_text_drops_the_database_secret_hint() {
     let c = ctx(dir.path());
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         failure_text("tun", &auth, Some("set DBENTO_SECRET_TUN"), &c),
@@ -713,6 +723,8 @@ fn a_hop_prompt_carries_its_route_and_a_hop_sign_in_hint_names_no_secret() {
         message:
             "could not sign in as ops@bastion:22 (jump host 1 of 1); tried agent: none reachable"
                 .into(),
+        hop: Some((1, 1)),
+        missing: Vec::new(),
     };
     let hint = ssh_hint("tun", &hop, &ctx).unwrap();
     assert_eq!(
@@ -734,6 +746,8 @@ fn a_hop_prompt_carries_its_route_and_a_hop_sign_in_hint_names_no_secret() {
     );
     let direct = ConnectError::SshAuth {
         message: "could not sign in as ops@db:22; tried password: rejected".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         ssh_hint("tun", &direct, &ctx).as_deref(),

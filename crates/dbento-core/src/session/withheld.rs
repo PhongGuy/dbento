@@ -1,0 +1,213 @@
+//! What a connect error may still say when a field of its connection may hold a login. A server,
+//! a driver or a command can quote that field back in any form, so none of their words are shown.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
+use super::ConnectError;
+use crate::ConnectionConfig;
+use dbento_workspace::{FieldKind, WITHHELD, shown, shown_login};
+
+/// Why a message is missing, naming the flagged `field`.
+pub(crate) fn because(field: &str) -> String {
+    match field {
+        // A `:` in a user is legal, so these only may hold a password.
+        "user" | "read_only_user" | "ai.user" | "ssh.user" | "ssh.jump" | "uri" => {
+            format!("Its message is withheld, because `{field}` may hold a password.")
+        }
+        _ => format!("Its message is withheld, because `{field}` looks like it holds a login."),
+    }
+}
+
+/// The first field of `conn` that may hold a login.
+pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
+    conn.login_fields().first().map(|field| field.key())
+}
+
+impl ConnectError {
+    /// This error as `conn` may show it: unchanged, or, with a flagged field, its kind and address
+    /// with fixed words in place of its message. Every variant is built anew and each field named,
+    /// so a new one does not compile until it says what it may show.
+    pub(crate) fn withheld(self, conn: &ConnectionConfig) -> ConnectError {
+        let Some(field) = first_flagged(conn) else {
+            return self;
+        };
+        let because = because(field);
+        let say = |what: &str| format!("{what} {because}");
+        let failed = || say("could not connect.");
+        let unable = || say("the connection needs something Dbento can't do.");
+        match self {
+            ConnectError::NotFound { path } => ConnectError::NotFound {
+                path: file_shown(conn, &path),
+            },
+            ConnectError::Open { message } => {
+                drop(message);
+                ConnectError::Open { message: failed() }
+            }
+            ConnectError::Refused { address, message } => {
+                drop(message);
+                ConnectError::Refused {
+                    address: address_shown(FieldKind::Host, &address),
+                    message: say("nothing accepts connections there."),
+                }
+            }
+            ConnectError::Tls { host, message } => {
+                drop(message);
+                ConnectError::Tls {
+                    host: host_shown(&host),
+                    message: failed(),
+                }
+            }
+            ConnectError::TlsFile {
+                host,
+                setting,
+                path,
+                reason,
+            } => {
+                drop(reason);
+                ConnectError::TlsFile {
+                    host: host_shown(&host),
+                    setting,
+                    path: path_shown(&path),
+                    reason: failed(),
+                }
+            }
+            ConnectError::InvalidTimeout { timeout } => ConnectError::InvalidTimeout { timeout },
+            ConnectError::Unsupported { reason } => {
+                drop(reason);
+                ConnectError::Unsupported { reason: unable() }
+            }
+            ConnectError::LoginInField { field } => ConnectError::LoginInField { field },
+            ConnectError::SshConnect { address, message } => {
+                drop(message);
+                ConnectError::SshConnect {
+                    address: address_shown(FieldKind::SshHost, &address),
+                    message: failed(),
+                }
+            }
+            ConnectError::SshAuth {
+                message,
+                hop,
+                missing,
+            } => {
+                drop(message);
+                let mut message = say(&format!("the SSH sign-in failed{}.", super::place(hop)));
+                let advice: Vec<String> = missing
+                    .iter()
+                    .map(|flag| crate::ssh::set_with(conn.secret_owner(), hop, flag))
+                    .collect();
+                if !advice.is_empty() {
+                    message.push(' ');
+                    message.push_str(&advice.join(". "));
+                }
+                ConnectError::SshAuth {
+                    message,
+                    hop,
+                    missing,
+                }
+            }
+            ConnectError::SshUnsupported { message } => {
+                drop(message);
+                ConnectError::SshUnsupported { message: unable() }
+            }
+            ConnectError::SshHostKeyUnknown { host, port, key } => {
+                ConnectError::SshHostKeyUnknown {
+                    host: shown(FieldKind::SshHost, &host).into_owned(),
+                    port,
+                    key: key.shown_for(conn),
+                }
+            }
+            ConnectError::SshHostKeyChanged {
+                host,
+                port,
+                fingerprint,
+                file,
+                line,
+                problem,
+            } => ConnectError::SshHostKeyChanged {
+                host: shown(FieldKind::SshHost, &host).into_owned(),
+                port,
+                fingerprint,
+                file,
+                line,
+                problem,
+            },
+            ConnectError::SshTunnel { message } => {
+                drop(message);
+                ConnectError::SshTunnel {
+                    message: say("the SSH server would not open the way to the database."),
+                }
+            }
+            ConnectError::SshPromptUnavailable { login, hop, tried } => {
+                drop(tried);
+                ConnectError::SshPromptUnavailable {
+                    login: shown_login(&login),
+                    hop,
+                    tried: String::new(),
+                }
+            }
+            ConnectError::ProxyConnect { address, message } => {
+                drop(message);
+                ConnectError::ProxyConnect {
+                    address: address_shown(FieldKind::Host, &address),
+                    message: failed(),
+                }
+            }
+            ConnectError::ProxyAuth { address } => ConnectError::ProxyAuth {
+                address: address_shown(FieldKind::Host, &address),
+            },
+            ConnectError::SshPromptCancelled { login, hop } => ConnectError::SshPromptCancelled {
+                login: shown_login(&login),
+                hop,
+            },
+            ConnectError::SshPromptTimedOut { login, hop } => ConnectError::SshPromptTimedOut {
+                login: shown_login(&login),
+                hop,
+            },
+            ConnectError::AiAccess { error } => ConnectError::AiAccess {
+                error: error.withheld(field),
+            },
+        }
+    }
+}
+
+/// The host of a TLS error; MongoDB's names its whole `uri`, whose hosts may stay.
+fn host_shown(host: &str) -> String {
+    let kind = if host.contains("://") {
+        FieldKind::Uri
+    } else {
+        FieldKind::Host
+    };
+    shown(kind, host).into_owned()
+}
+
+/// `host:port` with only the host judged, so the port stays readable.
+fn address_shown(kind: FieldKind, address: &str) -> String {
+    match address.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}:{port}", shown(kind, host))
+        }
+        _ => shown(kind, address).into_owned(),
+    }
+}
+
+fn path_shown(path: &Path) -> PathBuf {
+    match shown(FieldKind::Path, &path.to_string_lossy()) {
+        Cow::Owned(text) => PathBuf::from(text),
+        Cow::Borrowed(text) if text == WITHHELD => PathBuf::from(text),
+        Cow::Borrowed(_) => path.to_path_buf(),
+    }
+}
+
+/// The database file of `conn`. Joining it to the workspace may have dropped a slash that marks
+/// a URL, so the path as written decides too.
+fn file_shown(conn: &ConnectionConfig, path: &Path) -> PathBuf {
+    let flagged = |written| shown(FieldKind::Path, written) == WITHHELD;
+    if conn.written_path().is_some_and(flagged) {
+        return PathBuf::from(WITHHELD);
+    }
+    path_shown(path)
+}
+
+#[cfg(test)]
+mod tests;

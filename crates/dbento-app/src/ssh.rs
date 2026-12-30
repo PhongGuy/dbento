@@ -197,9 +197,8 @@ pub fn unknown_key(conn: &str, e: &ConnectError) -> Option<HostKeyPrompt<HostKey
 pub fn ssh_hint(conn: &str, e: &ConnectError, ctx: &SshContext) -> Option<String> {
     if let ConnectError::SshConnect { .. } = e {
         Some(CONNECT_HINT.to_owned())
-    } else if let ConnectError::SshAuth { message } = e {
-        // Core marks a hop's sign-in failure with "(jump host N of M)".
-        Some(if message.contains("(jump host ") {
+    } else if let ConnectError::SshAuth { hop, .. } = e {
+        Some(if hop.is_some() {
             JUMP_AUTH_HINT.replace("{conn}", conn)
         } else {
             AUTH_HINT.to_owned()

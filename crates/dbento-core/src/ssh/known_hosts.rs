@@ -5,12 +5,15 @@
 //! compare same-algorithm keys only and give up on the whole file at one bad line.
 
 use super::SshHome;
+use crate::ConnectionConfig;
 use crate::paths::StatePaths;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use dbento_workspace::{FieldKind, shown, shown_login};
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 use sha1::Sha1;
+use std::fmt;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -18,7 +21,7 @@ const DEFAULT_PORT: u16 = 22;
 
 /// A server's host key and the host and port it was presented for.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostKey {
     host: String,
     port: u16,
@@ -28,6 +31,19 @@ pub struct HostKey {
     via: Vec<String>,
     /// The ProxyCommand that dials the first server of the route it was met on.
     proxy_command: Option<String>,
+}
+
+// The host stays real for known_hosts, so only what is printed is masked.
+impl fmt::Debug for HostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostKey")
+            .field("host", &shown(FieldKind::SshHost, &self.host))
+            .field("port", &self.port)
+            .field("key", &self.key)
+            .field("via", &self.via)
+            .field("proxy_command", &self.proxy_command)
+            .finish()
+    }
 }
 
 impl HostKey {
@@ -97,6 +113,26 @@ impl HostKey {
     #[must_use]
     pub fn with_proxy_command(self, command: Option<String>) -> HostKey {
         HostKey {
+            proxy_command: command,
+            ..self
+        }
+    }
+
+    /// This key with its route as `conn` may show it: a login that may hold a password is
+    /// withheld, and with a flagged SSH user so is the command, which may repeat it.
+    #[must_use]
+    pub(crate) fn shown_for(self, conn: &ConnectionConfig) -> HostKey {
+        let mut via: Vec<String> = self.via.iter().map(|login| shown_login(login)).collect();
+        let in_command = conn
+            .login_fields()
+            .iter()
+            .any(|field| matches!(field.key(), "ssh.user" | "ssh.jump"));
+        let mut command = self.proxy_command;
+        if in_command && command.take().is_some() {
+            via.insert(0, "a ProxyCommand".to_owned());
+        }
+        HostKey {
+            via,
             proxy_command: command,
             ..self
         }

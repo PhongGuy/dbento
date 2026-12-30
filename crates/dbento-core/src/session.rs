@@ -3,6 +3,8 @@
 //! Public types are thin wrappers that dispatch over a crate-internal enum with one variant
 //! per engine; each engine implements [`Driver`].
 
+pub(crate) mod withheld;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -461,6 +463,14 @@ pub enum ConnectError {
         /// What is unsupported.
         reason: String,
     },
+    /// A field holds what looks like a login where no login can work, so nothing was dialled.
+    #[error(
+        "not connected: `{field}` looks like it holds a login. Move the user and password to their own fields."
+    )]
+    LoginInField {
+        /// The field's key in `dbento.toml`, never its value.
+        field: &'static str,
+    },
     /// The SSH server could not be reached or the SSH handshake failed.
     #[error("cannot reach the SSH server {address}: {message}")]
     SshConnect {
@@ -474,6 +484,10 @@ pub enum ConnectError {
     SshAuth {
         /// What was tried and what to set.
         message: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+        /// The `dbento secret set` flags of the secrets that would help.
+        missing: Vec<&'static str>,
     },
     /// The connection's SSH settings use something Dbento cannot honour yet.
     #[error("SSH: {message}")]
@@ -1570,8 +1584,40 @@ fn check_ca(params: &ConnectParams<'_>) -> Result<(), ConnectError> {
 }
 
 /// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one, and
-/// `opts.ca` the `tls_ca` bytes it was released with; see [`SessionOptions::ca`].
+/// `opts.ca` the `tls_ca` bytes it was released with; see [`SessionOptions::ca`]. While a field of
+/// `conn` may hold a login, no error quotes what a server or a driver said.
 pub async fn connect(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    secret: Option<Secret>,
+    opts: SessionOptions,
+) -> Result<Session, ConnectError> {
+    refuse_login_host(conn)?;
+    let opened = connect_ungated(ws, conn, secret, opts).await;
+    opened.map_err(|e| e.withheld(conn))
+}
+
+/// Refuses a login in a host that this machine would look up itself, where it can never work. A
+/// socket path, or a host that SSH or a proxy looks up, may work and is only masked.
+fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {
+    let fields = conn.login_fields();
+    let flagged = |key: &str| fields.iter().any(|field| field.key() == key);
+    let direct = conn.ssh().is_none()
+        && conn.proxy().is_none()
+        && conn.host().is_some_and(|host| !host.starts_with('/'));
+    if flagged("proxy.host") {
+        return Err(ConnectError::LoginInField {
+            field: "proxy.host",
+        });
+    }
+    if direct && flagged("host") {
+        return Err(ConnectError::LoginInField { field: "host" });
+    }
+    Ok(())
+}
+
+/// [`connect`] with its errors as they come, for the gate alone to see.
+async fn connect_ungated(
     ws: &Workspace,
     conn: &ConnectionConfig,
     secret: Option<Secret>,

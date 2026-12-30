@@ -39,6 +39,7 @@ use crate::classify::{
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::rowedit::{EditValue, Param};
+use crate::session::withheld::{because, first_flagged};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
@@ -442,6 +443,8 @@ pub(crate) struct KillDoor {
     thread: u32,
     /// The connection's display target, for the line an unreachable kill writes.
     target: String,
+    /// The first field that may hold a login; with one, that line says no cause.
+    flagged: Option<&'static str>,
 }
 
 /// How a `KillDoor` attempt ended.
@@ -495,12 +498,19 @@ impl KillDoor {
     }
 }
 
+/// What stderr says of a kill that never reached the server. The driver's `cause` may quote the
+/// user, so it is left out while a field may hold a login.
+fn unreachable_line(target: &str, flagged: Option<&str>, cause: &str) -> String {
+    let why = match flagged {
+        Some(field) => format!("could not connect. {}", because(field)),
+        None => cause.to_owned(),
+    };
+    format!("dbento: cannot reach {target} to stop the statement: {why}")
+}
+
 /// Statement `g`'s KILL could not reach the server: says why on stderr and wakes its waiters.
 fn abandon(door: &KillDoor, abandoned: &tokio::sync::watch::Sender<u64>, g: u64, cause: &str) {
-    eprintln!(
-        "dbento: cannot reach {} to stop the statement: {cause}",
-        door.target
-    );
+    eprintln!("{}", unreachable_line(&door.target, door.flagged, cause));
     abandoned.send_replace(g);
 }
 
@@ -1531,6 +1541,7 @@ impl Driver for MysqlDriver {
             dial,
             thread: c.id(),
             target: conn.display_target(),
+            flagged: first_flagged(conn),
         });
         let shared = Arc::new(Mutex::new(Slot::new(
             c,
@@ -3976,6 +3987,19 @@ mod tests {
         assert!(matches!(cap_end(Some(Err(fatal))), CapEnd::Unknown));
     }
 
+    #[test]
+    fn an_unreachable_kill_prints_no_cause() {
+        let cause = "Access denied for user 'app:hunter2'@'h'";
+        assert_eq!(
+            unreachable_line("(withheld)@h:3306/d", Some("user"), cause),
+            "dbento: cannot reach (withheld)@h:3306/d to stop the statement: could not connect. Its message is withheld, because `user` may hold a password."
+        );
+        assert_eq!(
+            unreachable_line("app@h:3306/d", None, "timed out"),
+            "dbento: cannot reach app@h:3306/d to stop the statement: timed out"
+        );
+    }
+
     /// A door whose side connection can never open, so its kill gives up at once.
     fn closed_door() -> Arc<KillDoor> {
         let opts = OptsBuilder::default()
@@ -3985,6 +4009,7 @@ mod tests {
             dial: MyDial::direct(Opts::from(opts)),
             thread: 1,
             target: "test".to_owned(),
+            flagged: None,
         })
     }
 
@@ -4367,6 +4392,7 @@ mod tests {
             dial: MyDial::direct(Opts::from(OptsBuilder::default())),
             thread: 1,
             target: "test".to_owned(),
+            flagged: None,
         });
         let cancel = Arc::new(MysqlCancel::new(door));
         let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<KillJob>();

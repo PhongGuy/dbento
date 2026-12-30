@@ -48,7 +48,7 @@ async fn key_files_log_in_and_an_encrypted_one_needs_its_passphrase_slot() {
     let t = tunnel(&net, &key_login("auth = \"key\"\n", &enc), "tls = \"off\"");
     t.trust(&net);
     match t.connect(&net, t.env(), SshSecrets::default()).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(
                 message.contains("dbento secret set pg --ssh-key-passphrase"),
                 "{message}"
@@ -95,7 +95,7 @@ async fn without_auth_the_password_comes_last_and_a_failure_lists_every_try() {
     assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
     drop(s);
     match t.connect(&net, t.env(), SshSecrets::default()).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             for word in [
                 "agent",
                 "stranger1",
@@ -145,7 +145,9 @@ async fn the_agent_logs_in_and_tries_the_identity_files_key_first() {
     assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
     drop(s);
     match t.connect(&net, t.env(), SshSecrets::default()).await {
-        Err(ConnectError::SshAuth { message }) => assert!(message.contains("agent"), "{message}"),
+        Err(ConnectError::SshAuth { message, .. }) => {
+            assert!(message.contains("agent"), "{message}")
+        }
         other => panic!("{:?}", other.err()),
     }
     // Only the public half sits beside the configured path, so the agent alone can sign;

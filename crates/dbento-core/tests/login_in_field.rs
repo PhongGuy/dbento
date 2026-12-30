@@ -1,0 +1,179 @@
+//! A login typed into a plain field: refused where it can never connect, and otherwise kept out of
+//! every connect error.
+
+use std::path::{Path, PathBuf};
+
+use crate::support::{pg_fixture, run};
+use dbento_core::{
+    ConnectError, Limits, Secret, Session, SessionOptions, SshEnv, SshHome, StatePaths, Workspace,
+    connect,
+};
+use dbento_testkit::pg_db;
+
+const CANARY: &str = "hunter2";
+
+fn workspace(body: &str) -> Workspace {
+    let text = format!("dbento = 1\n[connections.c]\n{body}\n");
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text)
+        .unwrap_or_else(|e| panic!("{body}: {e}"))
+}
+
+async fn open(ws: &Workspace, opts: SessionOptions) -> Result<Session, ConnectError> {
+    connect(ws, ws.declared("c").unwrap(), None, opts).await
+}
+
+fn failed(opened: Result<Session, ConnectError>) -> ConnectError {
+    let e = opened.err().expect("nothing to connect to");
+    let texts = format!("{e}\n{e:?}");
+    assert!(!texts.contains(CANARY), "{texts}");
+    e
+}
+
+/// A port that was just free, so nothing listens there.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+#[test]
+fn a_flagged_host_opens_no_socket() {
+    // A runtime without its I/O and time drivers panics at the first socket or timer.
+    let bare = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let server = "host = \"app:hunter2@127.0.0.1\"\nsecret = \"none\"";
+    let proxied = "host = \"127.0.0.1\"\nuser = \"u\"\ndatabase = \"d\"\nproxy = { type = \"http\", host = \"me:hunter2@127.0.0.1\", port = 1 }";
+    for (body, refused) in [
+        (
+            format!("engine = \"postgres\"\n{server}\nuser = \"u\"\ndatabase = \"d\""),
+            "host",
+        ),
+        (
+            format!("engine = \"mysql\"\n{server}\nuser = \"u\""),
+            "host",
+        ),
+        (
+            format!("engine = \"mssql\"\n{server}\nuser = \"u\"\ntls = \"off\""),
+            "host",
+        ),
+        (format!("engine = \"redis\"\n{server}"), "host"),
+        (
+            format!(
+                "engine = \"surrealdb\"\n{server}\nnamespace = \"n\"\ndatabase = \"d\"\ntls = \"off\""
+            ),
+            "host",
+        ),
+        (format!("engine = \"postgres\"\n{proxied}"), "proxy.host"),
+    ] {
+        let ws = workspace(&body);
+        let e = failed(bare.block_on(open(&ws, SessionOptions::default())));
+        assert!(
+            matches!(e, ConnectError::LoginInField { field } if field == refused),
+            "{body}: {e:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_flagged_host_behind_ssh_is_not_refused() {
+    let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(SshEnv::new(
+        SshHome::new(home.path(), "tester"),
+        StatePaths::in_dir(state.path()).ssh_known_hosts,
+    ));
+    let port = closed_port();
+    let flagged =
+        "engine = \"postgres\"\nhost = \"app:hunter2@db\"\nuser = \"u\"\ndatabase = \"d\"";
+    let tunnelled = workspace(&format!(
+        "{flagged}\nssh = {{ host = \"127.0.0.1\", port = {port}, user = \"u\" }}"
+    ));
+    let e = failed(open(&tunnelled, opts).await);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "cannot reach the SSH server 127.0.0.1:{port}: could not connect. Its message is withheld, because `host` looks like it holds a login."
+        )
+    );
+    let proxied = workspace(&format!(
+        "{flagged}\nproxy = {{ type = \"http\", host = \"127.0.0.1\", port = {port} }}"
+    ));
+    let e = failed(open(&proxied, SessionOptions::default()).await);
+    assert!(matches!(e, ConnectError::ProxyConnect { .. }), "{e:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_folder_with_a_login_in_it_is_not_refused() {
+    let ws = workspace(
+        "engine = \"postgres\"\nhost = \"//app:hunter2@db\"\nuser = \"u\"\ndatabase = \"d\"",
+    );
+    let e = failed(open(&ws, SessionOptions::default()).await);
+    assert!(!matches!(e, ConnectError::LoginInField { .. }), "{e:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_named_like_a_url_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "md://app:hunter2@h";
+    let text = format!("dbento = 1\n[connections.c]\nengine = \"sqlite\"\npath = \"{name}\"\n");
+    std::fs::write(dir.path().join("dbento.toml"), text).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let missing = failed(open(&ws, SessionOptions::default()).await);
+    assert_eq!(
+        missing.to_string(),
+        "database file (withheld) does not exist"
+    );
+    std::fs::create_dir(dir.path().join("md:")).unwrap();
+    std::fs::write(dir.path().join("md:/app:hunter2@h"), "").unwrap();
+    open(&ws, SessionOptions::default())
+        .await
+        .expect("such a file can exist");
+}
+
+#[tokio::test]
+async fn a_70_byte_user_cut_by_postgres_does_not_leak() {
+    let db = pg_db().await;
+    // The server cuts a name at 63 bytes, so its message would not hold the text as written.
+    let user = format!("app:{}", CANARY.repeat(10));
+    let user = &user[..70];
+    let ws = workspace(&format!(
+        "engine = \"postgres\"\nhost = \"{}\"\nport = {}\nuser = \"{user}\"\ndatabase = \"{}\"\ntls = \"off\"",
+        db.host(),
+        db.port(),
+        db.database()
+    ));
+    let opened = connect(
+        &ws,
+        ws.declared("c").unwrap(),
+        Some(Secret::new("wrong")),
+        SessionOptions::default(),
+    );
+    assert_eq!(
+        failed(opened.await).to_string(),
+        "cannot open the database: could not connect. Its message is withheld, because `user` may hold a password."
+    );
+}
+
+#[tokio::test]
+async fn a_legal_colon_user_connects() {
+    let fx = pg_fixture("").await;
+    let user = fx.db.role("a:b", "LOGIN").await;
+    let ws = workspace(&format!(
+        "engine = \"postgres\"\nhost = \"{}\"\nport = {}\nuser = \"{user}\"\ndatabase = \"{}\"\ntls = \"off\"",
+        fx.db.host(),
+        fx.db.port(),
+        fx.db.database()
+    ));
+    let secret = Some(Secret::new(fx.db.password()));
+    let conn = ws.declared("c").unwrap();
+    let mut s = connect(&ws, conn, secret, SessionOptions::default())
+        .await
+        .expect("a `:` is legal in a user");
+    let r = run(&mut s, "SELECT current_user", Limits::default()).await;
+    assert_eq!(
+        r[0].as_ref().unwrap().rows[0][0],
+        crate::support::text(&user)
+    );
+}

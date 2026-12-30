@@ -302,7 +302,7 @@ async fn the_final_password_is_never_offered_to_a_jump_host() {
     // The stored password is right for `tunnel` on the jump host too: only withholding it fails.
     let r = c.resolved(vec![c.hop(SSH_USER, Vec::new())]);
     match c.open(&r, &password(SSH_PASSWORD)).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             let who = format!(
                 "could not sign in as {} (jump host 1 of 1)",
                 c.hop_login(SSH_USER)
@@ -347,7 +347,7 @@ async fn the_shared_passphrase_opens_a_hop_key_and_a_wrong_one_points_at_the_hop
         c.hop(SSH_KEY_USER, vec![c.net.client_key("ed25519_enc")]),
     ]);
     match c.open(&r, &passphrase("wrong")).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(
                 message.contains("unreadable with the stored passphrase"),
                 "{message}"
@@ -415,7 +415,7 @@ async fn a_hop_ignores_the_connections_auth_and_identity_file() {
         .open(&c.resolved(vec![c.keyed_hop()]), &SshSecrets::default())
         .await
     {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             let target = format!("could not sign in as keyed@{}:22", c.inner.alias());
             assert!(
                 message.contains(&target),
@@ -793,7 +793,7 @@ async fn a_password_in_the_targets_slot_or_for_another_login_never_reaches_the_h
         )
         .unwrap();
         match c.open(&r, &s).await {
-            Err(ConnectError::SshAuth { message }) => assert!(
+            Err(ConnectError::SshAuth { message, .. }) => assert!(
                 message.contains(&format!("password: not stored for {hop}")),
                 "{what}: {message}"
             ),
@@ -843,7 +843,7 @@ async fn a_hop_known_to_refuse_passwords_gets_no_password_hint() {
         c.hop(SSH_KEY_USER, vec![c.net.client_key("stranger1")]),
     ]);
     match c.open(&r, &password(SSH_PASSWORD)).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(message.contains("(jump host 1 of 1)"), "{message}");
             assert!(
                 message.contains("The server accepts publickey"),
