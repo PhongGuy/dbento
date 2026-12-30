@@ -257,10 +257,14 @@ fn a_filtered_result_loads_nothing_by_itself(cx: &mut TestAppContext) {
             "asked for, it loads"
         );
     });
-    wait_real(cx, "the next rows", |cx| {
-        m.read_with(cx, |m, _| m.results()[0].store.rows() == 2_000)
+    // The rows come before the news of the next park, and until then a load is still under way.
+    wait_real(cx, "the next cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
-    assert_eq!(m.read_with(cx, |m, _| m.results()[0].store.shown()), 1_200);
+    m.read_with(cx, |m, _| {
+        let store = &m.results()[0].store;
+        assert_eq!((store.rows(), store.shown()), (2_000, 1_200));
+    });
     m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
     assert_eq!(
         m.read_with(cx, |m, _| m.auto_load_paused(0)),
