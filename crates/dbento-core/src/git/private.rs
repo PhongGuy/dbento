@@ -1142,7 +1142,9 @@ impl Notebook {
             // What another rule still hides there gets entries of its own.
             self.look(dir, opts)?;
         }
-        for path in &asked {
+        // One that is not sent yet may still leave the save, and nobody has said yes to it.
+        let left: Vec<_> = self.note.sent.keys().cloned().collect();
+        for path in asked.iter().chain(&left) {
             self.note.add(path);
         }
         self.save()

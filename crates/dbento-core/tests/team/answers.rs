@@ -597,6 +597,33 @@ fn one_added_by_itself_ends_no_question() {
 }
 
 #[test]
+fn one_that_is_still_in_the_save_when_the_question_ends_is_asked_about_if_it_leaves_that() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let mate = sb.clone_as("mate");
+    let start = sb.rev(&w, "HEAD");
+    let away = offline(&sb);
+    sb.git(&w, &["add", TWO]);
+    sync(&sb, &w, &sb.options()).unwrap_err();
+    let yes = question(&sb, &w);
+    assert_eq!(yes.paths(), [OWN]);
+    share(&sb, &w, yes).unwrap_err();
+    // The team gets the file of the yes from somebody else, which ends the question.
+    online(&sb, away);
+    sb.teammate(&mate, OWN, Some("my own\n"));
+    sb.git(&w, &["fetch", "-q", "origin"]);
+    let away = offline(&sb);
+    sync(&sb, &w, &sb.options()).unwrap_err();
+    assert_eq!(unsent(&sb, &w), [TWO]);
+    sb.git(&w, &["reset", "-q", &start]);
+    assert_eq!(held(&sb, &w), [TWO]);
+    sync(&sb, &w, &sb.options()).unwrap_err();
+    let saved = sb.git(&w, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(!saved.contains(TWO), "{saved}");
+    drop(away);
+}
+
+#[test]
 fn one_that_is_gone_or_was_sent_by_hand_is_no_longer_on_its_way() {
     let sb = Sandbox::new();
     let w = asking(&sb);
