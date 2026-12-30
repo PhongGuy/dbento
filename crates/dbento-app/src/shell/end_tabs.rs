@@ -258,8 +258,20 @@ impl Shell {
         });
     }
 
-    /// Reconnects `tab` when the user asked for it, once an export not in `agreed` was asked
-    /// about. A connection gone meanwhile is named.
+    /// Reconnects `tab` for a Retry, which asks about a running export only.
+    pub(super) fn retry_asked(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut agreed, _) = self.reconnect_risks(tab, cx);
+        agreed.iter_mut().for_each(|risk| risk.export = None);
+        self.reconnect_asked(tab, Some(agreed), window, cx);
+    }
+
+    /// Reconnects `tab` when the user asked for it, once a statement or an export not in
+    /// `agreed` was asked about. A connection gone meanwhile is named.
     pub(super) fn reconnect_asked(
         &mut self,
         tab: &Entity<QueryTab>,
@@ -283,19 +295,23 @@ impl Shell {
         });
     }
 
-    /// The whole-result export that reconnecting `tab` would cancel, and the sentence naming it.
-    /// Staged edits and typed text outlive a reconnect.
+    /// The statement and the whole-result export that reconnecting `tab` would cancel, and the
+    /// sentences naming them; None for neither. Staged edits and typed text outlive it.
     pub(super) fn reconnect_risks(
         &self,
         tab: &Entity<QueryTab>,
         cx: &App,
     ) -> (Vec<TabRisk>, Option<String>) {
+        const VERB: &str = "Reconnecting";
         let mut risk = self.tab_risk(tab, Vec::new(), cx);
-        (risk.edits, risk.run) = (None, None);
+        risk.edits = None;
         risk.drafts.clear();
         let risks = vec![risk];
-        let detail = exports_detail("Reconnecting", &risks);
-        (risks, detail)
+        let detail = sentences([
+            running_detail(VERB, &running(&risks)),
+            exports_detail(VERB, &risks),
+        ]);
+        (risks, (!detail.is_empty()).then_some(detail))
     }
 
     // The tabs on `conn` or a child of it.

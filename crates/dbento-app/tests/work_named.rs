@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::at_stake::{at_risk, closed, commit_prompt, export_whole, writing_loaded};
 use crate::support::{
-    Opened, app_sqlite, click_id, db, file_opened, files_changed, fixture, label_of, opened,
+    LONG, Opened, app_sqlite, click_id, db, file_opened, files_changed, fixture, label_of, opened,
     present, rewrite, wait_real,
 };
 use crate::value_panel::{browsing_v, press, select};
@@ -126,6 +126,36 @@ fn reconnecting_names_a_running_export(cx: &mut TestAppContext) {
     click_id(cx, o.win, "reconnect-ok");
     assert_eq!(asked(cx, o.win), None);
     stopped(cx, &m, &out);
+}
+
+#[gpui_kit::test]
+fn the_reconnect_question_names_a_running_statement(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    o.run(cx, LONG);
+    wait_real(cx, "the running row", |cx| {
+        m.read_with(cx, |m, _| !m.results().is_empty() && m.running())
+    });
+    fenced(cx, &o);
+    let epoch = m.read_with(cx, |m, _| m.epoch());
+    let ask = |cx: &mut TestAppContext| {
+        click_id(cx, o.win, "conn-reconnect");
+        wait_real(cx, "the question", |cx| present(cx, o.win, "reconnect-ok"));
+    };
+    ask(cx);
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some(
+            "An open transaction will be rolled back. Reconnecting cancels the statement \
+             running in Query 1."
+        )
+    );
+    click_id(cx, o.win, "reconnect-cancel");
+    assert!(m.read_with(cx, |m, _| m.running()), "Cancel leaves it");
+    ask(cx);
+    click_id(cx, o.win, "reconnect-ok");
+    assert_eq!(asked(cx, o.win), None, "it was named already");
+    assert_ne!(m.read_with(cx, |m, _| m.epoch()), epoch, "it reconnected");
 }
 
 #[gpui_kit::test]

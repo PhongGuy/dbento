@@ -2430,7 +2430,7 @@ impl Shell {
                 this.open_relation_named(&name, rel, RelationKind::Table, window, cx);
             }
             // No session opened, so nothing is lost by reconnecting without asking.
-            QueryTabEvent::Retry => this.reconnect_asked(tab, None, window, cx),
+            QueryTabEvent::Retry => this.retry_asked(tab, window, cx),
             QueryTabEvent::Retarget(uses) => this.allow_new_targets(tab, uses.clone(), window, cx),
             QueryTabEvent::EditConnection => {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
@@ -4729,9 +4729,9 @@ impl Shell {
                 move |shell, window, cx| shell.reconnect_asked(&tab, None, window, cx),
             );
         }
-        let (risks, exports) = self.reconnect_risks(tab, cx);
+        let (risks, cancels) = self.reconnect_risks(tab, cx);
         let detail = ["An open transaction will be rolled back.".to_owned()];
-        let detail: Vec<String> = detail.into_iter().chain(exports).collect();
+        let detail: Vec<String> = detail.into_iter().chain(cancels).collect();
         let name = tab.read(cx).session_conn().name().to_owned();
         let reply = ask(
             Ask {
