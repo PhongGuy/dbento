@@ -203,10 +203,11 @@ pub fn withheld_text(text: &str) -> Option<String> {
     match root.get_mut("connections") {
         Some(Value::Table(connections)) => {
             for (_, connection) in connections.iter_mut() {
-                match connection {
-                    Value::Table(table) => withhold(table),
+                if let Value::Table(table) = connection {
+                    withhold(table);
+                } else {
                     // Its name still counts, whatever stands in its place.
-                    _ => *connection = Value::Table(Table::new()),
+                    *connection = Value::Table(Table::new());
                 }
             }
         }
