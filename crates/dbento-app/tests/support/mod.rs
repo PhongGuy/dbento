@@ -852,7 +852,7 @@ pub fn resize(cx: &mut TestAppContext, o: &Opened, w: f32) {
     }
 }
 /// Whether hovering `id` raises a tooltip.
-pub fn has_tip(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> bool {
+pub fn has_tip(cx: &mut TestAppContext, o: &Opened, id: impl Into<ElementId>) -> bool {
     hover(cx, o.win, id);
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(2));

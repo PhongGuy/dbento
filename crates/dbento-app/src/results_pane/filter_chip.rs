@@ -5,8 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{App, ClickEvent, Context, ParentElement as _, Styled as _, Window, div, px};
 
-use super::{ResultView, ResultsPane};
-use crate::result_body::{ResultBody, result_body};
+use super::ResultsPane;
 use crate::{settings_store, theme, ui};
 
 /// "2 column filters".
@@ -105,11 +104,7 @@ impl ResultsPane {
     /// Whether the shown grid has a filter row to show or hide.
     pub(super) fn offers_filter_row(&self, cx: &App) -> bool {
         let stmt = self.table.read(cx).delegate().stmt;
-        let m = self.model.read(cx);
-        // A result that failed after its first rows shows its error in the grid's place.
-        self.view == ResultView::Grid
-            && result_body(m.results(), self.selected) == ResultBody::Grid
-            && m.can_filter_columns(stmt)
+        self.draws_grid(cx) && self.model.read(cx).can_filter_columns(stmt)
     }
 
     /// The footer button that shows or hides the filter row in every tab; the filters stay.

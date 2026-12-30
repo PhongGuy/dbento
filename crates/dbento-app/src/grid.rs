@@ -25,7 +25,6 @@ use gpui_kit::{
 use crate::ai_settings::clip_error;
 use crate::grid_menu::GridTarget;
 use crate::results::ResultStore;
-use crate::results_pane::LOADED_HINT;
 use crate::runner::RunnerTuning;
 use crate::staged::{GridRow, RowEdit, was_fresh_text};
 use crate::tab_model::TabModel;
@@ -1071,15 +1070,19 @@ fn filter_keys(field: Stateful<Div>) -> Stateful<Div> {
 }
 
 /// What a filter field is read out as; `pending` is a typed text that is not applied, `applied`
-/// the filter an error leaves in force.
+/// the filter an error leaves in force. A field over `loaded` rows says that it searches no more.
 fn field_label(
     name: &str,
+    loaded: bool,
     text: &str,
     error: Option<FilterTextError>,
     pending: bool,
     applied: Option<&str>,
 ) -> String {
     let mut label = format!("Filter {name}");
+    if loaded {
+        label.push_str(" in loaded rows");
+    }
     if !text.trim().is_empty() {
         _ = write!(label, ": {text}");
     }
@@ -1131,9 +1134,10 @@ impl ResultsDelegate {
             .get(data)?
             .name();
         let applied = m.loaded_applied(self.stmt, data);
+        let loaded = !m.asks_database(self.stmt);
         let field = filter_keys(div().id(("column-filter-away", data)))
             .role(Role::Group)
-            .aria_label(field_label(name, text, error, false, applied))
+            .aria_label(field_label(name, loaded, text, error, false, applied))
             .test_support()
             .absolute()
             .size_0()
@@ -1187,7 +1191,8 @@ impl ResultsDelegate {
         let pending =
             error.is_none() && filter.open != Some(data) && m.field_pending(self.stmt, data);
         let applied = m.loaded_applied(self.stmt, data);
-        let label = field_label(info.name(), text, error, pending, applied);
+        let loaded = !m.asks_database(self.stmt);
+        let label = field_label(info.name(), loaded, text, error, pending, applied);
         let theme = cx.theme();
         // A text still being typed is no mistake yet.
         let color = match error {
@@ -1233,8 +1238,13 @@ impl ResultsDelegate {
                 let mistake = SharedString::from(field_mistake(e, applied));
                 d.tooltip(move |window, cx| theme::tooltip(mistake.clone(), window, cx))
             })
-            .when(error.is_none() && !m.asks_database(self.stmt), |d| {
-                d.tooltip(|window, cx| theme::tooltip(LOADED_HINT, window, cx))
+            .when(error.is_none() && loaded, |d| {
+                let model = self.model.clone();
+                let stmt = self.stmt;
+                d.tooltip(move |window, cx| {
+                    let hint = model.read(cx).loaded_hint(stmt, data);
+                    theme::tooltip(hint.unwrap_or_default(), window, cx)
+                })
             });
         let content = if live {
             Input::new(&filter.input)

@@ -283,7 +283,7 @@ fn a_browse_that_ends_without_a_run_leaves_blank_fields_over_its_rows(cx: &mut T
     rest(cx);
     assert_eq!(
         label_of(cx, o.win, (FIELD, 1usize)).as_deref(),
-        Some("Filter name"),
+        Some("Filter name in loaded rows"),
         "the draft was for the database"
     );
     assert_eq!(shown(cx, &o), 3, "the rows stay");

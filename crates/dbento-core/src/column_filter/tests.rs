@@ -401,6 +401,11 @@ fn plain_text_says_when_it_always_equals() {
     assert!(!equals(Engine::Mysql, "varchar") && !equals(Engine::Mysql, "blob"));
     // Only a value that reads as a number is asked for here; other text is searched.
     assert!(!equals(Engine::Mongodb, "int") && !equals(Engine::Redis, "string"));
+    let number =
+        |engine, name: &str| CellTest::plain_number_equals(&column(name, None), Some(engine));
+    assert!(number(Engine::Mongodb, "int") && number(Engine::Surrealdb, "mixed"));
+    assert!(number(Engine::Duckdb, "INTEGER") && !number(Engine::Mongodb, "string"));
+    assert!(!number(Engine::Redis, "string") && !number(Engine::Sqlite, ""));
 }
 
 /// Asserts that each cell passes `=` with its own text and sorts strictly after the one before.

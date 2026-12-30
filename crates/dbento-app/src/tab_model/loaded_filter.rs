@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use dbento_core::CellTest;
 use gpui_kit::{AppContext as _, Context, Task};
 
 use super::{StatementResult, TabModel};
@@ -41,6 +42,25 @@ impl TabModel {
     /// Whether data column `col` has a field: a browsed table's column or any loaded one.
     pub fn has_field(&self, stmt: usize, col: usize) -> bool {
         self.browse_column(stmt, col).is_some() || self.loaded_column(stmt, col).is_some()
+    }
+
+    /// The tooltip of column `col`'s field while it has no error; None where typing does not
+    /// filter loaded rows.
+    pub fn loaded_hint(&self, stmt: usize, col: usize) -> Option<String> {
+        let result = self.loaded_column(stmt, col)?;
+        let (column, engine) = (&result.store.columns()[col], result.engine);
+        let plain = if CellTest::plain_equals(column, engine) {
+            "A plain value finds the cells equal to it."
+        } else if CellTest::plain_number_equals(column, engine) {
+            "Plain text finds the cells that contain it, a plain number the cells equal to it."
+        } else {
+            "Plain text finds the cells that contain it."
+        };
+        Some(format!(
+            "Searches the loaded rows only. {plain} Or use = != > >= < <= and a value, null, \
+             !null. != leaves out NULL, = minds upper and lower case, and =2026-12-28 finds no \
+             time of that day."
+        ))
     }
 
     /// The text column `col`'s loaded rows are filtered by, which an error leaves in force; None

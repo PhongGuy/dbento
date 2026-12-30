@@ -87,7 +87,6 @@ pub use crate::labels::group_digits;
 mod column_filter;
 mod filter_chip;
 
-pub use column_filter::LOADED_HINT;
 pub use filter_chip::filters_text;
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
@@ -3150,7 +3149,9 @@ impl ResultsPane {
         // loaded rows, so a text typed for the database may not go on in the open one.
         let browses = key.is_some_and(|(_, ix, ..)| self.model.read(cx).asks_database(ix));
         let turned = std::mem::replace(&mut self.built_browses, browses) != browses;
-        if turned || !self.table.read(cx).delegate().filter_row(cx) {
+        // A result that fails after its first rows shows its error in the grid's place.
+        let drawn = self.draws_grid(cx) && self.table.read(cx).delegate().filter_row(cx);
+        if turned || !drawn {
             self.close_filter_field(window, cx);
         }
         // A hidden, shown, fitted or dragged column rebuilds the kit's columns; a changed set of
@@ -3164,6 +3165,7 @@ impl ResultsPane {
                 if open.is_some_and(|col| self.table_col(col + 1, cx).is_none()) {
                     self.close_filter_field(window, cx);
                 }
+                self.forget_hidden_refusal(cx);
                 self.drop_editor(window, cx);
             }
             self.table.update(cx, |t, cx| {

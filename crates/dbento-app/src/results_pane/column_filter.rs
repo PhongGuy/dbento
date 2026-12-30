@@ -22,10 +22,6 @@ use crate::result_body::{ResultBody, result_body};
 use crate::tab_model::Discard;
 use crate::{settings_store, ui};
 
-/// The tooltip of a field over loaded rows that has no error.
-pub const LOADED_HINT: &str = "Text to find, or = != > >= < <= and a value, null, !null. \
-    != leaves out NULL, = minds upper and lower case, and =2026-12-28 finds no time of that day.";
-
 /// A field whose Enter asked for a run, to be opened again on that run's rows.
 pub(super) struct FieldReturn {
     /// The table the field belongs to; another may have a column of the same name.
@@ -128,6 +124,12 @@ impl ResultsPane {
             });
     }
 
+    /// Whether the grid is drawn: not the record view, nor an error in the grid's place.
+    pub(super) fn draws_grid(&self, cx: &App) -> bool {
+        self.view() == ResultView::Grid
+            && result_body(self.model.read(cx).results(), self.selected) == ResultBody::Grid
+    }
+
     /// The result and data column of the open field, when it filters loaded rows.
     fn open_loaded_field(&self, cx: &App) -> Option<(usize, usize)> {
         let stmt = self.table.read(cx).delegate().stmt;
@@ -157,13 +159,22 @@ impl ResultsPane {
         }
     }
 
+    /// Forgets a refused Enter whose column is hidden, since there is no field to correct.
+    pub(super) fn forget_hidden_refusal(&mut self, cx: &App) {
+        let stmt = self.table.read(cx).delegate().stmt;
+        let hidden = |at: RefusedField| at.stmt == stmt && self.table_col(at.col + 1, cx).is_none();
+        if self.refused_field.is_some_and(hidden) {
+            self.refused_field = None;
+        }
+    }
+
     /// Why Enter was refused in a field over loaded rows, under the WHERE bar's place, for as
     /// long as that field has the error.
     pub(super) fn field_error_line(&self, cx: &App) -> Option<AnyElement> {
         let at = self.refused_field?;
         let table = self.table.read(cx).delegate();
         let m = self.model.read(cx);
-        let drawn = self.view() == ResultView::Grid && table.filter_row(cx);
+        let drawn = self.draws_grid(cx) && table.filter_row(cx);
         if !drawn || (at.run, at.stmt) != (m.run_id(), table.stmt) || m.asks_database(at.stmt) {
             return None;
         }

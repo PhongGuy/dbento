@@ -598,6 +598,16 @@ impl CellTest {
         matches!(Kind::of(column, engine), Kind::Number { .. } | Kind::Bool)
     }
 
+    /// Whether plain text that reads as a number asks `column` for equality, also where other
+    /// text is searched.
+    pub fn plain_number_equals(column: &ColumnInfo, engine: Option<Engine>) -> bool {
+        match Kind::of(column, engine) {
+            Kind::Number { .. } => true,
+            Kind::Loose => samples_types(engine),
+            Kind::Bool | Kind::Bytes | Kind::Text { .. } => false,
+        }
+    }
+
     /// Refuses a value the column's type can never hold, and an order its text does not have.
     pub fn new(
         test: &ColumnTest,
@@ -637,7 +647,7 @@ impl CellTest {
                 return Err(FilterTextError::NotANumber);
             }
             Kind::Number { .. } => true,
-            Kind::Loose => samples_types(engine) && number.is_some(),
+            Kind::Loose => number.is_some() && Self::plain_number_equals(column, engine),
             Kind::Text { .. } => false,
         };
         let Some(op) = op.or(equals.then_some(CmpOp::Eq)) else {
