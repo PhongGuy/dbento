@@ -563,16 +563,16 @@ impl Driver for RedisSession {
             "command",
         )
         .await?;
-        let table = CommandTable::from_value(&reply).map_err(|e| ConnectError::Open {
-            message: format!("{target}: {e}"),
-        })?;
+        let table = CommandTable::from_value(&reply)
+            .map_err(|e| ConnectError::open(format!("{target}: {e}")))?;
         // Every read-only connect asks the server's ACL afresh; a writable session never probes.
         let (enforcement, unprobeable) = if params.read_only {
             let found = within(&target, probe(&mut connection, &table))
                 .await?
                 .map_err(|e| match e {
-                    ConnectError::Open { message } => ConnectError::Open {
+                    ConnectError::Open { message, cause } => ConnectError::Open {
                         message: format!("{target}: {message}"),
+                        cause,
                     },
                     other @ (ConnectError::NotFound { .. }
                     | ConnectError::Tls { .. }
@@ -885,9 +885,7 @@ pub(crate) fn client(
         },
         _ => ConnectionAddr::Tcp(host, port),
     };
-    let invalid = |e: RedisError| ConnectError::Open {
-        message: format!("{}: {e}", conn.display_target()),
-    };
+    let invalid = |e: RedisError| ConnectError::open(format!("{}: {e}", conn.display_target()));
     let info = addr
         .into_connection_info()
         .map_err(invalid)?
@@ -934,9 +932,7 @@ async fn tunneled(
     let channel = dial(dialer, host, conn.port().unwrap_or(6379))
         .await
         .map_err(|e| match e {
-            DialError::Io(e) => ConnectError::Open {
-                message: format!("{target}: {e}"),
-            },
+            DialError::Io(e) => ConnectError::open(format!("{target}: {e}")),
             DialError::Route(e) => e,
         })?;
     let settings = redis_settings(conn, secret)?;
@@ -961,8 +957,11 @@ async fn tunneled(
 /// The connection's DB index, 0 when it names none.
 fn db_index(conn: &ConnectionConfig) -> Result<u32, ConnectError> {
     let db = conn.database().unwrap_or("0");
-    db.parse::<u32>().map_err(|_| ConnectError::Open {
-        message: format!("{}: `{db}` is not a DB index", conn.display_target()),
+    db.parse::<u32>().map_err(|_| {
+        ConnectError::open(format!(
+            "{}: `{db}` is not a DB index",
+            conn.display_target()
+        ))
     })
 }
 
@@ -1098,14 +1097,12 @@ pub(super) async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// `f`, or a failed connect when it has not finished within `CONNECT_TIMEOUT`.
 async fn within<T>(target: &str, f: impl Future<Output = T>) -> Result<T, ConnectError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, f)
-        .await
-        .map_err(|_| ConnectError::Open {
-            message: format!(
-                "{target}: the server did not answer within {} s",
-                CONNECT_TIMEOUT.as_secs()
-            ),
-        })
+    tokio::time::timeout(CONNECT_TIMEOUT, f).await.map_err(|_| {
+        ConnectError::open(format!(
+            "{target}: the server did not answer within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ))
+    })
 }
 
 /// One connect-time call; an error reply fails the connect like a transport error, and an ACL
@@ -1117,15 +1114,15 @@ async fn handshake(
     grant: &str,
 ) -> Result<Value, ConnectError> {
     match within(target, conn.send_packed_command(cmd)).await? {
-        Ok(Value::ServerError(e)) if e.code() == "NOPERM" => Err(ConnectError::Open {
-            message: format!(
-                "{target}: the user may not run {}, which Dbento needs: grant it with +{grant}",
-                grant.to_uppercase()
-            ),
-        }),
-        Ok(Value::ServerError(e)) => Err(ConnectError::Open {
-            message: format!("{target}: {} {}", e.code(), e.details().unwrap_or_default()),
-        }),
+        Ok(Value::ServerError(e)) if e.code() == "NOPERM" => Err(ConnectError::open(format!(
+            "{target}: the user may not run {}, which Dbento needs: grant it with +{grant}",
+            grant.to_uppercase()
+        ))),
+        Ok(Value::ServerError(e)) => Err(ConnectError::open(format!(
+            "{target}: {} {}",
+            e.code(),
+            e.details().unwrap_or_default()
+        ))),
         Ok(value) => Ok(value),
         Err(e) => Err(open_error(target, e)),
     }
@@ -1134,21 +1131,17 @@ async fn handshake(
 // The server's own words never hold the password, so `detail` is safe to show.
 fn open_error(target: &str, e: RedisError) -> ConnectError {
     if let Some(code @ ("WRONGPASS" | "NOAUTH")) = e.code() {
-        return ConnectError::Open {
-            message: format!(
-                "{target}: the server refused the login ({code}): {}",
-                e.detail().unwrap_or_default()
-            ),
-        };
+        return ConnectError::open(format!(
+            "{target}: the server refused the login ({code}): {}",
+            e.detail().unwrap_or_default()
+        ));
     }
     if e.kind() == ErrorKind::RESP3NotSupported {
         return ConnectError::Unsupported {
             reason: format!("{target}: {}", too_old("a version before 6.0")),
         };
     }
-    ConnectError::Open {
-        message: format!("{target}: {e}"),
-    }
+    ConnectError::open(format!("{target}: {e}"))
 }
 
 /// A failed dial: a rustls failure under `tls = "verify"` is `Tls` naming both ways out; anything

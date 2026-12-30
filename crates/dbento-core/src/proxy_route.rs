@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use crate::{ConnectError, ProxyConfig, ProxyKind, Secret};
+use crate::{ConnectCause, ConnectError, ProxyConfig, ProxyKind, Secret};
 
 /// How long reaching the proxy and the whole handshake may take together.
 pub(crate) const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +118,7 @@ impl ProxyRoute {
             Failure::Connect(message) => ConnectError::ProxyConnect {
                 address: self.address(),
                 message,
+                cause: ConnectCause::Other,
             },
             Failure::Auth => ConnectError::ProxyAuth {
                 address: self.address(),

@@ -149,7 +149,7 @@ async fn a_sql_server_child_reads_as_the_reader_and_one_without_it_fails_alone()
     assert!(
         matches!(
             &refused,
-            Err(ConnectError::Open { message })
+            Err(ConnectError::Open { message, .. })
                 if message.contains("read_only_user \"dbento_reader\"")
         ),
         "master has no dbento_reader user, so becoming the reader fails: {:?}",

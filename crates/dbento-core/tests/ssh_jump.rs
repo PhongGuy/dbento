@@ -465,7 +465,9 @@ async fn a_jump_host_that_cannot_reach_the_next_hop_names_both() {
     r.port = 2;
     let next = format!("{}:2", c.inner.alias());
     match c.open(&r, &password(SSH_PASSWORD)).await {
-        Err(ConnectError::SshConnect { address, message }) => {
+        Err(ConnectError::SshConnect {
+            address, message, ..
+        }) => {
             assert_eq!(address, next, "the hop that could not be reached");
             let says = format!(
                 "jump host {} would not open a channel to {next}",
@@ -508,7 +510,9 @@ async fn a_closed_first_hop_is_named_as_jump_host_1_of_1() {
         true,
     )];
     match SshChainCheck::open(conn, &r, &env, &password("x")).await {
-        Err(ConnectError::SshConnect { address, message }) => {
+        Err(ConnectError::SshConnect {
+            address, message, ..
+        }) => {
             assert_eq!(
                 address,
                 format!("127.0.0.1:{closed}"),
@@ -695,7 +699,7 @@ async fn a_stalled_jump_host_fails_a_channel_open_within_the_connect_timeout() {
         .unwrap();
     let (out, took) = exchange_while_paused(&c, &link).await;
     match out {
-        Some(Err(ConnectError::SshTunnel { message })) => {
+        Some(Err(ConnectError::SshTunnel { message, .. })) => {
             assert!(message.contains("no answer within 4 s"), "{message}");
             let hop = c.hop_login(SSH_KEY_USER);
             assert!(
@@ -723,7 +727,7 @@ async fn a_stalled_direct_ssh_server_fails_a_channel_open_within_the_connect_tim
         .unwrap();
     let (out, took) = exchange_while_paused(&c, &link).await;
     match out {
-        Some(Err(ConnectError::SshTunnel { message })) => {
+        Some(Err(ConnectError::SshTunnel { message, .. })) => {
             assert!(message.contains("no answer within 4 s"), "{message}");
             assert!(
                 !message.contains("via "),

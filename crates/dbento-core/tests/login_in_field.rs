@@ -221,3 +221,22 @@ fn a_flagged_proxy_host_is_refused_on_every_way_to_an_ssh_server() {
         );
     }
 }
+
+#[tokio::test]
+async fn unreadable_ssh_settings_are_named() {
+    let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/config"), "Host b\n  Port hunter2\n").unwrap();
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(SshEnv::new(
+        SshHome::new(home.path(), "tester"),
+        StatePaths::in_dir(state.path()).ssh_known_hosts,
+    ));
+    let ws = workspace(
+        "engine = \"postgres\"\nhost = \"db\"\nuser = \"app:hunter2\"\ndatabase = \"d\"\nssh = { host = \"b\" }",
+    );
+    assert_eq!(
+        failed(open(&ws, opts).await).to_string(),
+        "cannot reach the SSH server b: the SSH settings could not be read. Its message is withheld, because `user` may hold a password."
+    );
+}

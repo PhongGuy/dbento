@@ -12,8 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 use super::{AliveFn, DialFn};
-use crate::ConnectError;
 use crate::ssh::stream::{DbStream, DialError};
+use crate::{ConnectCause, ConnectError};
 
 /// Every reply's body: valid DynamoDB JSON for ListTables and ExecuteStatement alike.
 pub(crate) const BODY: &str = r#"{"TableNames":[],"Items":[]}"#;
@@ -191,12 +191,18 @@ pub(crate) fn alive(flag: &Arc<AtomicBool>) -> AliveFn {
     Arc::new(move || flag.load(Ordering::SeqCst))
 }
 
+/// The cause of [`refusal`], one a server never gives, so a wrapper that drops it shows.
+pub(crate) const REFUSAL_CAUSE: ConnectCause = ConnectCause::TimedOut {
+    after: std::time::Duration::from_secs(7),
+};
+
 /// The refusal an SSH server gives for `host:port`, worded as `SshLink::channel` words it.
 pub(crate) fn refusal(host: &str, port: u16) -> ConnectError {
     ConnectError::SshTunnel {
         message: format!(
             "the SSH server would not open a channel to {host}:{port} (resolved on the SSH server): administratively prohibited"
         ),
+        cause: REFUSAL_CAUSE,
     }
 }
 

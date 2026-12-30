@@ -11,7 +11,7 @@ use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
 use crate::reached::SshRoute;
 use crate::secrets::SshSecrets;
-use crate::session::{ConnectError, refuse_login_proxy};
+use crate::session::{ConnectCause, ConnectError, refuse_login_proxy};
 use crate::workspace::{ConnectionConfig, Workspace};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
@@ -200,6 +200,7 @@ pub(crate) fn tunnel_target(conn: &ConnectionConfig) -> Result<(&str, u16), Conn
     let host = conn.host().ok_or_else(|| ConnectError::SshTunnel {
         message: "the connection has no database host for the SSH server to reach; set `host`"
             .to_owned(),
+        cause: ConnectCause::Other,
     })?;
     Ok((host, conn.port().unwrap_or(5432)))
 }
@@ -358,6 +359,7 @@ impl SshLink {
             message: format!(
                 "the SSH server would not open a channel to {host}:{port} (resolved on the SSH server): {why}"
             ),
+            cause: ConnectCause::Other,
         };
         let Some(handle) = &self.target else {
             return Err(refused("the SSH link is closed".to_owned()));
@@ -523,6 +525,7 @@ impl SshChainCheck {
     ) -> Result<Vec<u8>, ConnectError> {
         let broken = |why: String| ConnectError::SshTunnel {
             message: format!("the channel to {host}:{port} failed: {why}"),
+            cause: ConnectCause::Other,
         };
         let mut stream = self.0.channel(host, port).await?;
         stream
@@ -691,11 +694,12 @@ impl<'a> Endpoint<'a> {
         ConnectError::SshConnect {
             address: self.address(),
             message,
+            cause: ConnectCause::Other,
         }
     }
 
     /// A failure of the proxy at `proxy` to reach this server, named with its place on the route.
-    fn proxy_unreachable(&self, proxy: String, why: &str) -> ConnectError {
+    fn proxy_unreachable(&self, proxy: String, why: &str, cause: ConnectCause) -> ConnectError {
         let place = match self.hop {
             Some((n, m)) => format!(" (jump host {n} of {m})"),
             None => String::new(),
@@ -706,6 +710,7 @@ impl<'a> Endpoint<'a> {
                 "while dialling the SSH server {}{place}: {why}",
                 self.address()
             ),
+            cause,
         }
     }
 }
@@ -749,7 +754,7 @@ async fn within_budget<T>(
             () = tokio::time::sleep(left) => {
                 // Until the proxy has opened the tunnel, the silence is the proxy's.
                 if let (Some(route), None) = (end.route, end.routed.get()) {
-                    return Err(end.proxy_unreachable(route.address(), "timed out"));
+                    return Err(end.proxy_unreachable(route.address(), "timed out", ConnectCause::Other));
                 }
                 let secs = end.connect_timeout.as_secs();
                 // A proxy that started but never answered usually said why on its stderr.
@@ -791,6 +796,7 @@ pub(crate) fn resolved(
         | SshResolveError::BadHost { .. } => ConnectError::SshConnect {
             address: conn.ssh().map(|s| s.host().to_owned()).unwrap_or_default(),
             message: e.to_string(),
+            cause: ConnectCause::SshSettings,
         },
     })
 }
@@ -902,8 +908,13 @@ async fn key_exchange(
                 .await
                 .map_err(|e| {
                     // `ProxyAuth` names only the proxy, so it passes through as is.
-                    if let ConnectError::ProxyConnect { address, message } = e {
-                        end.proxy_unreachable(address, &message)
+                    if let ConnectError::ProxyConnect {
+                        address,
+                        message,
+                        cause,
+                    } = e
+                    {
+                        end.proxy_unreachable(address, &message, cause)
                     } else {
                         e
                     }
@@ -930,6 +941,7 @@ async fn key_exchange(
                         channel_refusal(e)
                     ),
                     address: address.clone(),
+                    cause: ConnectCause::Other,
                 })?;
             client::connect_stream(config, channel.into_stream(), checker).await
         }
@@ -1344,7 +1356,9 @@ mod tests {
         let cmd = "sh -c 'echo no route to instance >&2; exit 3'";
         let end = proxied(cmd, Duration::from_secs(5));
         match key_exchange(None, &end, &quiet_env(dir.path()), true).await {
-            Err(ConnectError::SshConnect { address, message }) => {
+            Err(ConnectError::SshConnect {
+                address, message, ..
+            }) => {
                 assert_eq!(address, "10.0.0.5:22");
                 assert!(
                     message.contains(&format!("ProxyCommand `{cmd}`")),
@@ -1605,7 +1619,10 @@ mod tests {
         ] {
             let got = SshLink::open(conn, &resolved, &env, &SshSecrets::default(), None).await;
             let e = failed(got);
-            let ConnectError::ProxyConnect { address, message } = &e else {
+            let ConnectError::ProxyConnect {
+                address, message, ..
+            } = &e
+            else {
                 panic!("{place}: {e:?}")
             };
             assert_eq!(*address, format!("127.0.0.1:{dead}"));
@@ -1688,7 +1705,9 @@ mod tests {
         };
         let stuck = std::future::pending::<Result<(), ConnectError>>();
         match within_budget(&end, &Budget::default(), stuck).await {
-            Err(ConnectError::ProxyConnect { address, message }) => {
+            Err(ConnectError::ProxyConnect {
+                address, message, ..
+            }) => {
                 assert_eq!(address, "127.0.0.1:3128");
                 assert_eq!(
                     message,

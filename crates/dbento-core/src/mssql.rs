@@ -686,7 +686,7 @@ fn connect_error(host: &str, target: &str, e: &tiberius::error::Error) -> Connec
         | Error::ParseInt(_)
         | Error::BulkInput(_)) => format!("{target}: {other}"),
     };
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 /// Whether server error `code` is a refused write: 3906 (a read-only database) always, and
@@ -929,7 +929,7 @@ mod tests {
             port: 11000,
         };
         match connect_error("db.example.com", "app@db.example.com:1433", &e) {
-            ConnectError::Open { message } => assert!(
+            ConnectError::Open { message, .. } => assert!(
                 message.contains("gw.example.net:11000")
                     && message.contains("app@db.example.com:1433"),
                 "{message}"

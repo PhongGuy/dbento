@@ -67,7 +67,7 @@ async fn a_wrong_password_names_the_target_and_the_error_number() {
         SessionOptions::default(),
     );
     match wrong.await {
-        Err(ConnectError::Open { message }) => assert!(
+        Err(ConnectError::Open { message, .. }) => assert!(
             message.contains("18456") && message.contains(&fx.conn().display_target()),
             "{message}"
         ),
@@ -75,7 +75,7 @@ async fn a_wrong_password_names_the_target_and_the_error_number() {
     }
     let missing = connect(&fx.ws, fx.conn(), None, SessionOptions::default());
     match missing.await {
-        Err(ConnectError::Open { message }) => assert!(message.contains("18456"), "{message}"),
+        Err(ConnectError::Open { message, .. }) => assert!(message.contains("18456"), "{message}"),
         other => panic!("{:?}", other.err()),
     }
 }
@@ -101,7 +101,7 @@ async fn a_server_that_never_answers_times_out_naming_the_target() {
     let conn = ws.declared("dead").unwrap();
     let started = std::time::Instant::now();
     match connect(&ws, conn, Some(Secret::new("x")), SessionOptions::default()).await {
-        Err(ConnectError::Open { message }) => assert_eq!(
+        Err(ConnectError::Open { message, .. }) => assert_eq!(
             message,
             format!(
                 "{}: the server did not answer within 10 s",

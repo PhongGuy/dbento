@@ -53,9 +53,9 @@ use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
-    ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting, TruncatedBy,
-    Writes, earlier_failed, refused,
+    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver,
+    ExecuteError, ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting,
+    TruncatedBy, Writes, earlier_failed, refused,
 };
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -140,9 +140,7 @@ fn pg_config(
 /// error and its sources.
 fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectError {
     if let Some(db) = e.as_db_error() {
-        return ConnectError::Open {
-            message: db.message().to_owned(),
-        };
+        return ConnectError::open(db.message().to_owned());
     }
     let mut chain = String::new();
     let mut source = std::error::Error::source(&e);
@@ -181,20 +179,18 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         );
         return ConnectError::Refused { address, message };
     }
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 /// The connect did not finish within `CONNECT_TIMEOUT`, naming the host and port.
 fn timed_out(conn: &ConnectionConfig) -> ConnectError {
     let host = conn.host().unwrap_or_default();
     let port = conn.port().map(|p| format!(":{p}")).unwrap_or_default();
-    ConnectError::Open {
-        message: format!(
-            "{}: host {host}{port} did not answer within {} s",
-            conn.display_target(),
-            CONNECT_TIMEOUT.as_secs()
-        ),
-    }
+    ConnectError::open(format!(
+        "{}: host {host}{port} did not answer within {} s",
+        conn.display_target(),
+        CONNECT_TIMEOUT.as_secs()
+    ))
 }
 
 /// The two ways out of a refused server certificate, one wording for every engine's hint.
@@ -2070,6 +2066,7 @@ impl Driver for PgDriver {
                     message:
                         "the connection has no database host for the proxy to reach; set `host`"
                             .to_owned(),
+                    cause: ConnectCause::Other,
                 })?;
                 let port = conn.port().unwrap_or(5432);
                 let target = CancelTarget::Proxy {
@@ -2111,9 +2108,7 @@ impl Driver for PgDriver {
                     let stream = dial(&params.dialer, host, port)
                         .await
                         .map_err(|e| match e {
-                            DialError::Io(e) => ConnectError::Open {
-                                message: format!("{host}:{port}: {e}"),
-                            },
+                            DialError::Io(e) => ConnectError::open(format!("{host}:{port}: {e}")),
                             DialError::Route(e) => e,
                         })?;
                     match tls {

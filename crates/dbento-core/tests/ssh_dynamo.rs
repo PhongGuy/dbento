@@ -164,7 +164,7 @@ async fn two_hops_carry_the_session_and_close_with_it() {
 async fn a_bastion_user_without_forwarding_fails_as_an_ssh_tunnel_error() {
     let d = dy(SSH_NOFWD_USER, false).await;
     let r = d.session().await;
-    let Err(ConnectError::SshTunnel { message }) = &r else {
+    let Err(ConnectError::SshTunnel { message, .. }) = &r else {
         panic!("{:?}", r.err())
     };
     assert!(

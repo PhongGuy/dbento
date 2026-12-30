@@ -18,7 +18,7 @@ fn the_floor_is_three_three_zero_and_newer_majors_warn() {
     let check = |text: &str| version_check(text, "t");
     assert!(matches!(
         check("surrealdb-3.2.6+20261018.c63e805"),
-        Err(ConnectError::Open { message }) if message.contains("3.2.6") && message.contains("3.3.0")
+        Err(ConnectError::Open { message, .. }) if message.contains("3.2.6") && message.contains("3.3.0")
     ));
     assert_eq!(check("surrealdb-3.3.0").unwrap().1, None);
     assert_eq!(check("surrealdb-3.3.5+build").unwrap().1, None);
@@ -126,7 +126,7 @@ fn the_level_follows_the_role_and_an_unread_role_blocks_only_a_writable_session(
     let refused = level(Err("no reply".to_owned()), false);
     assert!(matches!(
         refused,
-        Err(ConnectError::Open { message }) if message.contains("no reply") && message.contains("read_only")
+        Err(ConnectError::Open { message, .. }) if message.contains("no reply") && message.contains("read_only")
     ));
 }
 

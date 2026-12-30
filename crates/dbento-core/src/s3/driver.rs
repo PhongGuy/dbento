@@ -71,15 +71,12 @@ impl S3Session {
                 None => client.list_buckets().await.err().map(classify),
             }
         };
-        let failure =
-            tokio::time::timeout(PING_BOUND, ping)
-                .await
-                .map_err(|_| ConnectError::Open {
-                    message: format!(
-                        "the endpoint did not answer within {} s",
-                        PING_BOUND.as_secs()
-                    ),
-                })?;
+        let failure = tokio::time::timeout(PING_BOUND, ping).await.map_err(|_| {
+            ConnectError::open(format!(
+                "the endpoint did not answer within {} s",
+                PING_BOUND.as_secs()
+            ))
+        })?;
         if let Some(refusal) = failure.and_then(|f| connect_refusal(f, client.auth_hint())) {
             return Err(refusal);
         }
@@ -109,7 +106,7 @@ fn connect_refusal(failure: S3Failure, auth_hint: &str) -> Option<ConnectError> 
         S3Failure::Service { code, message } => format!("{code}: {message}"),
         S3Failure::InvalidRange => "the endpoint refused the ping with InvalidRange".to_owned(),
     };
-    Some(ConnectError::Open { message })
+    Some(ConnectError::open(message))
 }
 
 /// The configured buckets, else ListBuckets; a refused ListBuckets says how to name them.

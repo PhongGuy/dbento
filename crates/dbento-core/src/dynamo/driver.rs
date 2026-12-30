@@ -99,12 +99,10 @@ impl DynamoSession {
         let client = DynamoClient::new(settings, http);
         match tokio::time::timeout(PING_BOUND, client.list_tables(None, Some(1))).await {
             Err(_) => {
-                return Err(ConnectError::Open {
-                    message: format!(
-                        "{target}: the endpoint did not answer within {} s",
-                        PING_BOUND.as_secs()
-                    ),
-                });
+                return Err(ConnectError::open(format!(
+                    "{target}: the endpoint did not answer within {} s",
+                    PING_BOUND.as_secs()
+                )));
             }
             Ok(Err(e)) => {
                 if let Some(failure) = connect_error(e, &target, &refused_hint) {

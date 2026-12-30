@@ -253,12 +253,12 @@ impl Driver for SurrealDriver {
             logged.map(|logged| (rpc, logged))
         })
         .await
-        .map_err(|_| ConnectError::Open {
-            message: format!(
+        .map_err(|_| {
+            ConnectError::open(format!(
                 "{}: the server did not answer within {} s",
                 conn.display_target(),
                 CONNECT_TIMEOUT.as_secs()
-            ),
+            ))
         })?;
         let (rpc, logged) = opened?;
         let drain_bound = params.bounds.drain.unwrap_or(DRAIN_CAP);

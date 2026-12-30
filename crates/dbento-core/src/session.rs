@@ -402,6 +402,33 @@ impl std::fmt::Display for TlsSetting {
     }
 }
 
+/// Why a connect failed, as far as a code or a type told. It holds no text, so it can be named
+/// where a server's or a driver's words are withheld.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectCause {
+    /// Nothing more is known.
+    #[default]
+    Other,
+    /// No answer came in time.
+    TimedOut {
+        /// How long Dbento waited.
+        after: Duration,
+    },
+    /// The host name was not found.
+    HostNotFound,
+    /// Nothing accepts connections at the address.
+    NothingListens,
+    /// The server refused the user or the password.
+    LoginRefused,
+    /// The server has no such database.
+    NoDatabase,
+    /// The server takes no more connections.
+    TooManyConnections,
+    /// The SSH settings could not be read.
+    SshSettings,
+}
+
 /// Why [`connect`] failed.
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -417,6 +444,8 @@ pub enum ConnectError {
     Open {
         /// The engine's message.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectCause,
     },
     /// Nothing accepted the connection at the server's address: the server is down or
     /// listens elsewhere. It reads as `Open` does, so only the variant tells them apart.
@@ -478,6 +507,8 @@ pub enum ConnectError {
         address: String,
         /// What failed.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectCause,
     },
     /// The SSH server refused the login, or nothing was there to log in with.
     #[error("SSH login failed: {message}")]
@@ -530,6 +561,8 @@ pub enum ConnectError {
     SshTunnel {
         /// The target as the SSH server resolves it, and why it refused.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectCause,
     },
     /// The SSH server asked keyboard-interactive questions that only a person can answer,
     /// and this session has no way to ask one.
@@ -552,6 +585,8 @@ pub enum ConnectError {
         address: String,
         /// What failed, in Dbento's words; nothing the proxy sent is quoted.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectCause,
     },
     /// The proxy refused the login, or wants one and none is configured.
     #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
@@ -581,6 +616,16 @@ pub enum ConnectError {
         /// What the check found.
         error: AiAccessError,
     },
+}
+
+impl ConnectError {
+    /// `Open` with a cause nobody knows.
+    pub(crate) fn open(message: impl Into<String>) -> ConnectError {
+        ConnectError::Open {
+            message: message.into(),
+            cause: ConnectCause::Other,
+        }
+    }
 }
 
 /// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.

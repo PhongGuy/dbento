@@ -91,7 +91,7 @@ async fn a_server_that_stalls_after_it_is_selected_fails_the_connect() {
     let stalled = std::future::pending::<Result<(), ConnectError>>();
     let failure = within(Duration::from_millis(10), "h:1".to_owned(), stalled).await;
     match failure {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(
                 message.starts_with("h:1: the server did not answer"),
                 "{message}"
@@ -389,8 +389,25 @@ async fn a_recorded_ssh_refusal_replaces_a_selection_timeout_and_nothing_else() 
     };
     let tunnelled = connect_error(&mongo_conn(), Some(recorded(None)), &Route::Ssh, e.clone());
     assert!(
-        matches!(&tunnelled, ConnectError::SshTunnel { message } if message == refusal),
+        matches!(&tunnelled, ConnectError::SshTunnel { message, .. } if message == refusal),
         "{tunnelled:?}"
+    );
+    let late = ConnectCause::TimedOut {
+        after: CONNECT_TIMEOUT,
+    };
+    let silent = ConnectError::SshTunnel {
+        message: refusal.to_owned(),
+        cause: late,
+    };
+    let kept = connect_error(
+        &mongo_conn(),
+        Some(recorded(Some(silent))),
+        &Route::Ssh,
+        e.clone(),
+    );
+    assert!(
+        matches!(&kept, ConnectError::SshTunnel { cause, .. } if *cause == late),
+        "{kept:?}"
     );
     let proxy = Route::Proxy("proxy:3128".to_owned());
     let auth = ConnectError::ProxyAuth {
@@ -441,7 +458,7 @@ async fn a_recorded_ssh_refusal_replaces_a_proxy_error() {
     let refusal = ep.last_refusal().expect("the endpoint recorded no refusal");
     let tunnelled = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e.clone());
     assert!(
-        matches!(&tunnelled, ConnectError::SshTunnel { message } if *message == refusal),
+        matches!(&tunnelled, ConnectError::SshTunnel { message, .. } if *message == refusal),
         "{tunnelled:?}"
     );
     assert!(matches!(
@@ -489,7 +506,7 @@ async fn a_direct_srv_lookup_that_fails_keeps_the_plain_open_error() {
         .await
         .err()
         .expect("an unresolvable SRV name connected");
-    let ConnectError::Open { message } = &err else {
+    let ConnectError::Open { message, .. } = &err else {
         panic!("{err:?}");
     };
     assert!(
@@ -519,7 +536,7 @@ async fn a_proxied_srv_lookup_that_fails_says_it_was_not_resolved_at_the_proxy()
         .await
         .err()
         .expect("an unresolvable SRV name connected");
-    let ConnectError::Open { message } = &err else {
+    let ConnectError::Open { message, .. } = &err else {
         panic!("{err:?}");
     };
     assert!(

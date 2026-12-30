@@ -159,7 +159,7 @@ pub(crate) async fn start(
     rules: Rules,
     dialer: Dialer,
 ) -> Result<Opened, ConnectError> {
-    let open = |message: String| ConnectError::Open { message };
+    let open = |message: String| ConnectError::open(message);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -246,12 +246,10 @@ pub(crate) async fn start(
 
 /// A login or switch that outran `CONNECT_TIMEOUT`.
 fn unanswered(target: &str) -> ConnectError {
-    ConnectError::Open {
-        message: format!(
-            "{target}: the server did not answer within {} s",
-            CONNECT_TIMEOUT.as_secs()
-        ),
-    }
+    ConnectError::open(format!(
+        "{target}: the server did not answer within {} s",
+        CONNECT_TIMEOUT.as_secs()
+    ))
 }
 
 /// What `start` hands the driver: the request channel, the server, the cancel, and whether
@@ -273,9 +271,7 @@ async fn login(
     target: &str,
     reader: Option<&str>,
 ) -> Result<(MsClient, ServerInfo, String), ConnectError> {
-    let failed = |e: &dyn Display| ConnectError::Open {
-        message: format!("{target}: {e}"),
-    };
+    let failed = |e: &dyn Display| ConnectError::open(format!("{target}: {e}"));
     let refused = |e: tiberius::error::Error| connect_error(host, target, &e);
     let stream = dial(dialer, &to.0, to.1).await.map_err(|e| match e {
         DialError::Io(e) => failed(&e),
@@ -419,9 +415,7 @@ fn database_refuses(read_only: bool, cannot_write: bool) -> bool {
 /// "{target}: read_only_user {name:?}: {why}".
 fn switch_failed(target: &str, name: &str, ai: bool, why: &dyn Display) -> ConnectError {
     let key = if ai { "ai.user" } else { "read_only_user" };
-    ConnectError::Open {
-        message: format!("{target}: {key} {name:?}: {why}"),
-    }
+    ConnectError::open(format!("{target}: {key} {name:?}: {why}"))
 }
 
 /// How long a catalog call may run before Dbento stops it with `Timeout`.

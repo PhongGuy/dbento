@@ -231,12 +231,9 @@ impl Client {
         token: Option<&Secret>,
         ca: Option<&CaPem>,
     ) -> Result<Client, ConnectError> {
-        let origin = conn
-            .url()
-            .and_then(Origin::of)
-            .ok_or_else(|| ConnectError::Open {
-                message: "the connection has no http, https or libsql `url`".to_owned(),
-            })?;
+        let origin = conn.url().and_then(Origin::of).ok_or_else(|| {
+            ConnectError::open("the connection has no http, https or libsql `url`")
+        })?;
         // `rustls_config` names `conn.host()`, which a libsql connection lacks: name the url's host.
         let tls = if origin.tls {
             let config = rustls_config(conn, ca, None).map_err(|mut e| {

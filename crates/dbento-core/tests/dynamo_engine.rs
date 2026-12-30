@@ -270,7 +270,7 @@ async fn connect_without_a_server_is_open_naming_the_endpoint() {
     )
     .await
     {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(message.contains("127.0.0.1:9"), "{message}")
         }
         Err(other) => panic!("{other}"),

@@ -148,7 +148,7 @@ async fn a_channel_open_that_times_out_retires_the_link() {
     let stalled = session_on(&t, &net, "pg", Some(&links)).await;
     net.unpause_sshd().await;
     match stalled {
-        Err(ConnectError::SshTunnel { message }) => {
+        Err(ConnectError::SshTunnel { message, .. }) => {
             assert!(message.contains("no answer within 3 s"), "{message}");
         }
         other => panic!("expected a stalled channel: {:?}", other.err()),

@@ -1530,12 +1530,12 @@ impl Driver for MysqlDriver {
         let (c, server, fence, fold_names, opened_on) =
             tokio::time::timeout(CONNECT_TIMEOUT, handshake)
                 .await
-                .map_err(|_| ConnectError::Open {
-                    message: format!(
+                .map_err(|_| {
+                    ConnectError::open(format!(
                         "{}: the server did not answer within {} s",
                         conn.display_target(),
                         CONNECT_TIMEOUT.as_secs()
-                    ),
+                    ))
                 })??;
         let door = Arc::new(KillDoor {
             dial,
@@ -3510,7 +3510,7 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
         );
         return ConnectError::Refused { address, message };
     }
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 /// How a statement the drain cap killed ended, as its own result shows; nothing is inferred

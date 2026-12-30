@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::because;
-use crate::session::{AiAccessError, ConnectError, HostKeyProblem, TlsSetting};
+use crate::session::{AiAccessError, ConnectCause, ConnectError, HostKeyProblem, TlsSetting};
 use crate::{ConnectionConfig, HostKey, Workspace};
 
 const CANARY: &str = "hunter2";
@@ -57,7 +57,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::NotFound {
             path: format!("/w/md://u:{CANARY}@h").into(),
         },
-        ConnectError::Open { message: c() },
+        ConnectError::open(c()),
         ConnectError::Refused {
             address: format!("{}:5432", host()),
             message: c(),
@@ -95,6 +95,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::SshConnect {
             address: login(),
             message: c(),
+            cause: ConnectCause::Other,
         },
         auth(None, Vec::new()),
         ConnectError::SshUnsupported { message: c() },
@@ -111,7 +112,10 @@ fn every_variant() -> Vec<ConnectError> {
             line: 1,
             problem: HostKeyProblem::Changed,
         },
-        ConnectError::SshTunnel { message: c() },
+        ConnectError::SshTunnel {
+            message: c(),
+            cause: ConnectCause::Other,
+        },
         ConnectError::SshPromptUnavailable {
             login: login(),
             hop: None,
@@ -120,6 +124,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::ProxyConnect {
             address: format!("{}:1", host()),
             message: c(),
+            cause: ConnectCause::Other,
         },
         ConnectError::ProxyAuth {
             address: format!("{}:1", host()),
@@ -271,7 +276,7 @@ fn each_withheld_text_reads_as_planned() {
     let c = || CANARY.to_owned();
     let cases = [
         (
-            ConnectError::Open { message: c() },
+            ConnectError::open(c()),
             "cannot open the database: could not connect. W",
         ),
         (
@@ -301,6 +306,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "b:22".into(),
                 message: c(),
+                cause: ConnectCause::Other,
             },
             "cannot reach the SSH server b:22: could not connect. W",
         ),
@@ -308,6 +314,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "o:hunter2@b:22".into(),
                 message: c(),
+                cause: ConnectCause::Other,
             },
             "cannot reach the SSH server (withheld):22: could not connect. W",
         ),
@@ -315,11 +322,15 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::ProxyConnect {
                 address: "[::1]:1".into(),
                 message: c(),
+                cause: ConnectCause::Other,
             },
             "cannot reach the database through the proxy [::1]:1: could not connect. W",
         ),
         (
-            ConnectError::SshTunnel { message: c() },
+            ConnectError::SshTunnel {
+                message: c(),
+                cause: ConnectCause::Other,
+            },
             "the SSH server would not open the way to the database. W",
         ),
         (
@@ -361,9 +372,7 @@ fn each_withheld_text_reads_as_planned() {
     );
     let sure = conn_with_database();
     assert_eq!(
-        ConnectError::Open { message: c() }
-            .withheld(&sure)
-            .to_string(),
+        ConnectError::open(c()).withheld(&sure).to_string(),
         "cannot open the database: could not connect. Its message is withheld, because `database` looks like it holds a login."
     );
     assert_eq!(
@@ -411,4 +420,88 @@ fn a_reason_is_as_sure_as_its_field() {
         panic!("one field");
     };
     assert!(!field.is_sure() && because(field.key()).contains("may hold a password"));
+}
+
+/// Each error that carries a cause, with `cause` in it and a password in its text.
+fn with_cause(cause: ConnectCause) -> [ConnectError; 4] {
+    let message = || format!("said {CANARY}");
+    [
+        ConnectError::Open {
+            message: message(),
+            cause,
+        },
+        ConnectError::SshConnect {
+            address: "b:22".into(),
+            message: message(),
+            cause,
+        },
+        ConnectError::SshTunnel {
+            message: message(),
+            cause,
+        },
+        ConnectError::ProxyConnect {
+            address: "p:1".into(),
+            message: message(),
+            cause,
+        },
+    ]
+}
+
+#[test]
+fn an_error_without_a_cause_is_other() {
+    assert_eq!(ConnectCause::default(), ConnectCause::Other);
+    let e = ConnectError::open("words");
+    assert!(
+        matches!(&e, ConnectError::Open { message, cause: ConnectCause::Other } if message == "words"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn each_cause_has_its_sentence() {
+    const W: &str = "Its message is withheld, because `user` may hold a password.";
+    const HEADS: [&str; 4] = [
+        "cannot open the database: ",
+        "cannot reach the SSH server b:22: ",
+        "",
+        "cannot reach the database through the proxy p:1: ",
+    ];
+    let after = Duration::from_secs(10);
+    for (cause, sentence) in [
+        (
+            ConnectCause::TimedOut { after },
+            "the server did not answer within 10 s.",
+        ),
+        (ConnectCause::HostNotFound, "the host was not found."),
+        (
+            ConnectCause::NothingListens,
+            "nothing accepts connections there.",
+        ),
+        (ConnectCause::LoginRefused, "the server refused the login."),
+        (ConnectCause::NoDatabase, "the database does not exist."),
+        (
+            ConnectCause::TooManyConnections,
+            "the server has too many connections.",
+        ),
+        (
+            ConnectCause::SshSettings,
+            "the SSH settings could not be read.",
+        ),
+    ] {
+        for (e, head) in with_cause(cause).into_iter().zip(HEADS) {
+            let shown = e.withheld(&unsure());
+            assert_eq!(shown.to_string(), format!("{head}{sentence} {W}"));
+        }
+    }
+}
+
+#[test]
+fn an_unflagged_error_never_shows_its_cause() {
+    let other = with_cause(ConnectCause::Other);
+    for (e, other) in with_cause(ConnectCause::LoginRefused)
+        .into_iter()
+        .zip(other)
+    {
+        assert_eq!(e.withheld(&plain()).to_string(), other.to_string());
+    }
 }

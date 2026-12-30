@@ -6,7 +6,7 @@
 
 use super::jump::{build_chain, parse_entries};
 use super::{config_read, openssh, ssh_g};
-use crate::session::withheld::first_flagged;
+use crate::session::withheld::{SSH_SETTINGS, first_flagged};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
 use dbento_workspace::{FieldKind, shown};
 use ssh2_config::{HostParams, SshConfig as OpenSshConfig};
@@ -302,7 +302,7 @@ impl SshResolveError {
             | SshResolveError::Jump { .. }
             | SshResolveError::BadHost { .. } => SshResolveError::Withheld {
                 field,
-                reason: "the SSH settings could not be read.",
+                reason: SSH_SETTINGS,
             },
         }
     }

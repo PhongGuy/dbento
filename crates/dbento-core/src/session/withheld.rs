@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use super::ConnectError;
+use super::{ConnectCause, ConnectError};
 use crate::{ConnectionConfig, Engine};
 use dbento_workspace::{FieldKind, WITHHELD, shown, shown_login};
 
@@ -18,6 +18,12 @@ pub(crate) fn because(field: &str) -> String {
         _ => format!("Its message is withheld, because `{field}` looks like it holds a login."),
     }
 }
+
+/// What an error says when its cause is not known.
+const COULD_NOT_CONNECT: &str = "could not connect.";
+
+/// What a failure to read the SSH settings says, whichever error carries it.
+pub(crate) const SSH_SETTINGS: &str = "the SSH settings could not be read.";
 
 /// The first field of `conn` that may hold a login.
 pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
@@ -34,7 +40,52 @@ pub fn login_shown<'a>(conn: &ConnectionConfig, login: &'a str) -> Cow<'a, str> 
     }
 }
 
+impl ConnectCause {
+    /// The cause in fixed words, or `other` when it is not known.
+    pub(crate) fn sentence(self, other: &'static str) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            ConnectCause::Other => other,
+            ConnectCause::TimedOut { after } => {
+                let secs = after.as_secs();
+                return Cow::Owned(format!("the server did not answer within {secs} s."));
+            }
+            ConnectCause::HostNotFound => "the host was not found.",
+            ConnectCause::NothingListens => "nothing accepts connections there.",
+            ConnectCause::LoginRefused => "the server refused the login.",
+            ConnectCause::NoDatabase => "the database does not exist.",
+            ConnectCause::TooManyConnections => "the server has too many connections.",
+            ConnectCause::SshSettings => SSH_SETTINGS,
+        })
+    }
+}
+
 impl ConnectError {
+    /// The cause this error names, for a wrapper that puts it into an error of its own.
+    pub(crate) fn cause(&self) -> ConnectCause {
+        match self {
+            ConnectError::Open { cause, .. }
+            | ConnectError::SshConnect { cause, .. }
+            | ConnectError::SshTunnel { cause, .. }
+            | ConnectError::ProxyConnect { cause, .. } => *cause,
+            ConnectError::Refused { .. } => ConnectCause::NothingListens,
+            ConnectError::NotFound { .. }
+            | ConnectError::Tls { .. }
+            | ConnectError::TlsFile { .. }
+            | ConnectError::InvalidTimeout { .. }
+            | ConnectError::Unsupported { .. }
+            | ConnectError::LoginInField { .. }
+            | ConnectError::SshAuth { .. }
+            | ConnectError::SshUnsupported { .. }
+            | ConnectError::SshHostKeyUnknown { .. }
+            | ConnectError::SshHostKeyChanged { .. }
+            | ConnectError::SshPromptUnavailable { .. }
+            | ConnectError::SshPromptCancelled { .. }
+            | ConnectError::SshPromptTimedOut { .. }
+            | ConnectError::ProxyAuth { .. }
+            | ConnectError::AiAccess { .. } => ConnectCause::Other,
+        }
+    }
+
     /// This error as `conn` may show it: unchanged, or, with a flagged field, its kind and address
     /// with fixed words in place of its message. Every variant is built anew and each field named,
     /// so a new one does not compile until it says what it may show.
@@ -44,21 +95,25 @@ impl ConnectError {
         };
         let because = because(field);
         let say = |what: &str| format!("{what} {because}");
-        let failed = || say("could not connect.");
+        let failed = || say(COULD_NOT_CONNECT);
+        let told = |cause: ConnectCause| say(&cause.sentence(COULD_NOT_CONNECT));
         let unable = || say("the connection needs something Dbento can't do.");
         match self {
             ConnectError::NotFound { path } => ConnectError::NotFound {
                 path: file_shown(conn, &path),
             },
-            ConnectError::Open { message } => {
+            ConnectError::Open { message, cause } => {
                 drop(message);
-                ConnectError::Open { message: failed() }
+                ConnectError::Open {
+                    message: told(cause),
+                    cause,
+                }
             }
             ConnectError::Refused { address, message } => {
                 drop(message);
                 ConnectError::Refused {
                     address: address_shown(FieldKind::Host, &address),
-                    message: say("nothing accepts connections there."),
+                    message: told(ConnectCause::NothingListens),
                 }
             }
             ConnectError::Tls { host, message } => {
@@ -88,11 +143,16 @@ impl ConnectError {
                 ConnectError::Unsupported { reason: unable() }
             }
             ConnectError::LoginInField { field } => ConnectError::LoginInField { field },
-            ConnectError::SshConnect { address, message } => {
+            ConnectError::SshConnect {
+                address,
+                message,
+                cause,
+            } => {
                 drop(message);
                 ConnectError::SshConnect {
                     address: address_shown(FieldKind::SshHost, &address),
-                    message: failed(),
+                    message: told(cause),
+                    cause,
                 }
             }
             ConnectError::SshAuth {
@@ -142,10 +202,12 @@ impl ConnectError {
                 line,
                 problem,
             },
-            ConnectError::SshTunnel { message } => {
+            ConnectError::SshTunnel { message, cause } => {
                 drop(message);
+                let refused = "the SSH server would not open the way to the database.";
                 ConnectError::SshTunnel {
-                    message: say("the SSH server would not open the way to the database."),
+                    message: say(&cause.sentence(refused)),
+                    cause,
                 }
             }
             ConnectError::SshPromptUnavailable { login, hop, tried } => {
@@ -156,11 +218,16 @@ impl ConnectError {
                     tried: String::new(),
                 }
             }
-            ConnectError::ProxyConnect { address, message } => {
+            ConnectError::ProxyConnect {
+                address,
+                message,
+                cause,
+            } => {
                 drop(message);
                 ConnectError::ProxyConnect {
                     address: address_shown(FieldKind::Host, &address),
-                    message: failed(),
+                    message: told(cause),
+                    cause,
                 }
             }
             ConnectError::ProxyAuth { address } => ConnectError::ProxyAuth {

@@ -136,7 +136,7 @@ async fn a_member_the_bastion_cannot_resolve_fails_with_the_ssh_refusal() {
     let uri = format!("mongodb://{host}:27017/app?serverSelectionTimeoutMS=2000");
     let t = mg_tunnel(&net, &uri, "");
     match t.session("mg", None).await {
-        Err(ConnectError::SshTunnel { message }) => assert!(
+        Err(ConnectError::SshTunnel { message, .. }) => assert!(
             message.contains(&format!("would not open a channel to {host}:27017")),
             "{message}"
         ),
