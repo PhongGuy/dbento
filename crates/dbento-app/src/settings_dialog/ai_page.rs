@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use super::SettingsView;
-use crate::ai_settings::{self, AiPageContext, EditQueue, QueuedEdit};
+use crate::ai_settings::{self, AiEditError, AiPageContext, EditQueue, QueuedEdit, Stamped};
 use crate::settings_index::SettingEntry;
 use crate::theme;
 use crate::ui::{self, Icons, Notice, NoticeKind};
@@ -64,6 +64,17 @@ enum LogState {
     Failed(String),
 }
 
+/// One ceiling's field and what it stands for.
+struct CeilingField {
+    limit: Limit,
+    input: Entity<InputState>,
+    /// The ceiling whose text the field last showed, or the one last committed from it; text
+    /// that still reads as it is not an edit. `None` while the field shows none.
+    shown: Option<u64>,
+    /// The next showing replaces the text even while the field has focus.
+    overwrite: bool,
+}
+
 /// The AI page's state: the workspace it works on, if one is open, and its saved entry.
 pub(super) struct AiPage {
     context: Option<AiPageContext>,
@@ -74,7 +85,7 @@ pub(super) struct AiPage {
     applied: u64,
     load: Option<Task<()>>,
     /// One field per entry of `CEILINGS`; empty with no workspace open.
-    ceilings: Vec<Entity<InputState>>,
+    ceilings: Vec<CeilingField>,
     /// This page's edits that have not run yet, shared with the jobs that run them.
     queue: Arc<EditQueue>,
     /// The id and change of each edit whose result has not come back, in the order made.
@@ -101,7 +112,12 @@ impl AiPage {
         let ceilings = if has_workspace {
             CEILINGS
                 .iter()
-                .map(|_| cx.new(|cx| InputState::new(window, cx)))
+                .map(|&(limit, _)| CeilingField {
+                    limit,
+                    input: cx.new(|cx| InputState::new(window, cx)),
+                    shown: None,
+                    overwrite: false,
+                })
                 .collect()
         } else {
             Vec::new()
@@ -135,40 +151,59 @@ impl AiPage {
         }
     }
 
-    // A ceiling field commits on Enter or blur only, so a half-typed value is never saved.
+    // A ceiling field commits on Enter or blur only, so a half-typed value is never saved. The
+    // file has no watcher, so the page reads it afresh whenever its window comes to the front.
     pub(super) fn subscribe(
         &self,
         window: &mut Window,
         cx: &mut Context<SettingsView>,
     ) -> Vec<Subscription> {
-        CEILINGS
+        let front = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.ai_load(window, cx);
+            }
+        });
+        self.ceilings
             .iter()
-            .zip(&self.ceilings)
-            .map(|(&(limit, _), input)| {
-                cx.subscribe_in(input, window, move |this, _, e: &InputEvent, window, cx| {
-                    if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        this.ai_commit_ceiling(limit, window, cx);
-                    }
-                })
+            .map(|field| {
+                let limit = field.limit;
+                cx.subscribe_in(
+                    &field.input,
+                    window,
+                    move |this, _, e: &InputEvent, window, cx| {
+                        if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                            this.ai_commit_ceiling(limit, window, cx);
+                        }
+                    },
+                )
             })
+            .chain([front])
             .collect()
     }
 
     pub(super) fn ceiling_input(&self, limit: Limit) -> Option<Entity<InputState>> {
-        CEILINGS
-            .iter()
-            .position(|&(l, _)| l == limit)
-            .and_then(|ix| self.ceilings.get(ix).cloned())
+        let mut fields = self.ceilings.iter();
+        fields.find(|f| f.limit == limit).map(|f| f.input.clone())
+    }
+
+    fn field_mut(&mut self, limit: Limit) -> Option<&mut CeilingField> {
+        self.ceilings.iter_mut().find(|f| f.limit == limit)
     }
 
     // The entry as the user has it before them: what was read, with this page's own edits still
-    // on their way. `None` until the entry is read.
+    // on their way, and for each ceiling what its field showed. `None` until the entry is read.
     fn seen(&self) -> Option<WorkspacePolicy> {
         let PolicyState::Ready(entry) = &self.state else {
             return None;
         };
         let on_the_way = self.pending.iter().map(|&(_, edit)| edit);
-        Some(on_the_way.fold(entry.clone(), |seen, edit| seen.with(edit)))
+        let shown = (self.ceilings.iter())
+            .filter_map(|f| f.shown.map(|value| PolicyEdit::Ceiling(f.limit, value)));
+        Some(
+            on_the_way
+                .chain(shown)
+                .fold(entry.clone(), |seen, edit| seen.with(edit)),
+        )
     }
 
     fn ready(&self) -> bool {
@@ -213,7 +248,7 @@ impl SettingsView {
                     Ok(entry) => PolicyState::Ready(entry),
                     Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
-                v.ai_show_ceilings(None, window, cx);
+                v.ai_show_ceilings(window, cx);
                 cx.notify();
             });
         }));
@@ -242,9 +277,9 @@ impl SettingsView {
     }
 
     /// Makes `edit` to the workspace's entry in the file on disk, on the background executor and
-    /// after this page's earlier edits. Results apply in the order they reached the disk. A
-    /// failure shows inline and as a toast, then re-reads what the file holds. A ceiling's field
-    /// takes the saved value even while it has focus.
+    /// after this page's earlier edits. A failure shows inline and as a toast, the toast also
+    /// when the dialog has closed meanwhile, then re-reads what the file holds. A ceiling's
+    /// field takes the saved value even while it has focus.
     pub(super) fn ai_edit(
         &mut self,
         edit: PolicyEdit,
@@ -262,6 +297,11 @@ impl SettingsView {
         else {
             return;
         };
+        if let PolicyEdit::Ceiling(limit, _) = edit
+            && let Some(field) = self.ai.field_mut(limit)
+        {
+            field.shown = seen.with(edit).ceiling(limit);
+        }
         self.ai.last_edit += 1;
         let id = self.ai.last_edit;
         self.ai.pending.push((id, edit));
@@ -272,88 +312,112 @@ impl SettingsView {
             let Some((ran, got)) = job.await else {
                 return;
             };
-            let _ = this.update_in(cx, |v, window, cx| {
-                v.ai.pending.retain(|&(id, _)| id != ran.id);
-                let echo = match ran.edit {
-                    PolicyEdit::Ceiling(limit, _) => Some(limit),
-                    _ => None,
-                };
-                let newest = v.ai.newest(got.stamp);
-                match got.result {
-                    Ok(entry) if newest => {
-                        v.ai.state = PolicyState::Ready(entry);
-                        v.ai.error = None;
-                        v.ai_show_ceilings(echo, window, cx);
-                    }
-                    Ok(_) => return,
-                    Err(e) => {
-                        let text = e.to_string();
-                        // A failure older than a shown success still toasts, but the newer
-                        // entry stands and needs no re-read.
-                        if newest {
-                            v.ai.error = Some(text.clone());
-                            v.ai_load(window, cx);
-                        }
-                        ui::notice(
-                            window,
-                            cx,
-                            Notice {
-                                text,
-                                kind: NoticeKind::Warning,
-                            },
-                        );
-                    }
-                }
-                cx.notify();
-            });
+            let failed = got.result.as_ref().err().map(ToString::to_string);
+            let shown = this.update_in(cx, |v, window, cx| v.ai_edited(ran, got, window, cx));
+            // With the dialog closed there is no page to show it, but the window is still there.
+            if let (Err(_), Some(text)) = (shown, failed) {
+                let _ = cx.update(|window, cx| warn(text, window, cx));
+            }
         })
         .detach();
     }
 
-    // A typed ceiling is saved only when it parses and differs from the saved one; otherwise
-    // the field goes back to the saved value.
+    // Takes in the result of `ran`. Results count in the order they reached the disk, so one
+    // older than what the page shows changes only the field it came from.
+    fn ai_edited(
+        &mut self,
+        ran: QueuedEdit,
+        got: Stamped<Result<WorkspacePolicy, AiEditError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai.pending.retain(|&(id, _)| id != ran.id);
+        if let PolicyEdit::Ceiling(limit, _) = ran.edit
+            && let Some(field) = self.ai.field_mut(limit)
+        {
+            field.overwrite = true;
+        }
+        let newest = self.ai.newest(got.stamp);
+        match got.result {
+            Ok(entry) => {
+                if newest {
+                    self.ai.state = PolicyState::Ready(entry);
+                    self.ai.error = None;
+                }
+                self.ai_show_ceilings(window, cx);
+            }
+            Err(e) => {
+                // The user is told that the page shows the current values, so every field does,
+                // or one with stale text would have the next edit refused too.
+                if e.is_changed() {
+                    for field in &mut self.ai.ceilings {
+                        field.overwrite = true;
+                    }
+                }
+                let text = e.to_string();
+                // A failure older than a shown success still toasts, but the newer entry stands
+                // and needs no re-read.
+                if newest {
+                    self.ai.error = Some(text.clone());
+                    self.ai_load(window, cx);
+                } else {
+                    self.ai_show_ceilings(window, cx);
+                }
+                warn(text, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // Typed text is an edit only when it parses to something other than what the field showed;
+    // otherwise the field goes back to the saved value. A hand-written 70001 bytes shows as
+    // 68.4 KiB, and passing through that field must not save the rounded number.
     fn ai_commit_ceiling(&mut self, limit: Limit, window: &mut Window, cx: &mut Context<Self>) {
-        let (PolicyState::Ready(entry), Some(input)) =
-            (&self.ai.state, self.ai.ceiling_input(limit))
-        else {
+        if !self.ai.ready() {
+            return;
+        }
+        let Some(field) = self.ai.field_mut(limit) else {
             return;
         };
-        let typed = ai_settings::parse_ceiling(limit, &input.read(cx).value());
-        match typed {
-            Some(value) if Some(value) != entry.ceiling(limit) => {
+        let read = |text: &str| ai_settings::parse_ceiling(limit, text);
+        let showed = (field.shown).and_then(|v| read(&ai_settings::show_ceiling(limit, v)));
+        match read(&field.input.read(cx).value()) {
+            Some(value) if showed.is_some_and(|showed| showed != value) => {
                 self.ai_edit(PolicyEdit::Ceiling(limit, value), window, cx);
             }
-            _ => self.ai_show_ceilings(Some(limit), window, cx),
+            _ => {
+                field.overwrite = true;
+                self.ai_show_ceilings(window, cx);
+            }
         }
     }
 
-    // Each ceiling field shows the saved value, except a focused one being typed in; `echo`, the
-    // field just committed, takes it anyway. An unreadable file has no saved values, so every
-    // field empties. `set_value` emits no change, so this cannot loop.
-    fn ai_show_ceilings(&self, echo: Option<Limit>, window: &mut Window, cx: &mut App) {
+    // Each ceiling field shows the saved value, except a focused one, which may be typed in,
+    // unless it is marked to be overwritten. One with an edit still on its way waits for that
+    // result. An unreadable file has no saved values, so every field empties. `set_value` emits
+    // no change, so this cannot loop.
+    fn ai_show_ceilings(&mut self, window: &mut Window, cx: &mut App) {
         let entry = match &self.ai.state {
-            PolicyState::Ready(entry) => entry,
-            PolicyState::Unreadable(_) => {
-                for input in &self.ai.ceilings {
-                    if !input.read(cx).value().is_empty() {
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                }
-                return;
-            }
+            PolicyState::Ready(entry) => Some(entry),
+            PolicyState::Unreadable(_) => None,
             PolicyState::Loading => return,
         };
-        for (&(limit, _), input) in CEILINGS.iter().zip(&self.ai.ceilings) {
-            let Some(saved) = entry.ceiling(limit) else {
-                continue;
-            };
-            let typing = input.focus_handle(cx).is_focused(window);
-            if typing && echo != Some(limit) {
+        for field in &mut self.ai.ceilings {
+            let limit = field.limit;
+            let waits = (self.ai.pending.iter())
+                .any(|(_, edit)| matches!(edit, PolicyEdit::Ceiling(l, _) if *l == limit));
+            let typing = field.shown.is_some() && field.input.focus_handle(cx).is_focused(window);
+            if entry.is_some() && (waits || (typing && !field.overwrite)) {
                 continue;
             }
-            let shown = ai_settings::show_ceiling(limit, saved);
-            if *input.read(cx).value() != *shown {
-                input.update(cx, |s, cx| s.set_value(shown, window, cx));
+            field.shown = entry.and_then(|e| e.ceiling(limit));
+            field.overwrite = false;
+            let text =
+                (field.shown).map_or_else(String::new, |v| ai_settings::show_ceiling(limit, v));
+            if *field.input.read(cx).value() != *text {
+                field
+                    .input
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
             }
         }
     }
@@ -384,7 +448,9 @@ impl SettingsView {
             "ai-ceilings" if self.ai.has_workspace() => {
                 let below = v_flex()
                     .children(CEILINGS.iter().zip(&self.ai.ceilings).map(
-                        |(&(limit, name), input)| self.ceiling_line(limit, name, input, narrow, cx),
+                        |(&(limit, name), field)| {
+                            self.ceiling_line(limit, name, &field.input, narrow, cx)
+                        },
                     ))
                     .into_any_element();
                 Self::row_with(entry, div(), Some(below), narrow, cx)
@@ -650,6 +716,12 @@ impl SettingsView {
                 .into_any_element()
         })
     }
+}
+
+// A toast that something was not saved.
+fn warn(text: String, window: &mut Window, cx: &mut App) {
+    let kind = NoticeKind::Warning;
+    ui::notice(window, cx, Notice { text, kind });
 }
 
 // One always-on safeguard: a lock and its sentence, plain text with nothing to click.
