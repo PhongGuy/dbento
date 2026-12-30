@@ -7,10 +7,10 @@ use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::ahead::not_ahead;
-use super::commit::{ALWAYS_LOCAL, failed, local};
+use super::commit::{ALWAYS_LOCAL, failed, local, sendable};
 use super::private::read;
-use super::rules::is_rules;
-use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths, under};
+use super::rules::{GITIGNORE, is_rules};
+use super::shape::{folders_of, found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
 use super::{Found, GitOptions, SyncError, run};
 use crate::team::{Binding, Role};
@@ -317,6 +317,14 @@ impl Rule {
         ours.next().filter(|_| self.may_be_shared())
     }
 
+    /// Whether a join wrote it: one of Dbento's own patterns in the `.gitignore` of the workspace, or
+    /// for a reader in the file `exclude`.
+    fn is_of_a_join(&self, exclude: &[u8]) -> bool {
+        let is_ours = |pattern: &&str| pattern.as_bytes() == self.pattern;
+        ALWAYS_LOCAL.iter().any(is_ours)
+            && (self.file == GITIGNORE.as_bytes() || self.file == exclude)
+    }
+
     /// Whether the team may have it: only a `.gitignore` inside the workspace is ever synced.
     fn may_be_shared(&self) -> bool {
         is_rules(&self.file) && !Path::new(&*String::from_utf8_lossy(&self.file)).is_absolute()
@@ -543,10 +551,61 @@ pub(crate) fn left_out(
     Ok(left.into_iter().map(|found| found.told(&exclude)).collect())
 }
 
+/// The saved queries that git does not hold and that stay here by nothing but the name of a folder,
+/// which one of Dbento's own patterns matches. What a line of the user's own hides is not among them.
+/// Asks git nothing while there is no such folder.
+pub(super) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let mut below = Below::default();
+    if missing_or_readable(&dir.join(QUERIES)) {
+        below.look(dir, QUERIES.into());
+    }
+    if !below.has_our_name {
+        return Ok(Vec::new());
+    }
+    let new = local(&["ls-files", "-z", "-o", "--", QUERIES], dir, opts)?;
+    let is_one = |path: &&[u8]| {
+        named_folder(path).is_some() && kind(path).is_some() && is_plain_file(dir, path)
+    };
+    let mut found: Vec<&[u8]> = paths(&new).filter(is_one).collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let exclude = exclude_file(dir, opts)?;
+    let rules = hidden(dir, found.iter().copied(), opts)?;
+    found.retain(|path| {
+        let rule = rules.get(*path);
+        rule.is_none_or(|rule| rule.is_of_a_join(&exclude))
+    });
+    // Where no rule says so, the patterns that a save always adds may still keep one here.
+    if found.iter().any(|path| !rules.contains_key(*path)) {
+        let free: HashSet<Vec<u8>> = sendable(dir, opts)?.into_iter().collect();
+        found.retain(|path| !free.contains(*path));
+    }
+    if !found.is_empty() {
+        let silent = silent_by_own_lines(dir, &exclude, opts)?;
+        found.retain(|path| !silent.contains(*path));
+    }
+    Ok(found.into_iter().map(<[u8]>::to_vec).collect())
+}
+
+/// The outermost folder of `path` whose own name matches one of Dbento's patterns, in any case, as
+/// git may ignore that.
+pub(super) fn named_folder(path: &[u8]) -> Option<&[u8]> {
+    let mut folders = folders_of(path).map(|(_, folder)| folder);
+    folders.find(|folder| {
+        let name = folder.rsplit(|&b| b == b'/').next();
+        name.is_some_and(is_our_name)
+    })
+}
+
+fn is_our_name(name: &[u8]) -> bool {
+    our_name(&name.to_ascii_lowercase()).is_some()
+}
+
 /// What a walk below `queries` finds that git tells nothing of.
 #[derive(Default)]
 struct Below {
-    /// Whether a folder has a name that Dbento keeps here.
+    /// Whether a folder has a name that Dbento keeps here, in any case.
     has_our_name: bool,
     unreadable: Vec<Vec<u8>>,
 }
@@ -571,7 +630,7 @@ impl Below {
                     continue;
                 }
                 let name = entry.file_name();
-                self.has_our_name |= our_name(name.as_encoded_bytes()).is_some();
+                self.has_our_name |= is_our_name(name.as_encoded_bytes());
                 if entry.path().join(".git").symlink_metadata().is_err() {
                     due.push([&at, b"/".as_slice(), name.as_encoded_bytes()].concat());
                 }
@@ -643,8 +702,50 @@ fn silent(dir: &Path, exclude: &[u8], opts: &GitOptions) -> Result<HashSet<Vec<u
     if std::fs::File::open(on_disk(dir, exclude)).is_err() {
         return Ok(HashSet::new());
     }
+    hidden_by(dir, &on_disk(Path::new(""), exclude), opts)
+}
+
+/// [`silent`] by the user's own lines alone: what a join wrote into `exclude` is no choice of theirs.
+fn silent_by_own_lines(
+    dir: &Path,
+    exclude: &[u8],
+    opts: &GitOptions,
+) -> Result<HashSet<Vec<u8>>, SyncError> {
+    // As for `silent`, no file that can be read has no lines, to git too.
+    let Ok(text) = std::fs::read(on_disk(dir, exclude)) else {
+        return Ok(HashSet::new());
+    };
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+    let mut own = text.split(|&b| b == b'\n').collect::<Vec<_>>();
+    own.retain(|line| !is_line_of_a_join(line));
+    if own
+        .iter()
+        .all(|line| line.is_empty() || line.starts_with(b"#"))
+    {
+        return Ok(HashSet::new());
+    }
+    let mut copy = tempfile::NamedTempFile::new()?;
+    copy.write_all(&own.join(&b'\n'))?;
+    copy.flush()?;
+    hidden_by(dir, copy.path(), opts)
+}
+
+/// Whether git reads `line` as one of [`ALWAYS_LOCAL`]: without the end of a Windows line, and then
+/// without spaces at its end.
+fn is_line_of_a_join(line: &[u8]) -> bool {
+    let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+    while let Some(rest) = line.strip_suffix(b" ") {
+        line = rest;
+    }
+    ALWAYS_LOCAL
+        .iter()
+        .any(|pattern| pattern.as_bytes() == line)
+}
+
+/// What the rules in the file `rules` hide by themselves.
+fn hidden_by(dir: &Path, rules: &Path, opts: &GitOptions) -> Result<HashSet<Vec<u8>>, SyncError> {
     let mut from = std::ffi::OsString::from("--exclude-from=");
-    from.push(on_disk(Path::new(""), exclude));
+    from.push(rules);
     // With `-c` for what was staged by hand.
     let mut list: Vec<std::ffi::OsString> = ["ls-files", "-z", "-c", "-o", "-i"]
         .map(Into::into)

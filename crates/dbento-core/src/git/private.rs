@@ -14,11 +14,11 @@ use super::commit::{
     WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, with_identity, with_paths,
 };
 use super::land::undo_landing;
-use super::left_out::{hidden, is_no_other, our_name};
+use super::left_out::{by_name, hidden, is_no_other, named_folder, our_name};
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
-use super::shape::{Spot, folders_of, paths, pathspec_file, spot, under};
+use super::shape::{Spot, folders_of, paths, pathspec_file, refuse_swapped, spot, under};
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
 use crate::team::{Binding, Role};
@@ -533,6 +533,16 @@ pub(crate) fn kept(binding: &Binding, opts: &GitOptions) -> Result<Option<HeldBa
     with_answer(binding, Answer::Kept, opts)
 }
 
+/// Every new file that an answer may be about, sorted: those that a save would take, and the queries
+/// that only the name of their folder keeps here.
+fn askable(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let mut all = sendable(dir, opts)?;
+    all.extend(by_name(dir, opts)?);
+    all.sort_unstable();
+    all.dedup();
+    Ok(all)
+}
+
 fn with_answer(
     binding: &Binding,
     answer: Answer,
@@ -547,7 +557,7 @@ fn with_answer(
         return Ok(None);
     }
     // First the files, then the note, so that it knows of all that was moved up to then.
-    let files = sendable(dir, opts)?;
+    let files = askable(dir, opts)?;
     let note = read(dir, opts)?;
     let mut files = note.those_of(&files, answer);
     // A `keep_here` that was cut short may leave one out of the index that is still in the save.
@@ -592,7 +602,11 @@ fn team_ref(binding: &Binding) -> String {
 }
 
 /// Every file of commit `rev`.
-fn files_of(dir: &Path, rev: &str, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+pub(super) fn files_of(
+    dir: &Path,
+    rev: &str,
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
     let list = local(&["ls-tree", "-r", "-z", "--name-only", rev], dir, opts)?;
     Ok(paths(&list).map(<[u8]>::to_vec).collect())
 }
@@ -713,7 +727,7 @@ pub(crate) fn keep_here(
         }
         book.note.sent.retain(|path, _| !unsent.contains(path));
     }
-    let mut asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
+    let mut asked = book.note.those_of(&askable(dir, opts)?, Answer::Open);
     asked.retain(|path| !unsent.contains(path));
     asked.extend(unsent);
     asked.sort_unstable();
@@ -945,6 +959,15 @@ fn replace(
     Ok(())
 }
 
+/// The files of a yes that a save sends.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    /// Those that git takes as new.
+    pub(super) new: Vec<Vec<u8>>,
+    /// Those that a pattern of Dbento's own hides by the name of their folder.
+    pub(super) by_name: Vec<Vec<u8>>,
+}
+
 /// The note under its lock, which is taken after the repository's where both are held. Whoever
 /// moves private files or decides what goes holds it all the while.
 #[derive(Debug)]
@@ -980,22 +1003,36 @@ impl Notebook {
         })
     }
 
-    /// The files that the user has said go to the team, if those are still exactly the ones of `new`
-    /// that wait for an answer, or exactly the ones that are kept.
-    pub(super) fn shared<'a>(&self, new: &[Vec<u8>], opts: &'a GitOptions) -> &'a [Vec<u8>] {
+    /// The files that the user has said go to the team, if those are still exactly the ones here that
+    /// wait for an answer, or exactly the ones that are kept. `new` are all that git would take as
+    /// new. Refuses where something else took the place of one that git is given by its very name.
+    pub(super) fn shared(
+        &self,
+        dir: &Path,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Shared, SyncError> {
         let Some(share) = &opts.share else {
-            return &[];
+            return Ok(Shared::default());
         };
-        let is_all = |answer| self.note.those_of(new, answer) == share.files;
-        if is_all(Answer::Open) || is_all(Answer::Kept) {
-            &share.files
-        } else {
-            &[]
+        let by_folder = share.files.iter().filter(|p| named_folder(p).is_some());
+        refuse_swapped(dir, by_folder.map(Vec::as_slice))?;
+        let named = by_name(dir, opts)?;
+        let mut all = [new, &named].concat();
+        all.sort_unstable();
+        all.dedup();
+        let is_all = |answer| self.note.those_of(&all, answer) == share.files;
+        if !is_all(Answer::Open) && !is_all(Answer::Kept) {
+            return Ok(Shared::default());
         }
+        let files = share.files.iter().cloned();
+        let (by_name, new) = files.partition(|path| named.contains(path));
+        Ok(Shared { new, by_name })
     }
 
     /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
-    /// folder counts as one where a rule hides the folder itself.
+    /// folder counts as one where a rule hides the folder itself, but for one that has the name of
+    /// such a file, whose saved queries count one by one.
     pub(super) fn look(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
         self.look_past(dir, b"", opts)
     }
@@ -1036,6 +1073,11 @@ impl Notebook {
         }
         for path in files {
             self.note.add(path);
+        }
+        for path in by_name(dir, opts)? {
+            if !self.note.has_moved(&path) {
+                self.note.add(&path);
+            }
         }
         Ok(())
     }
@@ -1128,7 +1170,7 @@ impl Notebook {
         let dir = binding.dir.as_path();
         let ends = there.values().any(|how| *how == Sent::Yes);
         let asked = if ends {
-            self.note.those_of(&sendable(dir, opts)?, Answer::Open)
+            self.note.those_of(&askable(dir, opts)?, Answer::Open)
         } else {
             Vec::new()
         };

@@ -2,18 +2,18 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
 use super::ahead::{add_known, not_ahead, without_older};
 use super::deletes::before_save;
 use super::land::undo_landing;
-use super::private::{Answer, Notebook, hidden_since, look, read};
+use super::private::{Answer, Notebook, files_of, hidden_since, look, read};
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
-    pathspec_file, to_name, under,
+    pathspec_file, refuse_swapped, to_name, under,
 };
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::{Binding, Role};
@@ -115,13 +115,14 @@ pub fn commit_pending(
     ruled.retain(|path| !has_rules(dir, path));
     let mut unasked: Vec<Vec<u8>> = ruled.into_iter().map(<[u8]>::to_vec).collect();
     let follows = agreed.as_ref().map_or(&[][..], |agreed| &agreed.follows);
-    let (mut stay, mut yes) = (Vec::new(), follows.to_vec());
+    let (mut stay, mut yes, mut exact) = (Vec::new(), follows.to_vec(), Vec::new());
     if unasked.is_empty() {
         let mut free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
         book.save()?;
-        let shared = book.shared(&new, opts);
-        free.extend_from_slice(shared);
-        yes.extend_from_slice(shared);
+        let shared = book.shared(dir, &new, opts)?;
+        yes.extend(shared.new.iter().chain(&shared.by_name).cloned());
+        free.extend(shared.new);
+        exact = shared.by_name;
         stay = std::mem::replace(&mut new, free);
         stay.retain(|path| !new.contains(path));
         if let Some(agreed) = &agreed {
@@ -153,7 +154,7 @@ pub fn commit_pending(
             let _ = book.saved(dir, made, &stay, opts);
         }
     };
-    if new.is_empty() {
+    if new.is_empty() && exact.is_empty() {
         let saved = commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts)?;
         if saved {
             settle(&mut book);
@@ -161,21 +162,71 @@ pub fn commit_pending(
         return Ok(saved);
     }
     let list = pathspec_file(new.iter().map(Vec::as_slice))?;
-    let saved = local(&with_paths(&["add"], &list), dir, opts)
-        .and_then(|_| commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts));
-    if saved.is_err() {
-        // Left staged, a file the user ignores from now on would still go to the team. A cancel
-        // must not stop this, and the first error is the one to tell.
-        let opts = &GitOptions {
-            cancel: None,
-            ..opts.clone()
-        };
-        let _ = local(&with_paths(&["reset", "-q"], &list), dir, opts);
+    let add = || {
+        if !new.is_empty() {
+            local(&with_paths(&["add"], &list), dir, opts)?;
+        }
+        add_exactly(dir, &exact, opts)
+    };
+    let saved = add()
+        .and_then(|()| commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts));
+    // Left staged, a file the user ignores from now on would still go to the team. A cancel must not
+    // stop this, and the first error is the one to tell.
+    let steady = &GitOptions {
+        cancel: None,
+        ..opts.clone()
+    };
+    if saved.is_err() && !new.is_empty() {
+        let _ = local(&with_paths(&["reset", "-q"], &list), dir, steady);
+    }
+    if !exact.is_empty() {
+        if let Ok(true) = saved {
+            match files_of(dir, "HEAD", steady) {
+                Ok(made) => exact.retain(|path| !made.contains(path)),
+                Err(_) => exact.clear(),
+            }
+        }
+        let _ = unstage(dir, &exact, steady);
     }
     if let Ok(true) = saved {
         settle(&mut book);
     }
+    // One that became something else after it was staged is in no commit, so the yes to it is not done.
+    if saved.is_ok() && !exact.is_empty() {
+        let paths = exact
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        return Err(SyncError::Unsaved {
+            paths: paths.collect(),
+        });
+    }
     saved
+}
+
+/// Stages exactly `files`, whatever the rules say, as `add` takes none that they hide. Refuses when
+/// one is no regular file any more; one that is gone is left out.
+fn add_exactly(dir: &Path, files: &[Vec<u8>], opts: &GitOptions) -> Result<(), SyncError> {
+    refuse_swapped(dir, files.iter().map(Vec::as_slice))?;
+    let there = files.iter().filter(|path| is_plain_file(dir, path));
+    let there: Vec<&[u8]> = there.map(Vec::as_slice).collect();
+    feed_index(dir, "--add", &there, opts)
+}
+
+/// Takes exactly `files`, which the index did not hold before, out of it again.
+fn unstage(dir: &Path, files: &[Vec<u8>], opts: &GitOptions) -> Result<(), SyncError> {
+    let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+    feed_index(dir, "--force-remove", &files, opts)
+}
+
+/// `update-index` with `how` for exactly `files`.
+fn feed_index(dir: &Path, how: &str, files: &[&[u8]], opts: &GitOptions) -> Result<(), SyncError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let list = pathspec_file(files.iter().copied())?;
+    let args = ["update-index", how, "-z", "--stdin"];
+    run::git_fed(&args, dir, File::open(&list)?, opts)?;
+    Ok(())
 }
 
 /// The branch's tip if that is the one commit made on `parent`, and whether it changed a
@@ -272,7 +323,7 @@ pub(super) fn on_disk_now(
         .and_then(|meta| meta.modified())
         .and_then(|time| {
             fs::copy(&index, &copy)?;
-            let file = fs::File::options().write(true).open(&copy)?;
+            let file = File::options().write(true).open(&copy)?;
             file.set_modified(time)
         });
     match copied {

@@ -807,6 +807,399 @@ fn a_rule_that_comes_back_does_not_undo_an_answer() {
     assert_eq!(keep(&sb, &w), None);
 }
 
+/// Saved queries of a connection whose folder has a name that keeps databases' side files here.
+mod named {
+    use std::fmt::Write as _;
+
+    use super::*;
+    use crate::private::reads;
+
+    const J: &str = "queries/trade-journal/a.sql";
+    const J2: &str = "queries/trade-journal/b.sql";
+    const TRADE: &str =
+        "dbento = 1\n\n[connections.trade-journal]\nengine = \"sqlite\"\npath = \"a.db\"\n";
+    /// What a join writes.
+    const JOIN: &str = "*.db\n*.sqlite\n*.sqlite3\n*.duckdb\n*-wal\n*-shm\n*-journal\n*.pem\n*.key\n\
+                        *.p12\n*.pfx\n.dbento-export-*\n*.wal\n*.db3\n";
+    const EXCLUDE: &str = ".git/info/exclude";
+
+    /// Clone `w` of a team whose rules are `rules`, with the connection and its query [`J`].
+    fn trade(sb: &Sandbox, rules: &str) -> PathBuf {
+        let w = ruled(sb, rules);
+        write(&w, "dbento.toml", TRADE);
+        write(&w, J, "one\n");
+        w
+    }
+
+    /// What is staged in `w`.
+    fn staged(sb: &Sandbox, w: &Path) -> String {
+        sb.git(w, &["diff", "--cached", "--name-only"])
+    }
+
+    /// How many files the team has in folders named like a side file.
+    fn sent(sb: &Sandbox) -> usize {
+        let there = crate::deletes::origin(sb);
+        there
+            .iter()
+            .filter(|path| path.contains("-journal"))
+            .count()
+    }
+
+    #[test]
+    fn a_yes_sends_the_listed_query_and_its_edits_but_no_later_one() {
+        for (rules, beside) in [
+            (JOIN, false),
+            (JOIN, true),
+            ("*.tmp\n", false),
+            ("*.tmp\n", true),
+        ] {
+            let sb = Sandbox::new();
+            let w = trade(&sb, rules);
+            stays(&sb, &w, &[J]);
+            let yes = question(&sb, &w);
+            if beside {
+                write(&w, "queries/new.sql", "new\n");
+            }
+            assert_eq!(share(&sb, &w, yes).unwrap(), SyncOutcome::Synced);
+            assert_eq!(sb.origin_show(J).as_deref(), Some("one\n"));
+            assert_eq!(has(&sb, &["queries/new.sql"]), beside);
+            assert_eq!(staged(&sb, &w), "");
+            write(&w, J, "edited\n");
+            write(&w, J2, "two\n");
+            stays(&sb, &w, &[J2]);
+            assert_eq!(sb.origin_show(J).as_deref(), Some("edited\n"));
+            // A teammate gets what was shared, and has questions only of their own.
+            let mate = sb.clone_as("mate");
+            write(&mate, "queries/trade-journal/theirs.sql", "theirs\n");
+            stays(&sb, &mate, &["queries/trade-journal/theirs.sql"]);
+            assert_eq!(read(&mate, J).as_deref(), Some("edited\n"));
+        }
+    }
+
+    #[test]
+    fn a_yes_from_before_another_query_came_sends_neither() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        stays(&sb, &w, &[J]);
+        let yes = question(&sb, &w);
+        write(&w, J2, "two\n");
+        assert_eq!(share(&sb, &w, yes).unwrap(), SyncOutcome::Synced);
+        stays(&sb, &w, &[J, J2]);
+        let yes = question(&sb, &w);
+        share(&sb, &w, yes).unwrap();
+        assert!(has(&sb, &[J, J2]));
+        stays(&sb, &w, &[]);
+    }
+
+    #[test]
+    fn only_saved_queries_are_ever_named_or_sent() {
+        for rules in [JOIN, "*.tmp\n"] {
+            let sb = Sandbox::new();
+            let w = trade(&sb, rules);
+            let deep = "queries/trade-journal/sub/deep.sql";
+            write(&w, deep, "deep\n");
+            for name in [
+                "ledger",
+                "x-journal",
+                "k.pem",
+                "sub/notes.txt",
+                ".a.sql.swp",
+                "x.db",
+            ] {
+                write(&w, &format!("queries/trade-journal/{name}"), "mine\n");
+            }
+            let nest = w.join("queries/trade-journal/nest");
+            write(&nest, "in.sql", "nested\n");
+            sb.git(&nest, &["init", "-q"]);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("a.sql", w.join("queries/trade-journal/l.sql")).unwrap();
+            stays(&sb, &w, &[J, deep]);
+            let yes = question(&sb, &w);
+            share(&sb, &w, yes).unwrap();
+            assert!(has(&sb, &[J, deep]));
+            assert_eq!(sent(&sb), 2, "{rules}");
+            stays(&sb, &w, &[]);
+        }
+    }
+
+    #[test]
+    fn a_rule_of_somebody_s_own_keeps_them_here_unasked() {
+        let folder = "queries/trade-journal/\n";
+        let former = format!("{JOIN}{folder}");
+        for (file, text) in [
+            (EXCLUDE, folder),
+            (EXCLUDE, J),
+            (EXCLUDE, former.as_str()),
+            ("queries/.gitignore", "trade-journal/\n"),
+        ] {
+            for rules in [JOIN, "*.tmp\n"] {
+                let sb = Sandbox::new();
+                let w = trade(&sb, rules);
+                write(&w, file, text);
+                for _ in 0..2 {
+                    stays(&sb, &w, &[]);
+                    assert_eq!(sent(&sb), 0, "{file}: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_former_reader_is_asked_at_the_first_sync_that_may_send() {
+        let spaced = JOIN.replace('\n', "  \n");
+        let (windows, both) = (JOIN.replace('\n', "\r\n"), JOIN.replace('\n', " \r\n"));
+        for exclude in [
+            JOIN.to_owned(),
+            format!("# mine\n{}", JOIN.trim_end()),
+            format!("\u{feff}{JOIN}"),
+            windows,
+            spaced,
+            both,
+        ] {
+            let sb = Sandbox::new();
+            let w = ruled(&sb, "*.tmp\n");
+            write(&w, EXCLUDE, &exclude);
+            write(&w, J, "one\n");
+            reads(&sb, &w);
+            stays(&sb, &w, &[J]);
+            let yes = question(&sb, &w);
+            share(&sb, &w, yes).unwrap();
+            assert!(has(&sb, &[J]), "{exclude:?}");
+        }
+    }
+
+    #[test]
+    fn where_git_ignores_case_so_does_the_question() {
+        for ignores in ["true", "false"] {
+            let sb = Sandbox::new();
+            let w = ruled(&sb, JOIN);
+            sb.git(&w, &["config", "core.ignorecase", ignores]);
+            let path = "queries/Trade-JOURNAL/a.sql";
+            write(&w, path, "one\n");
+            if ignores == "true" {
+                stays(&sb, &w, &[path]);
+            } else {
+                stays(&sb, &w, &[]);
+                assert!(has(&sb, &[path]), "no rule hides it");
+            }
+        }
+    }
+
+    #[test]
+    fn a_no_is_remembered_for_each_file_and_a_new_one_is_asked_about() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        stays(&sb, &w, &[J]);
+        kept(&sb, &w);
+        for _ in 0..3 {
+            stays(&sb, &w, &[]);
+        }
+        assert_eq!(told_kept(&sb, &w), [J]);
+        write(&w, J2, "two\n");
+        stays(&sb, &w, &[J2]);
+        kept(&sb, &w);
+        assert_eq!(told_kept(&sb, &w), [J, J2]);
+        // Changing one's mind.
+        let mine = team_kept(&bind(&sb, &w, "write"), &w, &sb.options());
+        share(&sb, &w, mine.unwrap().unwrap()).unwrap();
+        assert!(has(&sb, &[J, J2]));
+        stays(&sb, &w, &[]);
+        assert_eq!(told_kept(&sb, &w), [""; 0]);
+    }
+
+    #[test]
+    fn a_yes_that_was_not_sent_yet_can_be_taken_back() {
+        for no in [false, true] {
+            let sb = Sandbox::new();
+            let w = trade(&sb, JOIN);
+            stays(&sb, &w, &[J]);
+            let (yes, away) = (question(&sb, &w), offline(&sb));
+            share(&sb, &w, yes).unwrap_err();
+            assert_eq!(unsent(&sb, &w), [J]);
+            assert_eq!(held(&sb, &w), [""; 0]);
+            if no {
+                kept(&sb, &w);
+                assert_eq!(told_kept(&sb, &w), [J]);
+                assert_eq!(unsent(&sb, &w), [""; 0]);
+            }
+            online(&sb, away);
+            stays(&sb, &w, &[]);
+            assert_eq!(has(&sb, &[J]), !no);
+            assert_eq!(sb.stored(&bare(&sb), "one\n"), !no);
+        }
+    }
+
+    /// Puts something else in the place of the query [`J`]: a folder, a link or a repository.
+    #[cfg(unix)]
+    const SWAPS: [&str; 3] = [
+        "mkdir \"$J\"; echo rows > \"$J/x.db\"; echo in > \"$J/in.txt\"",
+        "ln -s /etc/hostname \"$J\"",
+        "mkdir \"$J\"; echo rows > \"$J/x.db\"; \"$real\" -C \"$J\" init -q; \
+         \"$real\" -C \"$J\" -c user.name=a -c user.email=a@b commit -q --allow-empty -m a",
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn what_took_the_place_of_a_shared_query_never_goes_and_is_no_success() {
+        for swap in SWAPS {
+            // Before the sync, before the file is staged, and right after that.
+            for (when, before, after) in [
+                ("", "", ""),
+                (" update-index --add ", "swap", ""),
+                (" update-index --add ", "", "swap"),
+            ] {
+                for beside in [false, true] {
+                    let sb = Sandbox::new();
+                    let w = trade(&sb, JOIN);
+                    stays(&sb, &w, &[J]);
+                    let yes = question(&sb, &w);
+                    if beside {
+                        write(&w, "queries/new.sql", "new\n");
+                    }
+                    let swap = format!(
+                        "swap() {{ rm -f \"$J\"; {swap}; }}\nJ='{}'",
+                        w.join(J).display()
+                    );
+                    let body = if when.is_empty() {
+                        format!(
+                            "{swap}\n[ -f \"$J\" ] && [ ! -L \"$J\" ] && swap\nexec \"$real\" \"$@\""
+                        )
+                    } else {
+                        let (before, after) = (
+                            if before.is_empty() { ":" } else { before },
+                            if after.is_empty() { ":" } else { after },
+                        );
+                        format!(
+                            "{swap}\ncase \" $* \" in *'{when}'*) {before}; \"$real\" \"$@\"; s=$?; {after}; \
+                             exit $s;; esac\nexec \"$real\" \"$@\""
+                        )
+                    };
+                    let what = format!("{when:?} {before:?} {after:?} {swap}, beside {beside}");
+                    let got = sync(&sb, &w, &sb.wrapped(&body).share(yes));
+                    assert!(got.is_err(), "{got:?}: {what}");
+                    assert!(!staged(&sb, &w).contains("journal"), "{what}");
+                    for _ in 0..2 {
+                        stays(&sb, &w, &[]);
+                        assert_eq!(sent(&sb), 0, "{what}");
+                    }
+                    assert!(!sb.stored(&bare(&sb), "rows\n"), "{what}");
+                    assert_eq!(has(&sb, &["queries/new.sql"]), beside, "{what}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_fails_leaves_nothing_staged_and_the_question() {
+        for beside in [false, true] {
+            for lock in [false, true] {
+                let sb = Sandbox::new();
+                let w = trade(&sb, JOIN);
+                stays(&sb, &w, &[J]);
+                let yes = question(&sb, &w);
+                if beside {
+                    write(&w, "queries/new.sql", "new\n");
+                }
+                let held = w.join(".git/refs/heads/main.lock");
+                let opts = if lock {
+                    fs::write(&held, "").unwrap();
+                    sb.options()
+                } else {
+                    let body =
+                        "case \" $* \" in *' commit '*) exit 1;; esac\nexec \"$real\" \"$@\"";
+                    sb.wrapped(body)
+                };
+                sync(&sb, &w, &opts.share(yes.clone())).unwrap_err();
+                assert_eq!(staged(&sb, &w), "", "beside {beside}, lock {lock}");
+                let _ = fs::remove_file(&held);
+                assert_eq!(question(&sb, &w), yes);
+                kept(&sb, &w);
+                synced(&sb, &w);
+                assert_eq!(told_kept(&sb, &w), [J]);
+                assert_eq!(sent(&sb), 0);
+                assert_eq!(has(&sb, &["queries/new.sql"]), beside);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_sends_queries_with_odd_names() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut names = vec![&b"a\nb.sql"[..], b"[*?.sql", b" sp ace \".sql"];
+        if cfg!(target_os = "linux") {
+            names.push(b"\xffx.sql");
+        }
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        for name in &names {
+            let folder = w.join("queries/trade-journal");
+            fs::write(folder.join(std::ffi::OsStr::from_bytes(name)), "odd\n").unwrap();
+        }
+        synced(&sb, &w);
+        assert_eq!(sent(&sb), 0);
+        assert_eq!(held(&sb, &w).len(), names.len() + 1);
+        let yes = question(&sb, &w);
+        share(&sb, &w, yes).unwrap();
+        assert_eq!(sent(&sb), names.len() + 1);
+        stays(&sb, &w, &[]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_that_stands_costs_the_same_each_time_and_nothing_without_such_a_folder() {
+        let calls = |sb: &Sandbox, w: &Path| {
+            let log = sb.path().join("calls");
+            let _ = fs::remove_file(&log);
+            let body = format!("echo \"$*\" >> '{}'\nexec \"$real\" \"$@\"", log.display());
+            sync(sb, w, &sb.wrapped(&body)).unwrap();
+            // Every commit has a name of its own.
+            let is_hash =
+                |word: &str| word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit());
+            let mut said = String::new();
+            for call in fs::read_to_string(log).unwrap().lines() {
+                let words = call.split_inclusive([' ', '.', '^', ':']);
+                for word in words {
+                    let bare = word.trim_end_matches([' ', '.', '^', ':']);
+                    said.push_str(if is_hash(bare) { "commit " } else { word });
+                }
+                said.push('\n');
+            }
+            said
+        };
+        let by_folder = |folder: &str| {
+            let sb = Sandbox::new();
+            let w = ruled(&sb, JOIN);
+            write(&w, &format!("queries/{folder}/a.sql"), "one\n");
+            write(&w, &format!("queries/{folder}/x.db"), "rows\n");
+            synced(&sb, &w);
+            let code = |sb: &Sandbox| {
+                let asked = team_held_back(&bind(sb, &w, "write"), &w, &sb.options());
+                asked.unwrap().map(|asked| asked.code())
+            };
+            let (note, first) = (read(&w, NOTE), code(&sb));
+            let one = calls(&sb, &w);
+            let two = calls(&sb, &w);
+            assert_eq!(one.lines().count(), two.lines().count(), "{one}\n{two}");
+            assert_eq!((read(&w, NOTE), code(&sb)), (note, first.clone()));
+            (first.is_some(), two)
+        };
+        let (asked, some) = by_folder("trade-journal");
+        assert!(asked);
+        let (asked, none) = by_folder("trades");
+        assert!(!asked);
+        let every = "ls-files -z -o -- queries";
+        assert!(some.contains(every), "{some}");
+        assert!(!none.contains(every), "{none}");
+        let mut more = String::new();
+        for call in some.lines().filter(|call| !none.contains(*call)) {
+            writeln!(more, "{call}").unwrap();
+        }
+        assert!(more.lines().count() <= 4, "{more}");
+    }
+}
+
 #[cfg(unix)]
 mod running {
     use std::sync::Arc;

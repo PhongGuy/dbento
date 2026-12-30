@@ -315,8 +315,8 @@ pub enum SyncError {
         found: Found,
     },
     /// The team has a regular file at this path, but here it is a link, a pipe, a device or a
-    /// repository, or a folder in place of `dbento.toml` or `.gitignore` or with nothing to sync;
-    /// nothing was committed.
+    /// repository, or a folder in place of `dbento.toml` or `.gitignore` or with nothing to sync. Or
+    /// it took the place of a file the user has just shared. Nothing was committed.
     #[error("{} {}", crate::display_key(path), no_file(*found))]
     LinkedFile {
         /// The path relative to the workspace, `/`-separated.

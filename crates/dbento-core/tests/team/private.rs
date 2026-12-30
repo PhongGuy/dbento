@@ -91,7 +91,9 @@ pub(crate) fn stays(sb: &Sandbox, w: &Path, paths: &[&str]) {
     }
 }
 
-fn reads(sb: &Sandbox, w: &Path) {
+/// A sync of `w` by a member who may only read.
+#[track_caller]
+pub(crate) fn reads(sb: &Sandbox, w: &Path) {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let reader = binding(w).with_role(Role::Read);
     let got = sync_once(&reader, "plk_testtoken123", &paths, &sb.options());
@@ -955,8 +957,13 @@ mod renamed {
         plan.apply().unwrap();
         plan.move_queries().unwrap();
         drop(hold);
-        stays(&sb, &w, &[NEW]);
-        assert!(has(&sb, &["queries/next/all.sql"]));
+        // Nobody has said yet that the other query goes either.
+        stays(&sb, &w, &["queries/next/all.sql", NEW]);
+        let asked = team_held_back(&bind(&sb, &w, "write"), &w, &sb.options());
+        let yes = sb.options().share(asked.unwrap().unwrap());
+        sync(&sb, &w, &yes).unwrap();
+        assert!(has(&sb, &["queries/next/all.sql", NEW]));
+        stays(&sb, &w, &[]);
     }
 
     #[cfg(unix)]
