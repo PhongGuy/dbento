@@ -132,15 +132,21 @@ fn one_owner_dropping_and_claiming_on_two_threads_never_locks_itself_out() {
 }
 
 #[test]
-fn a_lock_file_that_cannot_be_opened_is_busy_and_one_that_cannot_be_made_is_unprotected() {
+fn a_lock_file_that_cannot_be_opened_or_made_is_unprotected() {
     let t = two();
+    let unprotected = |id: &str| matches!(t.a.claim(id), Claim::Unprotected);
     std::fs::create_dir_all(t.lock("d0")).unwrap();
-    assert!(is_busy(&t.a, "d0"));
+    assert!(unprotected("d0"));
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(t.folder.join("aim"), t.lock("d1")).unwrap();
-        assert!(is_busy(&t.a, "d1"), "a link is not followed");
+        assert!(unprotected("d1"), "a link is not followed");
         assert!(!t.folder.join("aim").exists());
+        // As one that another user owns.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(t.lock("d2"), "").unwrap();
+        std::fs::set_permissions(t.lock("d2"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(unprotected("d2"));
     }
     let nowhere = t.folder.join("file");
     std::fs::write(&nowhere, "").unwrap();

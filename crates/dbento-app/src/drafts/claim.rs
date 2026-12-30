@@ -21,9 +21,10 @@ const NEW_IDS: usize = 8;
 pub enum Claim {
     /// The draft is this process's while the claim or a clone of it lives.
     Held(Arc<DraftClaim>),
-    /// Another process owns the draft, or its lock file cannot be opened to find out.
+    /// Another process owns the draft.
     Busy,
-    /// Locks do not work here, so nobody can tell; the draft is used as if it were free.
+    /// Locks do not work here or the lock file cannot be opened, so nobody can tell; the draft is
+    /// used as if it were free.
     Unprotected,
     /// The disk did not answer in time; asking again may.
     NoAnswer,

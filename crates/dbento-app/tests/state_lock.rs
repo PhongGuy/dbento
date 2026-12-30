@@ -9,7 +9,8 @@ use gpui_kit::{AppContext as _, TestAppContext};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 type Names = BTreeMap<String, usize>;
@@ -72,13 +73,16 @@ fn a_write_lands_after_its_wait_while_the_lock_stays_held() {
 }
 
 #[test]
-fn a_write_lands_where_no_lock_can_be_had() {
+fn a_write_lands_at_once_where_no_lock_can_be_had() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
     std::fs::create_dir(lock_of(&path)).unwrap();
-    let queue = ChangeQueue::<Names>::new(path.clone());
+    // Nobody holds it, so there is nothing to wait for.
+    let queue = ChangeQueue::<Names>::with_wait(path.clone(), LONG);
     add(&queue, "a");
+    let start = Instant::now();
     queue.write().unwrap();
+    assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
     assert_eq!(names(&path), ["a"]);
 }
 
@@ -116,7 +120,27 @@ fn a_quit_while_another_process_writes_loses_nothing(cx: &mut TestAppContext) {
         HistoryOutcome::Cancelled,
     );
     log.update(cx, |l, cx| l.append(vec![entry], cx));
+    // Looks at the state file the moment the history is there.
+    let (at, done) = (paths.clone(), Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&done);
+    let watch = std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let text = std::fs::read_to_string(&at.history).unwrap_or_default();
+            if text.contains("'queued'") {
+                let state = std::fs::read(&at.state).unwrap();
+                return Some(serde_json::from_slice::<SavedState>(&state).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    });
     cx.quit();
+    done.store(true, Ordering::SeqCst);
+    let state = watch.join().unwrap().expect("the history lands first");
+    assert_eq!(
+        state.window, None,
+        "the wait for the lock holds up no history"
+    );
     let drafts = Drafts::new(paths.drafts).load(o.fx.ws.dir());
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].sql, "SELECT 42");

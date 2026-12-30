@@ -161,13 +161,12 @@ impl Shell {
     }
 }
 
-// Whether locks do not work, so nothing can tell if another window has `tabs` open. One tab that
-// is not in use answers for all, since the lock files share a folder.
+// Whether nothing can tell if another window has one of `tabs` open, since locks do not work or
+// its lock file cannot be opened.
 fn unprotected(store: &Drafts, tabs: &[LeftOutTab]) -> bool {
     let ids = tabs.iter().map(|l| &l.tab.draft);
     let mut claims = ids
         .filter(|id| store.path_of(id).is_some())
         .map(|id| store.claim(id));
-    let told = claims.find(|c| !matches!(c, Claim::Busy | Claim::NoAnswer));
-    matches!(told, Some(Claim::Unprotected))
+    claims.any(|c| matches!(c, Claim::Unprotected))
 }

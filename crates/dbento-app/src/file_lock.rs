@@ -15,6 +15,8 @@ use crate::quit_save::report;
 const POLL: Duration = Duration::from_millis(10);
 // How often one try starts over when the lock file is swapped or deleted under it.
 const TRIES: usize = 8;
+// How long a `WriteLock` asks for nothing after a disk that did not answer.
+const QUIET: Duration = Duration::from_secs(30);
 
 type Take = Arc<dyn Fn(&Path) -> io::Result<Option<File>> + Send + Sync>;
 
@@ -23,9 +25,10 @@ type Take = Arc<dyn Fn(&Path) -> io::Result<Option<File>> + Send + Sync>;
 pub enum Locked {
     /// The lock is held until the file is closed.
     Held(File),
-    /// Another process holds it, or its file is there but cannot be opened to find out.
+    /// Another process holds it.
     Busy,
-    /// Locks do not work here, or the process is out of file handles.
+    /// Locks do not work here, the lock file cannot be opened, or the process is out of file
+    /// handles.
     Unavailable(io::Error),
     /// Nothing is known: no answer came in time, or an earlier request still hangs.
     NoAnswer,
@@ -115,8 +118,8 @@ impl Locker {
 pub struct WriteLock {
     locker: Locker,
     wait: Duration,
-    // Set once a request got no answer: the disk may never give one, so none is made again.
-    silent: AtomicBool,
+    // Until when none is asked for, after a request that got no answer.
+    quiet_until: Mutex<Option<Instant>>,
     told: AtomicBool,
 }
 
@@ -136,7 +139,7 @@ impl WriteLock {
         WriteLock {
             locker: Locker::default(),
             wait,
-            silent: AtomicBool::new(false),
+            quiet_until: Mutex::default(),
             told: AtomicBool::new(false),
         }
     }
@@ -144,7 +147,8 @@ impl WriteLock {
     /// Locks the file at `path` against other writers. None when that cannot be had in time, which
     /// is logged once: writing anyway may lose another's change, not writing loses ours.
     pub fn hold(&self, path: &Path) -> Option<WriteHeld> {
-        if self.silent.load(Ordering::Relaxed) {
+        let mut quiet = (self.quiet_until.lock()).unwrap_or_else(PoisonError::into_inner);
+        if quiet.is_some_and(|until| Instant::now() < until) {
             return None;
         }
         let mut name = path.file_name().unwrap_or_default().to_owned();
@@ -155,7 +159,7 @@ impl WriteLock {
             Locked::Busy => "another process holds it".to_owned(),
             Locked::Unavailable(e) => e.to_string(),
             Locked::NoAnswer => {
-                self.silent.store(true, Ordering::Relaxed);
+                *quiet = Some(Instant::now() + QUIET);
                 "the disk did not answer".to_owned()
             }
         };
@@ -195,7 +199,8 @@ pub(crate) fn release(file: File, path: &Path) {
 }
 
 /// Opens and locks the file at `path`, None when another process has it. An error means that
-/// locks do not work here or that the process is out of file handles.
+/// locks do not work here, that the file cannot be opened, such as a folder or another user's, or
+/// that the process is out of file handles.
 pub fn try_take(path: &Path) -> io::Result<Option<File>> {
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
@@ -210,7 +215,7 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
                 continue;
             }
             Err(e) if out_of_handles(&e) => return Err(e),
-            Err(_) if std::fs::symlink_metadata(path).is_ok() => return Ok(None),
+            Err(e) if in_use(&e) => return Ok(None),
             Err(e) => {
                 failed = Some(e);
                 continue;
@@ -276,6 +281,12 @@ fn is_at(_: &File, _: &Path) -> bool {
     true
 }
 
+// Whether another process has the file open and shares it with nobody.
+fn in_use(e: &io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION
+    cfg!(windows) && e.raw_os_error() == Some(32)
+}
+
 fn out_of_handles(e: &io::Error) -> bool {
     #[cfg(unix)]
     let codes = [libc::EMFILE, libc::ENFILE];
@@ -338,24 +349,29 @@ mod tests {
     }
 
     #[test]
-    fn a_write_lock_is_not_asked_for_again_once_the_disk_was_silent() {
+    fn a_write_lock_rests_after_a_silent_disk_and_is_then_asked_for_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.json");
         let asked = Arc::new(Mutex::new(0));
         let count = Arc::clone(&asked);
         let lock = WriteLock {
             locker: Locker::with_try(move |path| {
-                *count.lock().unwrap() += 1;
-                thread::sleep(Duration::from_millis(200));
+                let mut asked = count.lock().unwrap();
+                *asked += 1;
+                if *asked == 1 {
+                    thread::sleep(Duration::from_millis(500));
+                }
                 try_take(path)
             }),
-            ..WriteLock::new(Duration::from_millis(20))
+            ..WriteLock::new(Duration::from_millis(200))
         };
         assert!(lock.hold(&path).is_none());
         // By now the late request has ended, so only the lock's own memory keeps it from asking.
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(Duration::from_millis(1000));
         assert!(lock.hold(&path).is_none());
         assert_eq!(*asked.lock().unwrap(), 1);
+        *lock.quiet_until.lock().unwrap() = Some(Instant::now());
+        assert!(lock.hold(&path).is_some(), "the rest is over");
     }
 
     #[test]

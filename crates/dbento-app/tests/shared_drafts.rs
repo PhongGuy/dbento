@@ -302,6 +302,38 @@ fn a_tab_whose_lock_gets_no_answer_waits_and_then_opens(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn a_tab_whose_lock_file_cannot_be_opened_opens_and_still_overwrites_nothing(
+    cx: &mut TestAppContext,
+) {
+    let d = disk(&[("lite", "d0")]);
+    let lock = d.other.path_of("d0").unwrap().with_extension("lock");
+    std::fs::create_dir(lock).unwrap();
+    let a = d.launch(cx);
+    assert_eq!(a.sqls(cx), ["SELECT 'd0'"]);
+    d.write("lite", "d0", "SELECT 'newer'");
+    a.set(cx, 0, "SELECT 'ours'");
+    pass(cx, 500);
+    let mut kept: Vec<_> = (d.other.load(&d.root()).into_iter())
+        .map(|d| d.sql)
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["SELECT 'newer'", "SELECT 'ours'"]);
+}
+
+#[gpui_kit::test]
+fn a_discard_says_that_one_of_the_tabs_may_be_in_use(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0"), ("orders", "d1")]);
+    let lock = d.other.path_of("d1").unwrap().with_extension("lock");
+    std::fs::create_dir(lock).unwrap();
+    let a = d.launch(cx);
+    a.discard(cx);
+    let detail = label_of(cx, a.win, "confirm-detail").unwrap_or_default();
+    assert!(detail.contains(&cannot_tell(2)), "{detail}");
+    click_id(cx, a.win, DISCARD);
+    assert!(!d.has("d0") && !d.has("d1"), "both go, as agreed");
+}
+
+#[gpui_kit::test]
 fn closing_an_unclaimed_tab_asks_who_has_its_draft(cx: &mut TestAppContext) {
     let d = disk(&[("lite", "d0"), ("lite", "d1")]);
     let gate = Gate::new(0);
