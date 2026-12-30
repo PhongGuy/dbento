@@ -168,3 +168,39 @@ fn an_icon_moving_away_takes_a_hover_card_and_leaves_a_focus_card() {
     card.lose_pointer();
     assert_eq!(shown(&card), Some((Settings, Owner::Focus)));
 }
+
+#[test]
+fn a_waiting_icon_counts_as_hovered_before_its_card_shows() {
+    let mut card = Card::default();
+    assert_eq!(card.hovered(), None);
+    let ticket = card.pointer(Some(History), Instant::now()).unwrap();
+    assert_eq!((shown(&card), card.hovered()), (None, Some(History)));
+    assert!(card.due(ticket));
+    assert_eq!(card.hovered(), Some(History));
+}
+
+#[test]
+fn a_key_or_a_press_ends_the_quick_switch() {
+    let t = Instant::now();
+    let ends: [fn(&mut Card); 2] = [Card::key, |card| card.press(None)];
+    for end in ends {
+        let mut card = hovered(History, t);
+        card.pointer(None, t);
+        end(&mut card);
+        assert!(card.pointer(Some(Queries), t).is_some(), "it waits");
+        assert_eq!(shown(&card), None);
+    }
+}
+
+#[test]
+fn a_press_beside_the_icons_hides_any_card_and_mutes_none() {
+    let t = Instant::now();
+    let mut card = hovered(History, t);
+    card.press(None);
+    assert_eq!(shown(&card), None);
+    let again = card.pointer(Some(History), t).expect("no icon is muted");
+    assert!(card.due(again));
+    card.focused(Settings);
+    card.press(None);
+    assert_eq!(shown(&card), None);
+}
