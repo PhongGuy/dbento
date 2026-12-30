@@ -231,4 +231,50 @@ mod tests {
         };
         assert_eq!(path, d.previous());
     }
+
+    // Moving a folder out of its parent changes the folder itself, so one the user cannot
+    // write to is refused; macOS refuses even a rename beside itself.
+    #[test]
+    fn an_app_the_user_cannot_write_to_is_left_alone() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return; // root ignores permissions
+        }
+        let d = Disk::new();
+        let mode = |m| std::fs::set_permissions(&d.bundle, Permissions::from_mode(m)).unwrap();
+        let renames = Cell::new(0);
+        let steps = Steps {
+            rename: &|a, b, c, d| {
+                renames.set(renames.get() + 1);
+                (DISK.rename)(a, b, c, d)
+            },
+            ..DISK
+        };
+        mode(0o555);
+        let got = swap_with(&d.new, &d.bundle, steps);
+        let sibling = cfg!(target_os = "macos")
+            .then(|| std::fs::rename(&d.bundle, d.dir.path().join("Other.app")));
+        mode(0o755);
+        assert_eq!(
+            got,
+            Err(InstallError::NotWritable(d.dir.path().to_path_buf()))
+        );
+        assert_eq!(renames.get(), 0);
+        assert!(sibling.is_none_or(|r| r.is_err()));
+        assert_eq!(marker(&d.bundle).as_deref(), Some("old"));
+        assert_eq!(marker(&d.new).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_link_in_the_work_folders_place_is_not_followed() {
+        let d = Disk::new();
+        let (work, away) = (d.dir.path().join("work"), d.dir.path().join("away"));
+        std::fs::rename(&work, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &work).unwrap();
+        let got = swap(&d.new, &d.bundle);
+        assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+        assert_eq!(marker(&d.bundle).as_deref(), Some("old"));
+        assert_eq!(marker(&away.join("New.app")).as_deref(), Some("new"));
+    }
 }

@@ -24,7 +24,8 @@ pub fn staging_dir(kind: &InstallKind) -> Result<PathBuf, InstallError> {
 }
 
 /// Installs the verified `staged` release for `kind` and says how the new program starts.
-/// The install target is unchanged on every error, and the staged file is removed then.
+/// On an error the staged file is removed and the install target is unchanged, unless it was
+/// moved aside and could not be put back; the error then names where it is.
 pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallError> {
     // Windows locks are mandatory, so the hold goes before anything reads or moves the file.
     let mut staged = staged;
