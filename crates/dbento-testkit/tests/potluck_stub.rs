@@ -175,3 +175,11 @@ fn a_local_commit_stays_local_and_a_hook_refuses_the_push() {
     assert!(!pushed.status.success());
     assert!(String::from_utf8_lossy(&pushed.stderr).contains("remote: no"));
 }
+
+#[test]
+fn git_starts_no_maintenance_with_the_environment_of_an_origin() {
+    let o = Origin::seeded(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let started = potluck::started_by_git(dir.path(), &o.git_env());
+    assert!(!started.iter().any(|c| c.contains("--auto")), "{started:?}");
+}

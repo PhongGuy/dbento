@@ -52,8 +52,7 @@ async fn paste(e: &Env, at: &Path, command: &str) -> (i32, String) {
         .env("DBENTO_STATE_DIR", &e.state)
         .env("DBENTO_TEST_TOKEN_STORE", "memory")
         .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(GIT_ENV)
         .stdin(std::process::Stdio::null());
     let out = tokio::task::spawn_blocking(move || shell.output().unwrap())
         .await
