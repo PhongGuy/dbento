@@ -613,7 +613,7 @@ impl fmt::Display for Named {
         if let Some(of) = of {
             write!(
                 f,
-                "After you rename {of}, new queries there sync as usual. "
+                "After you rename {of} in Dbento, new queries there sync as usual. "
             )?;
         }
         let (n, those) = self.those_of(Owner::Nobody);
@@ -1849,7 +1849,8 @@ mod tests {
             (
                 &[(a, Connection)],
                 format!(
-                    "Dbento keeps {a} {one} After you rename the connection, new queries there sync \
+                    "Dbento keeps {a} {one} After you rename the connection \
+                     in Dbento, new queries there sync \
                      as usual. "
                 ),
             ),
@@ -1870,7 +1871,8 @@ mod tests {
             (
                 &[(a, Connection), (b, Connection)],
                 format!(
-                    "Dbento keeps {a} and 1 more folder {more} After you rename a connection, new \
+                    "Dbento keeps {a} and 1 more folder {more} After you rename a connection \
+                     in Dbento, new \
                      queries there sync as usual. "
                 ),
             ),
@@ -1892,7 +1894,8 @@ mod tests {
                 &[(a, Connection), (b, Nobody), (c, Database)],
                 format!(
                     "Dbento keeps {a} and 2 more folders {more} After you rename the connection of \
-                     {a}, new queries there sync as usual. If you rename {b}, everything in it but \
+                     {a} \
+                     in Dbento, new queries there sync as usual. If you rename {b}, everything in it but \
                      databases and keys goes to the team, also what you kept. {c} is for a database of the connection srv, so leave its name. "
                 ),
             ),

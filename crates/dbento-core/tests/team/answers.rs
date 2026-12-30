@@ -1132,7 +1132,8 @@ mod named {
             question(&sb, &w).to_string(),
             "queries/trade-journal/a.sql stays on this machine for now. It was left out of the sync \
              until now. Dbento keeps queries/trade-journal/ here because its name looks like \
-             that of a private file, such as a database or a key. After you rename the connection, \
+             that of a private file, such as a database or a key. After you rename the connection \
+             in Dbento, \
              new queries there sync as usual. Share it with the team, or keep it here?"
         );
         assert_eq!(question(&sb, &w).add_command(), "git add -f");
@@ -1154,7 +1155,7 @@ mod named {
              queries/trade-journal/a.sql and 1 more. They were left out of the sync until now. \
              Dbento keeps queries/pg/old-wal/ and 1 more folder here because their names look like \
              those of private files, such as databases or keys. After you rename the connection of \
-             queries/trade-journal/, new queries there sync as usual. If you rename \
+             queries/trade-journal/ in Dbento, new queries there sync as usual. If you rename \
              queries/pg/old-wal/, everything in it but databases and keys goes to the team, also \
              what you kept. Share them with the team, or keep them here?"
         );

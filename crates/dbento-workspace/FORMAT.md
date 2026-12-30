@@ -643,11 +643,12 @@ files and keys stay out whatever `.gitignore` says: `*.db`, `*.db3`, `*.sqlite`,
 These patterns match folders too, such as `queries/trade-journal/` of a connection `trade-journal`. A
 sync asks about the saved queries in such a folder and sends them after a yes; later edits follow,
 and a new query there is asked about again. Every other file in it goes only by `git add -f`, and
-`git status` shows the folder as ignored. After you rename the connection, new queries there
-sync without a question, and those that a sync has asked about still wait for your answer. To keep
-the folder to yourself without the question, add it to `.git/info/exclude`. Keep private files
-outside `snippets/`. Nothing looks for secrets in snippets, so never write one there. A new link
-inside these folders stays on your machine.
+`git status` shows the folder as ignored. After you rename the connection in Dbento, new queries
+there sync without a question, and those that a sync has asked about still wait for your answer. If
+you rename the folder by hand, everything in it but databases and keys goes to the team, also what
+you kept. To keep the folder to yourself without the question, add it to `.git/info/exclude`. Keep
+private files outside `snippets/`. Nothing looks for secrets in snippets, so never write one there.
+A new link inside these folders stays on your machine.
 
 A sync never overwrites a file of yours that it has not saved. It stops, names the file and changes
 nothing when:
