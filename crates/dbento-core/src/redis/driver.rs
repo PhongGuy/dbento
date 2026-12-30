@@ -35,9 +35,9 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, 
 use crate::mysql::key_pem;
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, TlsSetting,
-    Writes,
+    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
+    ExtendError, Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    TlsSetting, Writes,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
@@ -1118,23 +1118,35 @@ async fn handshake(
             "{target}: the user may not run {}, which Dbento needs: grant it with +{grant}",
             grant.to_uppercase()
         ))),
-        Ok(Value::ServerError(e)) => Err(ConnectError::open(format!(
-            "{target}: {} {}",
-            e.code(),
-            e.details().unwrap_or_default()
-        ))),
+        Ok(Value::ServerError(e)) => Err(ConnectError::Open {
+            message: format!("{target}: {} {}", e.code(), e.details().unwrap_or_default()),
+            cause: server_cause(Some(e.code())),
+        }),
         Ok(value) => Ok(value),
         Err(e) => Err(open_error(target, e)),
     }
 }
 
+/// The cause an error reply's code names.
+fn server_cause(code: Option<&str>) -> ConnectCause {
+    match code {
+        Some("WRONGPASS" | "NOAUTH") => ConnectCause::LoginRefused,
+        _ => ConnectCause::Other,
+    }
+}
+
 // The server's own words never hold the password, so `detail` is safe to show.
 fn open_error(target: &str, e: RedisError) -> ConnectError {
-    if let Some(code @ ("WRONGPASS" | "NOAUTH")) = e.code() {
-        return ConnectError::open(format!(
-            "{target}: the server refused the login ({code}): {}",
-            e.detail().unwrap_or_default()
-        ));
+    let cause = server_cause(e.code());
+    if cause == ConnectCause::LoginRefused {
+        return ConnectError::Open {
+            message: format!(
+                "{target}: the server refused the login ({}): {}",
+                e.code().unwrap_or_default(),
+                e.detail().unwrap_or_default()
+            ),
+            cause,
+        };
     }
     if e.kind() == ErrorKind::RESP3NotSupported {
         return ConnectError::Unsupported {

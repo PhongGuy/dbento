@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::support::{forced, mg};
 use dbento_core::{
-    ConnectError, Flavor, ReadOnlyEnforcement, Secret, SessionOptions, TlsSetting, Workspace,
-    connect,
+    ConnectCause, ConnectError, Flavor, ReadOnlyEnforcement, Secret, SessionOptions, TlsSetting,
+    Workspace, connect,
 };
 use dbento_testkit::MgUser::{Anonymous, Reader, Root, Writer};
 
@@ -56,8 +56,9 @@ async fn a_wrong_password_names_auth_source() {
     let fx = mg("").await;
     let wrong = Some(Secret::new("wrong"));
     match connect(&fx.ws, fx.conn(Reader), wrong, SessionOptions::default()).await {
-        Err(ConnectError::Open { message, .. }) => {
-            assert!(message.contains("authSource"), "{message}")
+        Err(ConnectError::Open { message, cause }) => {
+            assert!(message.contains("authSource"), "{message}");
+            assert_eq!(cause, ConnectCause::LoginRefused);
         }
         other => panic!("{:?}", other.err()),
     }

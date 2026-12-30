@@ -11,7 +11,7 @@ use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
 use crate::dynamo::statement::Kind;
-use crate::session::{ConnectError, ExecuteError, WriteFate};
+use crate::session::{ConnectCause, ConnectError, ExecuteError, WriteFate};
 
 fn insert() -> StatementRequest<'static> {
     StatementRequest {
@@ -269,6 +269,16 @@ async fn an_auth_failure_names_its_code_and_never_the_secret() {
             }
             other => panic!("{code}: {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn each_code_names_its_cause() {
+    let auth = AUTH.map(|code| (code, ConnectCause::LoginRefused));
+    let other = [("ValidationException", ConnectCause::Other)];
+    for (code, cause) in auth.into_iter().chain(other) {
+        let e = ping(vec![Reply::error(400, aws_error(code, "no"))]).await;
+        assert_eq!(e.map(|e| e.cause()), Some(cause), "{code}");
     }
 }
 

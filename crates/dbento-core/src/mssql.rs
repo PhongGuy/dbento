@@ -22,8 +22,8 @@ use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{CA_UNREAD, tls_error};
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits,
-    OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    CancelHandle, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
+    Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::ColumnInfo;
@@ -652,6 +652,15 @@ fn tiberius_config(
     Ok(config)
 }
 
+/// The cause a server error's number names.
+fn server_cause(code: u32) -> ConnectCause {
+    match code {
+        18456 => ConnectCause::LoginRefused,
+        4060 => ConnectCause::NoDatabase,
+        _ => ConnectCause::Other,
+    }
+}
+
 /// A failed login as a `ConnectError`: a refused certificate is `Tls` with the fix in Dbento's
 /// terms (tiberius's own advice names its API, so it is cut); a server error is
 /// `"<target>: <message> (<number>)"`; anything else names the target.
@@ -676,7 +685,12 @@ fn connect_error(host: &str, target: &str, e: &tiberius::error::Error) -> Connec
                 "{target}: the server redirects to {host}:{port}, and redirects are not followed"
             )
         }
-        Error::Server(t) => format!("{target}: {} ({})", t.message(), t.code()),
+        Error::Server(t) => {
+            return ConnectError::Open {
+                message: format!("{target}: {} ({})", t.message(), t.code()),
+                cause: server_cause(t.code()),
+            };
+        }
         other @ (Error::Io { .. }
         | Error::Protocol(_)
         | Error::Encoding(_)
@@ -844,6 +858,17 @@ mod tests {
                 | ConnectError::ProxyAuth { .. }
                 | ConnectError::AiAccess { .. }) => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn each_code_names_its_cause() {
+        for (code, cause) in [
+            (18456, ConnectCause::LoginRefused),
+            (4060, ConnectCause::NoDatabase),
+            (208, ConnectCause::Other),
+        ] {
+            assert_eq!(server_cause(code), cause, "{code}");
         }
     }
 

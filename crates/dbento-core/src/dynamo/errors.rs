@@ -338,7 +338,10 @@ where
         }
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
         Failure::Service { code, message, .. } if AUTH.contains(&code.as_str()) => {
-            format!("{target}: {code}: {message}; {auth_hint}")
+            return Some(ConnectError::Open {
+                message: format!("{target}: {code}: {message}; {auth_hint}"),
+                cause: ConnectCause::LoginRefused,
+            });
         }
         Failure::Credentials { message, hint } => match hint {
             Some(hint) => format!("{target}: {message}; {hint}"),

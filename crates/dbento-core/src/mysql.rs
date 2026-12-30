@@ -41,9 +41,9 @@ use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls
 use crate::rowedit::{EditValue, Param};
 use crate::session::withheld::{because, first_flagged};
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
-    TlsSetting, TruncatedBy, refused,
+    CancelHandle, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
+    ExtendError, Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo,
+    StreamItem, TlsSetting, TruncatedBy, refused,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
@@ -3486,6 +3486,16 @@ fn tls_failure(conn: &ConnectionConfig, e: &mysql_async::Error) -> Option<Connec
     ))
 }
 
+/// The cause a server error's number names, the same in MySQL and MariaDB.
+fn server_cause(code: u16) -> ConnectCause {
+    match code {
+        1045 | 1698 => ConnectCause::LoginRefused,
+        1049 => ConnectCause::NoDatabase,
+        1040 | 1203 => ConnectCause::TooManyConnections,
+        _ => ConnectCause::Other,
+    }
+}
+
 /// A server error: `<display_target>: <message> (<number>)`; a TLS failure under verify is
 /// `Tls`; anything else names the target.
 fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectError {
@@ -3495,12 +3505,15 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
         return tls;
     }
     let target = conn.display_target();
-    let message = match e {
-        mysql_async::Error::Server(s) => format!("{target}: {} ({})", s.message, s.code),
+    let (message, cause) = match e {
+        mysql_async::Error::Server(s) => (
+            format!("{target}: {} ({})", s.message, s.code),
+            server_cause(s.code),
+        ),
         other @ (mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)
         | mysql_async::Error::Other(_)
-        | mysql_async::Error::Url(_)) => format!("{target}: {other}"),
+        | mysql_async::Error::Url(_)) => (format!("{target}: {other}"), ConnectCause::Other),
     };
     if refused(e) {
         let address = format!(
@@ -3510,7 +3523,7 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
         );
         return ConnectError::Refused { address, message };
     }
-    ConnectError::open(message)
+    ConnectError::Open { message, cause }
 }
 
 /// How a statement the drain cap killed ended, as its own result shows; nothing is inferred
@@ -3721,6 +3734,35 @@ mod tests {
 
     fn server(flavor: Flavor, version: (u16, u16, u16)) -> ServerInfo {
         ServerInfo { flavor, version }
+    }
+
+    #[test]
+    fn each_code_names_its_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.m]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n",
+        )
+        .unwrap();
+        let ws = crate::Workspace::open(dir.path()).unwrap();
+        for (code, cause) in [
+            (1045, ConnectCause::LoginRefused),
+            (1698, ConnectCause::LoginRefused),
+            (1049, ConnectCause::NoDatabase),
+            (1040, ConnectCause::TooManyConnections),
+            (1203, ConnectCause::TooManyConnections),
+            (1317, ConnectCause::Other),
+        ] {
+            let e = connect_error(ws.declared("m").unwrap(), &server_error(code));
+            assert_eq!(e.cause(), cause, "{code}");
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "cannot open the database: {}: interrupted ({code})",
+                    ws.declared("m").unwrap().display_target()
+                )
+            );
+        }
     }
 
     #[test]

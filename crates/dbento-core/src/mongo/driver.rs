@@ -974,10 +974,13 @@ fn open_error(conn: &ConnectionConfig, e: Error) -> ConnectError {
             host: target,
             message: e.kind.to_string(),
         },
-        ErrorKind::Authentication { .. } => ConnectError::open(format!(
-            "{target}: {}; check the user and `authSource` in `uri`",
-            e.kind
-        )),
+        ErrorKind::Authentication { .. } => ConnectError::Open {
+            message: format!(
+                "{target}: {}; check the user and `authSource` in `uri`",
+                e.kind
+            ),
+            cause: ConnectCause::LoginRefused,
+        },
         _ => ConnectError::open(format!("{target}: {}", e.kind)),
     }
 }

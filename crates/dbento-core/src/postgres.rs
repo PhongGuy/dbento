@@ -136,11 +136,24 @@ fn pg_config(
     config
 }
 
+/// The cause a server error's SQLSTATE names.
+fn server_cause(code: &tokio_postgres::error::SqlState) -> ConnectCause {
+    match code.code() {
+        "28P01" | "28000" => ConnectCause::LoginRefused,
+        "3D000" => ConnectCause::NoDatabase,
+        "53300" => ConnectCause::TooManyConnections,
+        _ => ConnectCause::Other,
+    }
+}
+
 /// The server's message for a server error; a TLS failure as `Tls`; else the target plus the
 /// error and its sources.
 fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectError {
     if let Some(db) = e.as_db_error() {
-        return ConnectError::open(db.message().to_owned());
+        return ConnectError::Open {
+            message: db.message().to_owned(),
+            cause: server_cause(db.code()),
+        };
     }
     let mut chain = String::new();
     let mut source = std::error::Error::source(&e);
@@ -3784,6 +3797,23 @@ mod unread_tests;
 mod tests {
     use super::*;
     use tokio_postgres::types::Kind;
+
+    #[test]
+    fn each_code_names_its_cause() {
+        for (code, cause) in [
+            ("28P01", ConnectCause::LoginRefused),
+            ("28000", ConnectCause::LoginRefused),
+            ("3D000", ConnectCause::NoDatabase),
+            ("53300", ConnectCause::TooManyConnections),
+            ("57P03", ConnectCause::Other),
+        ] {
+            assert_eq!(
+                server_cause(&tokio_postgres::error::SqlState::from_code(code)),
+                cause,
+                "{code}"
+            );
+        }
+    }
 
     /// A connection whose peer never answers, but ends as `end` says.
     struct Ending(Option<io::ErrorKind>);

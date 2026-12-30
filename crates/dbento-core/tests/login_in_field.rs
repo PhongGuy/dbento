@@ -10,7 +10,7 @@ use dbento_core::{
     probe_host_key, proxy_secret_for, release_secret, resolve_ssh, secret_hint_for,
     ssh_channel_check,
 };
-use dbento_testkit::{closed_port, pg_db};
+use dbento_testkit::{closed_port, mysql_db, pg_db};
 
 const CANARY: &str = "hunter2";
 
@@ -220,8 +220,30 @@ async fn a_70_byte_user_cut_by_postgres_does_not_leak() {
     );
     assert_eq!(
         failed(opened.await).to_string(),
-        "cannot open the database: could not connect. The error message is withheld, because `user` may hold a password."
+        "cannot open the database: the server refused the login. The error message is withheld, because `user` may hold a password."
     );
+}
+
+#[tokio::test]
+async fn a_refused_login_is_named_for_a_flagged_user() {
+    let (pg, my) = tokio::join!(pg_db(), mysql_db());
+    let servers = [
+        ("postgres", pg.host(), pg.port(), pg.database()),
+        ("mysql", my.host(), my.port(), my.database()),
+    ];
+    for (engine, host, port, database) in servers {
+        let ws = workspace(&format!(
+            "engine = \"{engine}\"\nhost = \"{host}\"\nport = {port}\nuser = \"app:hunter2\"\ndatabase = \"{database}\"\ntls = \"off\""
+        ));
+        let conn = ws.declared("c").unwrap();
+        let wrong = Some(Secret::new("wrong"));
+        let e = failed(connect(&ws, conn, wrong, SessionOptions::default()).await);
+        assert_eq!(
+            e.to_string(),
+            "cannot open the database: the server refused the login. The error message is withheld, because `user` may hold a password.",
+            "{engine}"
+        );
+    }
 }
 
 #[tokio::test]
