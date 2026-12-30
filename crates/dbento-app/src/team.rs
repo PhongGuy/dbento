@@ -10,8 +10,9 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, GitOptions, LeftOut, LeftOutWhy, OpenConflict, Resolution, Settle, SyncConfig,
-    SyncFailure, SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync, TokenStore,
+    BindingRecord, GitOptions, HeldBack, KeptHere, LeftOut, LeftOutWhy, OpenConflict, Resolution,
+    Settle, SyncConfig, SyncFailure, SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync,
+    TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -101,6 +102,10 @@ pub struct TeamView {
     pub conflicts: Vec<OpenConflict>,
     /// The files that stay on this machine though the user may not know, by reason.
     pub left_out: Vec<LeftOut>,
+    /// The files that wait for the user to say whether they go to the team.
+    pub held_back: Option<HeldBack>,
+    /// What the user kept here last.
+    pub kept_here: Option<KeptHere>,
     /// The last failure, until a sync ends well.
     pub failed: Option<SyncFailure>,
     /// Whether the folder has changes that no sync has saved yet.
@@ -117,6 +122,8 @@ impl TeamView {
             note: None,
             conflicts: Vec::new(),
             left_out: Vec::new(),
+            held_back: None,
+            kept_here: None,
             failed: None,
             waiting: false,
         }
@@ -137,6 +144,8 @@ impl From<SyncStatus> for TeamView {
             note: s.note,
             conflicts: s.conflicts,
             left_out: s.left_out,
+            held_back: s.held_back,
+            kept_here: s.kept_here,
             failed: s.failed,
             waiting: s.waiting,
         }
@@ -159,6 +168,8 @@ pub struct TeamSession {
     view: Option<TeamView>,
     /// The reasons files are left out for that the user has hidden, while they stand.
     hidden: Vec<LeftOutWhy>,
+    /// Whether the user has read what they kept here.
+    kept_read: bool,
     revoke_note: Option<&'static str>,
     sign_out_error: Option<String>,
     _pump: Task<()>,
@@ -214,6 +225,7 @@ impl TeamSession {
             sync,
             view,
             hidden: Vec::new(),
+            kept_read: false,
             revoke_note: None,
             sign_out_error: None,
             _pump: pump,
@@ -309,6 +321,7 @@ impl TeamSession {
         // Once a reason is over, the next time it comes up is news.
         self.hidden
             .retain(|why| view.left_out.iter().any(|left| is_same(why, &left.why)));
+        self.kept_read &= view.kept_here.is_some();
         self.view = Some(view);
         if settled {
             cx.emit(TeamEvent::Settled);
@@ -337,6 +350,18 @@ impl TeamSession {
         cx.notify();
     }
 
+    /// What the user kept here last, until they have read it.
+    pub fn kept_here(&self) -> Option<&KeptHere> {
+        let kept = self.view.as_ref()?.kept_here.as_ref();
+        kept.filter(|_| !self.kept_read)
+    }
+
+    /// Ends [`TeamSession::kept_here`].
+    pub fn hide_kept_here(&mut self, cx: &mut Context<Self>) {
+        self.kept_read = true;
+        cx.notify();
+    }
+
     /// A file in the folder changed.
     pub fn changed(&self) {
         if let Some(sync) = &self.sync {
@@ -362,6 +387,20 @@ impl TeamSession {
     pub fn bring_back(&self) {
         if let Some(sync) = &self.sync {
             sync.bring_back();
+        }
+    }
+
+    /// Sends the files of `held`, which a rule kept here until it went.
+    pub fn share(&self, held: &HeldBack) {
+        if let Some(sync) = &self.sync {
+            sync.share(held.clone());
+        }
+    }
+
+    /// Keeps every such file on this machine for good.
+    pub fn keep_here(&self) {
+        if let Some(sync) = &self.sync {
+            sync.keep_here();
         }
     }
 

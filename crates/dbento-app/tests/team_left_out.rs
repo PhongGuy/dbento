@@ -73,9 +73,11 @@ fn the_chip_counts_them_and_a_row_says_why_until_the_line_is_gone(cx: &mut TestA
     wait_view(cx, &s, "synced", |v| {
         v.state == SyncState::Synced && !v.waiting && v.left_out.is_empty()
     });
-    assert_eq!(chip(cx, &s), "Synced");
     assert!(!present(cx, s.win, "team-left-out"));
-    assert_eq!(fx.origin_show("queries/b.sql"), None, "nobody was asked");
+    // They are still only here, and now the user is asked about them.
+    assert_eq!(chip(cx, &s), "Synced, 2 only here");
+    assert!(present(cx, s.win, "team-held-back"));
+    assert_eq!(fx.origin_show("queries/b.sql"), None, "nobody has said yes");
 }
 
 #[gpui_kit::test]
@@ -135,10 +137,10 @@ fn a_hidden_row_stays_so_when_the_rule_hides_one_more_file(cx: &mut TestAppConte
     let (fx, s, _) = hidden(cx);
     click_id(cx, s.win, id("team-left-out-hide", 0));
     assert!(!present(cx, s.win, "team-left-out"));
-    write(&fx.ws, "queries/notes.txt", "x\n");
+    write(&fx.ws, "queries/d.sql", "x\n");
     touch(cx, &s);
     wait_view(cx, &s, "the other file", |v| {
-        v.left_out[0].to_string().contains("queries/notes.txt")
+        v.left_out[0].to_string().contains("queries/d.sql")
     });
     assert!(!present(cx, s.win, "team-left-out"));
 }
