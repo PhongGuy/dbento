@@ -7,7 +7,7 @@ use crate::update_support::ModeGuard;
 use crate::update_support::{leftovers, offer_as};
 use dbento_core::update::{
     Format, InstallError, InstallKind, Reason, Relaunch, Staged, check_replaceable, download,
-    install, staging_dir, sweep, sweep_staged, unpack,
+    install, staging_dir, sweep, unpack,
 };
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -213,6 +213,11 @@ fn a_relaunch_can_be_told_not_to_start_the_app() {
     assert_eq!(Relaunch::Nothing.without_restart(), Relaunch::Nothing);
 }
 
+/// Sweeps the files of an AppImage installed in `dir`.
+fn sweep_files(dir: &Path) {
+    sweep(&InstallKind::AppImage(dir.join("Dbento.AppImage")));
+}
+
 #[cfg(unix)]
 #[test]
 fn stale_staged_files_are_swept_and_nothing_else() {
@@ -223,19 +228,25 @@ fn stale_staged_files_are_swept_and_nothing_else() {
         "dbento-update-98.0.0",
         "dbento-update-98.0.0.AppImage.part",
         "Dbento.AppImage",
+        "dbento-update-notes.txt",
         "notes.txt",
     ] {
-        std::fs::write(dir.path().join(name), b"x").unwrap();
-    }
-    for name in ["dbento-update-98.0.0", "dbento-update-98.0.0.AppImage.part"] {
-        set_mtime(&dir.path().join(name), an_hour(-1));
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        set_mtime(&path, an_hour(-1) - Duration::from_secs(24 * 60 * 60));
     }
     std::os::unix::fs::symlink(&kept, dir.path().join("dbento-update-link")).unwrap();
     std::fs::create_dir(dir.path().join("dbento-update-dir")).unwrap();
-    dbento_core::update::sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert_eq!(
         leftovers(dir.path()),
-        ["Dbento.AppImage", "dbento-update-dir", "notes.txt"]
+        [
+            "Dbento.AppImage",
+            "dbento-update-dir",
+            "dbento-update-link",
+            "dbento-update-notes.txt",
+            "notes.txt"
+        ]
     );
     assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
 }
@@ -511,11 +522,11 @@ fn a_locked_staged_file_survives_the_sweep() {
     }
     let holder = std::fs::File::open(&held).unwrap();
     holder.lock().unwrap();
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(held.exists(), "the sweep removed a file another copy holds");
     assert!(!stale.exists(), "the sweep kept an old unlocked leftover");
     drop(holder);
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         leftovers(dir.path()).is_empty(),
         "{:?}",
@@ -532,7 +543,7 @@ fn a_young_or_future_unlocked_file_survives_the_sweep() {
     std::fs::write(&fresh, b"x").unwrap();
     std::fs::write(&future, b"x").unwrap();
     set_mtime(&future, an_hour(1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         fresh.exists(),
         "the sweep removed a file inside the grace period"
@@ -542,7 +553,7 @@ fn a_young_or_future_unlocked_file_survives_the_sweep() {
         "the sweep removed a file dated in the future"
     );
     set_mtime(&fresh, an_hour(-1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(!fresh.exists(), "the sweep kept an old unlocked leftover");
 }
 
@@ -552,13 +563,13 @@ async fn a_held_download_survives_the_sweep_until_dropped() {
     let (_s, st) = staged(dir.path(), "appimage", NEW).await;
     let path = st.path().to_path_buf();
     set_mtime(&path, an_hour(-1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         path.exists(),
         "the sweep removed a staged release still held"
     );
     drop(st);
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         leftovers(dir.path()).is_empty(),
         "{:?}",

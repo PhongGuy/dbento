@@ -131,14 +131,18 @@ fn download_to(
 /// The staged file name, unique per download so two running copies never share one; installers
 /// recognise an AppImage, app bundle or `.exe` by its suffix, so the suffix stays last.
 fn staged_name(a: &Available) -> String {
-    let suffix = match a.format {
+    format!("dbento-update-{}{}", unique(&a.version), suffix(a.format))
+}
+
+/// What the name of a staged file ends in; the sweep knows each of them.
+pub(super) fn suffix(format: Format) -> &'static str {
+    match format {
         Format::AppImage => ".AppImage",
         Format::App => ".app.tar.gz",
         Format::Nsis => ".exe",
         Format::Binary if cfg!(windows) => ".exe",
         Format::Binary => "",
-    };
-    format!("dbento-update-{}{suffix}", unique(&a.version))
+    }
 }
 
 /// Writes the body into `file`, never past `a.size` bytes, then checks its length and digest.

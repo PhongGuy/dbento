@@ -12,12 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::fs::{FileType, Mode, RenameFlags, renameat_with};
 
 use super::folder::{is, kind, names, open, remove};
-use super::work::{PREVIOUS, WorkDir};
-
-/// Covers the moment between making a work folder and locking it.
-const LOCKED: Duration = Duration::from_secs(60);
-/// Versions before the lock left nothing to tell a folder in use by, so only a day does.
-const NEVER_LOCKED: Duration = Duration::from_secs(24 * 60 * 60);
+use super::work::{NEVER_LOCKED, PREVIOUS, WorkDir, is_version, least_age};
 
 /// What the rules compare a folder with, apart so a test can stand in for each.
 struct Here<'a> {
@@ -73,26 +68,11 @@ fn sweep_with(bundle: &Path, here: &Here<'_>) -> bool {
 
 /// Reads a name that is a leftover's as a whole, never by its start alone.
 fn leftover(name: &str) -> Option<Leftover<'_>> {
-    let all = |s: &str, ok: fn(u8) -> bool| !s.is_empty() && s.bytes().all(ok);
-    let number = |s: &str| all(s, |b| b.is_ascii_digit());
-    let version = |s: &str| s.split('.').count() == 3 && s.split('.').all(number);
-    if let Some(rest) = name.strip_prefix(".dbento-update-") {
-        let mut parts = rest.split('-');
-        parts.next().filter(|v| version(v))?;
-        return match parts.collect::<Vec<_>>()[..] {
-            [] => Some(Leftover::Work(NEVER_LOCKED)),
-            [pid, nanos, seq]
-                if number(pid)
-                    && all(nanos, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                    && number(seq) =>
-            {
-                Some(Leftover::Work(LOCKED))
-            }
-            _ => None,
-        };
+    if let Some(stem) = name.strip_prefix(".dbento-update-") {
+        return least_age(stem).map(Leftover::Work);
     }
     let old = name.strip_prefix(".dbento-old-")?.strip_suffix(".app")?;
-    version(old).then_some(Leftover::Aside(old))
+    is_version(old).then_some(Leftover::Aside(old))
 }
 
 /// Removes the folder `name` in `at` if every rule allows it. True when it is only in use or
@@ -401,6 +381,13 @@ mod tests {
             ".dbento-old-1.2.3",
             ".dbento-old-1.2.x.app",
             ".dbento-old-1.2.3.app.app",
+            ".dbento-old-1.2.3-backup.app",
+            ".dbento-old-1.2.3 (1).app",
+            ".dbento-old-1.2.3.App",
+            ".dbento-old-1.2.app",
+            ".dbento-old-.app",
+            ".dbento-old-1.2.3-42-1a2b-0.app",
+            ".my.dbento-old-1.2.3.app",
         ] {
             let d = Disk::new();
             // Right in every other way, as a work folder and as an app put aside.

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use super::folder;
@@ -14,6 +14,11 @@ use super::folder;
 /// The folder in the work folder where the old app stands if the disk needs two renames.
 #[cfg(unix)]
 pub(super) const PREVIOUS: &str = "previous";
+
+/// Covers the moment between making a file or folder and locking it.
+pub(super) const LOCKED: Duration = Duration::from_secs(60);
+/// Without a lock nothing tells what is in use, so only a day does.
+pub(super) const NEVER_LOCKED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// `<version>-<pid>-<nanos hex>-<sequence>`, so two running copies never share a name.
 pub(super) fn unique(version: &str) -> String {
@@ -24,6 +29,30 @@ pub(super) fn unique(version: &str) -> String {
         .map_or(0, |d| d.as_nanos());
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("{version}-{}-{nanos:x}-{seq}", std::process::id())
+}
+
+/// Whether `text` is a release's version, `X.Y.Z`.
+pub(super) fn is_version(text: &str) -> bool {
+    text.split('.').count() == 3 && text.split('.').all(is_number)
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// How old a leftover named by `stem` must be before it may go. The stem is all of what
+/// [`unique`] makes, or the bare version older releases used without a lock; none for others.
+pub(super) fn least_age(stem: &str) -> Option<Duration> {
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match stem.split('-').collect::<Vec<_>>()[..] {
+        [version] if is_version(version) => Some(NEVER_LOCKED),
+        [version, pid, nanos, seq]
+            if is_version(version) && is_number(pid) && hex(nanos) && is_number(seq) =>
+        {
+            Some(LOCKED)
+        }
+        _ => None,
+    }
 }
 
 /// A work folder only this process uses: its name is unique, nobody else may enter it, and it

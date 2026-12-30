@@ -11,6 +11,7 @@ mod install;
 mod manifest;
 mod notes;
 mod sign;
+mod staged;
 #[cfg(unix)]
 mod swap;
 #[cfg(unix)]
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use url::{Host, Url};
 
-pub use apply::{check_replaceable, install, staging_dir, sweep, sweep_staged, unpack};
+pub use apply::{check_replaceable, install, staging_dir, sweep, unpack};
 pub use error::{CheckError, DownloadError, InstallError, NotesError};
 pub use fetch::{check, download};
 pub use install::{InstallKind, RELEASE_BUILD, Reason, install_kind};
