@@ -440,10 +440,9 @@ pub const CONFLICTS_HEIGHT: f32 = 216.;
 /// The most room, in pixels, that the rows of the files left out take before they scroll.
 pub const LEFT_OUT_HEIGHT: f32 = 128.;
 
-/// `team-left-out`, which scrolls past [`LEFT_OUT_HEIGHT`], with a quiet row `team-left-out-row` for
-/// each reason files stay on this machine, keyed by its place with `part_id`: the text
-/// `team-left-out-text` and the button `team-left-out-hide`. It does not depend on what the sync is
-/// doing, so the window below stays put. None without any.
+/// `team-left-out`, which scrolls past [`LEFT_OUT_HEIGHT`], with a row `team-left-out-row` for each
+/// reason files stay on this machine: `team-left-out-text` and `team-left-out-hide`, keyed by place
+/// with `part_id`. Whatever the sync is doing, they stay, so the window below does. None without any.
 pub fn left_out_rows(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let rows: Vec<AnyElement> = session
         .read(cx)
@@ -489,11 +488,17 @@ fn hide_name(left: &LeftOut) -> String {
             format!("\"{}\" in {}", display_key(pattern), display_key(file))
         }
         LeftOutWhy::Link => "links".to_owned(),
+        LeftOutWhy::Name { pattern } => format!("names like \"{}\"", display_key(pattern)),
         LeftOutWhy::Repository => "git repositories".to_owned(),
-        LeftOutWhy::Root(_) | LeftOutWhy::Local | LeftOutWhy::Behind | _ => left
-            .paths
-            .first()
-            .map_or_else(String::new, |path| display_key(path)),
+        LeftOutWhy::Unreadable => "folders that cannot be read".to_owned(),
+        LeftOutWhy::RootRepository { .. }
+        | LeftOutWhy::Root(_)
+        | LeftOutWhy::Local
+        | LeftOutWhy::Behind
+        | _ => {
+            let first = left.paths.first();
+            first.map_or_else(String::new, |path| display_key(path))
+        }
     };
     format!("Hide the note about {about}")
 }

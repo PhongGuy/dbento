@@ -410,8 +410,13 @@ impl TeamSession {
 
 impl EventEmitter<TeamEvent> for TeamSession {}
 
-/// Whether both are one reason. A rule stays the same on another line of its file.
+/// Whether both are one reason. A rule stays the same on another line of its file, and a repository
+/// when it is staged.
 fn is_same(a: &LeftOutWhy, b: &LeftOutWhy) -> bool {
+    let is_root = |why| matches!(why, &LeftOutWhy::RootRepository { .. });
+    if is_root(a) && is_root(b) {
+        return true;
+    }
     if let LeftOutWhy::Rule { file, pattern, .. } = a
         && let LeftOutWhy::Rule {
             file: other,

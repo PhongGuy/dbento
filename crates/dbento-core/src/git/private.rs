@@ -11,7 +11,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::commit::{WORKSPACE_PATHS, local, rev, sendable};
-use super::left_out::{is_no_other, stays_anyway};
+use super::left_out::{is_no_other, our_name};
 use super::lock::{git_dir, hold};
 use super::rules::hid_by;
 use super::shape::{paths, under};
@@ -522,7 +522,7 @@ impl Notebook {
         let status = local(&[&status, &WORKSPACE_PATHS[..]].concat(), dir, opts)?;
         for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
             let is_noise = match path.strip_suffix(b"/") {
-                Some(folder) => stays_anyway(folder),
+                Some(folder) => our_name(folder).is_some(),
                 None => is_no_other(path),
             };
             if !is_noise {

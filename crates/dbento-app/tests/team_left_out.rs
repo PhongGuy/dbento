@@ -120,7 +120,6 @@ fn hide_is_for_one_reason_as_long_as_it_stands(cx: &mut TestAppContext) {
     // More files, or the same rule on another line, are no new reason.
     let mut more = other(first, 9, "queries/");
     more.paths.push("queries/d.sql".to_owned());
-    more.others.push("queries/notes.txt".to_owned());
     show(cx, &s, with(&view, SyncState::Pulling, &[&more]));
     assert!(!present(cx, s.win, "team-left-out"));
     let changed = other(first, 1, "queries/*");
@@ -129,6 +128,19 @@ fn hide_is_for_one_reason_as_long_as_it_stands(cx: &mut TestAppContext) {
     // It was over, so the hidden one is news again.
     show(cx, &s, with(&view, SyncState::Synced, &[first]));
     assert!(text(cx, &s, 0).unwrap().starts_with(NOTE));
+}
+
+#[gpui_kit::test]
+fn a_hidden_row_stays_so_when_the_rule_hides_one_more_file(cx: &mut TestAppContext) {
+    let (fx, s, _) = hidden(cx);
+    click_id(cx, s.win, id("team-left-out-hide", 0));
+    assert!(!present(cx, s.win, "team-left-out"));
+    write(&fx.ws, "queries/notes.txt", "x\n");
+    touch(cx, &s);
+    wait_view(cx, &s, "the other file", |v| {
+        v.left_out[0].to_string().contains("queries/notes.txt")
+    });
+    assert!(!present(cx, s.win, "team-left-out"));
 }
 
 #[gpui_kit::test]
@@ -143,6 +155,7 @@ fn each_hide_says_what_it_hides(cx: &mut TestAppContext) {
         view.left_out[0].clone(),
         of(LeftOutWhy::Link),
         of(LeftOutWhy::Repository),
+        of(LeftOutWhy::Unreadable),
         {
             let mut root = of(LeftOutWhy::Root(Found::Link));
             root.paths = vec!["snippets".to_owned()];
@@ -151,7 +164,7 @@ fn each_hide_says_what_it_hides(cx: &mut TestAppContext) {
     ];
     let all: Vec<&LeftOut> = all.iter().collect();
     show(cx, &s, with(&view, SyncState::Synced, &all));
-    let names: Vec<_> = (0..4)
+    let names: Vec<_> = (0..5)
         .filter_map(|at| label_of(cx, s.win, id("team-left-out-hide", at)))
         .collect();
     assert_eq!(
@@ -160,6 +173,7 @@ fn each_hide_says_what_it_hides(cx: &mut TestAppContext) {
             "Hide the note about \"queries/\" in .gitignore",
             "Hide the note about links",
             "Hide the note about git repositories",
+            "Hide the note about folders that cannot be read",
             "Hide the note about snippets",
         ]
     );

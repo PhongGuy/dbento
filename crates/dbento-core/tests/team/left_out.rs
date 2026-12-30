@@ -153,10 +153,7 @@ fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone
     let sends =
         |what: &str| format!("remove the line; that can also send {what} from here, and files");
     let left = only(&sb, &w);
-    assert_eq!(
-        (&left.paths[..], &left.others[..]),
-        (&[NEW.to_owned()][..], &["queries/.env".to_owned()][..])
-    );
+    assert_eq!(left.paths, [NEW]);
     assert!(left.to_string().contains(&sends("queries/.env")), "{left}");
     write(&w, "queries/customers.csv", "mine\n");
     let left = only(&sb, &w);
@@ -199,8 +196,9 @@ fn files_that_come_and_go_beside_an_open_one_are_not_among_the_others() {
     for name in kept {
         write(&w, &format!("queries/{name}"), "x\n");
     }
-    let named = kept.map(|name| format!("queries/{name}"));
-    assert_eq!(only(&sb, &w).others, named);
+    let said = only(&sb, &w).to_string();
+    let named = "send queries/.env, queries/.swp.txt, queries/a.swp and 1 more from here";
+    assert!(said.contains(named), "{said}");
 }
 
 /// Follows what a note of `left` advises for whoever wants no note.
@@ -271,7 +269,8 @@ fn a_silent_file_leaves_the_others_told() {
     write(&w, EXCLUDE, "queries/a.sql\nqueries/c.txt\n");
     let left = only(&sb, &w);
     assert_eq!(left.paths, ["queries/b.sql"]);
-    assert_eq!(left.others, ["queries/d.txt"]);
+    let only_d = "can also send queries/d.txt from here, and files";
+    assert!(left.to_string().contains(only_d), "{left}");
 }
 
 #[test]
@@ -530,8 +529,8 @@ fn a_new_link_is_told_until_a_copy_takes_its_place_or_it_is_excluded() {
         assert_eq!(
             left.to_string(),
             format!(
-                "{name} is a link, so it stays on this machine. To share it, put a copy of the \
-                 file in its place. To keep it here without this note, add the line \"{line}\" to \
+                "{name} is a link, so it stays on this machine. To share it, put a copy of what \
+                 it points to in its place. To keep it here without this note, add the line \"{line}\" to \
                  .git/info/exclude."
             )
         );
@@ -553,8 +552,8 @@ fn a_new_link_is_told_until_a_copy_takes_its_place_or_it_is_excluded() {
     assert_eq!(
         only(&sb, &w).to_string(),
         "queries/1.sql, queries/2.sql, queries/3.sql and 2 more are links, so they stay on this \
-         machine. To share them, put copies of the files in their place. To keep them here without \
-         this note, add a line for each to .git/info/exclude, such as \"queries/1.sql\"."
+         machine. To share them, put copies of what they point to in their place. To keep them here \
+         without this note, add a line for each to .git/info/exclude, such as \"queries/1.sql\"."
     );
 }
 
@@ -572,7 +571,7 @@ fn a_repository_among_the_queries_is_told_until_its_files_are_moved_out() {
     assert_eq!(
         left.to_string(),
         "queries/nest is a git repository of its own, so its files stay on this machine. To share \
-         them, move them out of it. To keep them here without this note, add the line \
+         them, move the files to share out of it. To keep them here without this note, add the line \
          \"queries/nest\" to .git/info/exclude."
     );
     write(&w, EXCLUDE, "queries/nest\n");
@@ -664,6 +663,249 @@ fn a_folder_that_cannot_be_read_is_told_until_it_can() {
 }
 
 #[test]
+fn a_folder_below_that_cannot_be_read_is_told_unless_a_rule_hides_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/mine/\n");
+    let allow = |mode| {
+        for name in ["app/deep", "mine"] {
+            let at = w.join("queries").join(name);
+            fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    write(&w, "queries/app/deep/a.sql", "x\n");
+    write(&w, "queries/mine/a.sql", "x\n");
+    allow(0o000);
+    if w.join("queries/mine").read_dir().is_ok() {
+        // Root reads everything, so there is nothing to tell.
+        return allow(0o755);
+    }
+    let synced_well = sync(&sb, &w, &sb.options()).is_ok();
+    let left = told(&sb, &w);
+    allow(0o755);
+    assert!(synced_well);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].why, LeftOutWhy::Unreadable);
+    assert_eq!(
+        left[0].to_string(),
+        "queries/app/deep cannot be read, so nothing in it is synced. Allow access to it, then \
+         sync again."
+    );
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert!(sb.origin_show("queries/app/deep/a.sql").is_some());
+}
+
+/// Two links, one to a file and one to a folder of queries, and a repository.
+fn odd_ones(sb: &Sandbox, w: &Path) {
+    write(sb.path(), "own/o.sql", "own\n");
+    write(&w.join("queries/nest"), "n.sql", "nested\n");
+    sb.git(&w.join("queries/nest"), &["init", "-q"]);
+    symlink(sb.path().join("own/o.sql"), w.join("queries/l.sql")).unwrap();
+    symlink(sb.path().join("own"), w.join("queries/app")).unwrap();
+}
+
+#[test]
+fn links_and_repositories_are_told_as_such_also_behind_a_rule_that_hides_all() {
+    let link = |paths: &[&str]| (LeftOutWhy::Link, paths.join(" "));
+    let nest = || (LeftOutWhy::Repository, "queries/nest".to_owned());
+    for rule in ["*.tmp", "queries/", "*.sql", "*"] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, &format!("{rule}\n"));
+        fs::create_dir_all(w.join("queries")).unwrap();
+        odd_ones(&sb, &w);
+        synced(&sb, &w);
+        let left = told(&sb, &w);
+        let got: Vec<_> = left
+            .iter()
+            .map(|l| (l.why.clone(), l.paths.join(" ")))
+            .collect();
+        assert_eq!(
+            got,
+            [link(&["queries/app", "queries/l.sql"]), nest()],
+            "{rule}"
+        );
+        write(&w, EXCLUDE, "queries/app\nqueries/l.sql\nqueries/nest\n");
+        assert_eq!(told(&sb, &w), [], "{rule}");
+    }
+}
+
+#[test]
+fn adding_a_query_by_force_does_not_end_the_note_about_a_link_beside_it() {
+    let sb = Sandbox::new();
+    let (w, mate) = with_rules(&sb, RULES, "queries/\n");
+    write(&w, NEW, "mine\n");
+    symlink("/nowhere", w.join("queries/l.sql")).unwrap();
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w).len(), 2);
+    sb.git(&w, &["add", "-f", NEW]);
+    synced(&sb, &w);
+    let left = only(&sb, &w);
+    assert_eq!(
+        (&left.why, &left.paths[..]),
+        (&LeftOutWhy::Link, &["queries/l.sql".to_owned()][..])
+    );
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, NEW).as_deref(), Some("mine\n"));
+}
+
+#[test]
+fn links_and_repositories_behind_a_rule_of_a_choice_are_no_news() {
+    for (file, rules) in [
+        (RULES, "queries/nest/\nqueries/l.sql\nqueries/app\n"),
+        (EXCLUDE, "queries/\n"),
+    ] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, "*.tmp\n");
+        write(&w, file, rules);
+        fs::create_dir_all(w.join("queries")).unwrap();
+        odd_ones(&sb, &w);
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{file}");
+    }
+}
+
+#[test]
+fn a_query_kept_here_by_a_name_of_dbento_s_own_is_told_whoever_says_so() {
+    let path = "queries/trade-journal/a.sql";
+    for rules in ["*.tmp\n", "*.db\n*-journal\n"] {
+        let sb = Sandbox::new();
+        let (w, mate) = with_rules(&sb, RULES, rules);
+        write(&w, path, "mine\n");
+        write(&w, "queries/trade-journal/x.db", "rows\n");
+        write(&w, "queries/y.db-journal", "rows\n");
+        synced(&sb, &w);
+        assert_eq!(sb.origin_show(path), None);
+        let left = only(&sb, &w);
+        assert_eq!(
+            left.to_string(),
+            "1 file stays on this machine: queries/trade-journal/a.sql. Dbento keeps names that \
+             match \"*-journal\" here, as databases and keys do. To share it, run git add -f on it, \
+             then sync. To avoid this, rename the connection in Dbento, or the folder if it \
+             belongs to no connection. To keep it here without this note, add \
+             the line \"queries/trade-journal/a.sql\" to .git/info/exclude."
+        );
+        assert!(
+            !only_in_status(&sb, &w)
+                .iter()
+                .any(|said| said.contains("a.sql"))
+        );
+        write(&w, EXCLUDE, &format!("{path}\n"));
+        assert_eq!(told(&sb, &w), [], "{rules}");
+        write(&w, EXCLUDE, "");
+
+        // By force it goes, and so does every later edit of it.
+        for text in ["mine\n", "edited\n"] {
+            write(&w, path, text);
+            if text == "mine\n" {
+                sb.git(&w, &["add", "-f", path]);
+            }
+            synced(&sb, &w);
+            assert_eq!(told(&sb, &w), [], "{rules}");
+            pulled(&sb, &mate);
+            assert_eq!(read(&mate, path).as_deref(), Some(text), "{rules}");
+        }
+
+        for name in ["b.sql", "c.sql"] {
+            write(&w, &format!("queries/trade-journal/{name}"), "x\n");
+        }
+        let said = only(&sb, &w).to_string();
+        let many = "To share them, run git add -f on each, then sync. To avoid this, rename the \
+                    connection in Dbento, or the folder if it belongs to no connection. To keep \
+                    them here without this note, add a line for each to ";
+        assert!(said.contains(many), "{said}");
+        fs::rename(w.join("queries/trade-journal"), w.join("queries/trades")).unwrap();
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{rules}");
+        assert!(sb.origin_show("queries/trades/b.sql").is_some(), "{rules}");
+    }
+}
+
+#[test]
+fn a_root_folder_that_is_a_repository_is_told_how_to_be_one_no_more() {
+    for rules in ["*.tmp\n", "snippets/\n"] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, rules);
+        write(&w, "snippets/s.sql", "mine\n");
+        sb.git(&w.join("snippets"), &["init", "-q"]);
+        synced(&sb, &w);
+        let left = only(&sb, &w);
+        assert!(matches!(&left.why, LeftOutWhy::RootRepository { staged } if staged.is_empty()));
+        assert_eq!(
+            left.to_string(),
+            "snippets is a git repository of its own, so its files stay on this machine. To share \
+             them, move its .git folder out of the workspace. To keep them here without this note, \
+             add the line \"/snippets\" to .git/info/exclude."
+        );
+        write(&w, EXCLUDE, "/snippets\n");
+        assert_eq!(told(&sb, &w), []);
+        write(&w, EXCLUDE, "");
+        fs::rename(w.join("snippets/.git"), sb.path().join("away")).unwrap();
+        synced(&sb, &w);
+        if rules == "*.tmp\n" {
+            assert_eq!(told(&sb, &w), []);
+            assert!(sb.origin_show("snippets/s.sql").is_some());
+        } else {
+            // Now the rule is all that is left to tell.
+            assert_eq!(only(&sb, &w).paths, ["snippets/s.sql"]);
+        }
+    }
+}
+
+#[test]
+fn the_advice_for_a_staged_root_repository_shares_its_files_when_followed() {
+    // The roots that are repositories, those of them that are staged, and what the text says of it.
+    for (roots, staged, moved) in [
+        (&["snippets"][..], &["snippets"][..], "its .git folder"),
+        (
+            &["queries", "snippets"],
+            &["queries", "snippets"],
+            "their .git folders",
+        ),
+        (&["queries", "snippets"], &["queries"], "their .git folders"),
+    ] {
+        let sb = Sandbox::new();
+        let (w, mate) = with_rules(&sb, RULES, "*.tmp\n");
+        // Git takes a folder that the team has files in for a part of this repository.
+        fs::remove_dir_all(w.join("queries")).unwrap();
+        publish(&sb, &w);
+        for root in roots {
+            write(&w, &format!("{root}/own.sql"), "mine\n");
+            let at = w.join(root);
+            sb.git(&at, &["init", "-q"]);
+            sb.git(&at, &["add", "."]);
+            sb.git(&at, &["commit", "-qm", "own"]);
+        }
+        for root in staged {
+            sb.git(&w, &["add", root]);
+        }
+        synced(&sb, &w);
+        let left = only(&sb, &w);
+        assert_eq!(left.paths, roots);
+        let reset = [&["reset", "--"], staged].concat();
+        let how = format!(
+            "To share them, move {moved} out of the workspace and run git {}. To keep",
+            reset.join(" ")
+        );
+        assert!(left.to_string().contains(&how), "{left}");
+
+        for root in roots {
+            let away = sb.path().join(format!("away-{root}"));
+            fs::rename(w.join(root).join(".git"), away).unwrap();
+        }
+        sb.git(&w, &reset);
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), []);
+        pulled(&sb, &mate);
+        for root in roots {
+            let own = read(&mate, &format!("{root}/own.sql"));
+            assert_eq!(own.as_deref(), Some("mine\n"), "{root}");
+        }
+    }
+}
+
+#[test]
 fn a_rule_about_one_first_letter_is_a_choice() {
     for letter in ["q", "z"] {
         let sb = Sandbox::new();
@@ -742,11 +984,8 @@ fn a_linked_work_tree_names_its_own_exclude_file() {
     write(&tree, NEW, "new\n");
     let left = only(&sb, &tree);
     let exclude = w.join(EXCLUDE);
-    assert_eq!(Path::new(&left.exclude), exclude.canonicalize().unwrap());
-    assert!(
-        left.to_string().ends_with(&format!("{}.", left.exclude)),
-        "{left}"
-    );
+    let end = format!(" to {}.", exclude.canonicalize().unwrap().display());
+    assert!(left.to_string().ends_with(&end), "{left}");
 }
 
 #[test]
