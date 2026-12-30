@@ -20,21 +20,28 @@ pub struct Loaded<T> {
 /// moved to `<name>.bad` and gives defaults with a message; another read error gives
 /// defaults with a message and leaves the file alone.
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
+    try_load_json(path).unwrap_or_else(|_| Loaded {
+        value: T::default(),
+        recovered: Some(format!(
+            "{} could not be read; defaults are in use",
+            file_name(path)
+        )),
+    })
+}
+
+/// As `load_json`, giving any read error but a missing file back, for a caller about to write.
+fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loaded<T>> {
     let name = file_name(path);
     let defaults = |recovered| Loaded {
         value: T::default(),
         recovered,
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return defaults(None),
-        Err(_) => {
-            return defaults(Some(format!(
-                "{name} could not be read; defaults are in use"
-            )));
-        }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(defaults(None)),
+        Err(e) => return Err(e),
     };
-    match serde_json::from_str(&text) {
+    Ok(match serde_json::from_slice(&bytes) {
         Ok(value) => Loaded {
             value,
             recovered: None,
@@ -50,7 +57,7 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
             };
             defaults(Some(message))
         }
-    }
+    })
 }
 
 /// Writes `value` as pretty JSON to `path`, creating the parent directory. The write
@@ -125,7 +132,7 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
     }
 
     /// Loads the file, applies every queued change in order and saves it atomically; nothing
-    /// queued writes nothing. A failed save drops the batch, as a failed write would.
+    /// queued writes nothing. A failed read or save drops the batch and leaves the file as it is.
     pub fn write(&self) -> io::Result<()> {
         let mut writes = lock(&self.writing);
         let batch = std::mem::take(&mut *lock(&self.queued));
@@ -135,7 +142,7 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         if self.drop_bad.swap(false, Ordering::Relaxed) {
             let _ = std::fs::remove_file(bad_path(&self.path));
         }
-        let mut value = load_json::<T>(&self.path).value;
+        let mut value = try_load_json::<T>(&self.path)?.value;
         for change in batch {
             change(&mut value);
         }
