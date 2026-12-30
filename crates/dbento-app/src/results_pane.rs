@@ -1091,7 +1091,8 @@ pub struct ResultsPane {
     field_return: Option<column_filter::FieldReturn>,
     /// The field whose Enter was refused over loaded rows.
     refused_field: Option<column_filter::RefusedField>,
-    /// The cell, row and table column, that Down in a field marked; None once a field opens.
+    /// The cell, row and table column, that Down in a field marked while the field's text was
+    /// still to change the rows; None once they changed or a field opens.
     left_to: Option<(usize, usize)>,
     /// Whether the shown result's fields asked the database at the last sync.
     built_browses: bool,
@@ -4831,8 +4832,8 @@ impl Render for ResultsPane {
                     (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
                 })
                 .flatten();
-            // Beside "12 of 1,000 loaded, the rest is not searched" a compact footer has no room for the row count, so it
-            // moves to that text's tooltip with the time.
+            // Beside "12 of 1,000 loaded, the rest is not searched" a compact footer has no room
+            // for the row count, so it moves to that text's tooltip with the time.
             let row_count_shown = counts_rows && !(compact && matching.is_some());
             let clear_loaded = matching
                 .is_some()

@@ -15,7 +15,7 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, div,
 };
 
-use super::{ResultView, ResultsPane, displayed};
+use super::{ResultView, ResultsPane, displayed, filter_mark};
 use crate::ai_settings::clip_error;
 use crate::grid::{FieldOpener, data_col, still_filtered};
 use crate::result_body::{ResultBody, result_body};
@@ -525,18 +525,30 @@ impl ResultsPane {
         self.close_filter_field(window, cx);
         let row = self.table.read(cx).visible_range().rows().start;
         if let Some(col) = open.and_then(|data| self.table_col(data + 1, cx)) {
-            self.mark_left(row, col, cx);
+            let marked = self.mark_left(row, col, cx);
+            // Only the rows this very text brings are marked again: a filter cleared or changed
+            // later leaves the grid where the user scrolled it.
+            let m = self.model.read(cx);
+            let stmt = self.table.read(cx).delegate().stmt;
+            let changes = filter_mark(m, stmt) != self.built_mark
+                || (m.results().get(stmt)).is_some_and(|r| r.store.awaits_other_filter());
+            self.left_to = marked.filter(|_| changes);
         }
     }
 
     /// Marks the cell of table column `col` in `row`, or in the last row before it.
-    pub(super) fn mark_left(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
-        self.left_to = self.table.update(cx, |t, cx| {
+    pub(super) fn mark_left(
+        &self,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
+        self.table.update(cx, |t, cx| {
             let row = row.min(t.delegate().rows_count(cx).checked_sub(1)?);
             t.set_selected_cell(row, col, cx);
             t.scroll_to_row(row, cx);
             Some((row, col))
-        });
+        })
     }
 
     fn set_filter_open(&mut self, col: Option<usize>, cx: &mut Context<Self>) {

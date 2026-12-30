@@ -455,6 +455,7 @@ fn the_shorter_texts_show_as_the_footer_narrows(cx: &mut TestAppContext) {
     assert_eq!(widths.len(), 3, "whole, short and compact: {sizes:?}");
     assert!(widths[0] > widths[1] && widths[1] > widths[2], "{widths:?}");
     // Narrower yet it wraps rather than being cut.
+    assert!(sizes.len() > 3, "{sizes:?}");
     let wrapped = sizes.iter().skip(3).all(|s| s.height > line);
     assert!(wrapped, "{sizes:?}");
 }

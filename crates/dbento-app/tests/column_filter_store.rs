@@ -550,7 +550,8 @@ fn filled(rows: u64, sorted: bool) -> (ResultStore, Vec<ResultBatch>) {
     (s, batches)
 }
 
-/// A landing is on the main thread, so what it costs may not grow with the loaded rows.
+/// A landing is on the main thread, so it may not read the shown rows off the bits again. The
+/// store counts only that walk itself; the timings cover any other.
 #[test]
 fn a_landing_walks_no_loaded_row() {
     for (rows, sorted) in [

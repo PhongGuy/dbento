@@ -176,3 +176,31 @@ fn a_field_scrolled_out_of_view_takes_the_typing_and_comes_back(cx: &mut TestApp
     cx.simulate_keystrokes(o.win, "enter");
     assert!(present(cx, o.win, REASON) && present(cx, o.win, (FIELD, 1usize)));
 }
+
+/// The mark Down set belongs to the rows its own text brings, not to a later change.
+#[gpui_kit::test]
+fn clearing_after_down_stays_where_the_user_scrolled(cx: &mut TestAppContext) {
+    for applied_before in [false, true] {
+        let o = opened(cx, "", "", 0);
+        o.run(cx, &MANY.replace("5000", "500"));
+        o.idle(cx);
+        click_id(cx, o.win, (FIELD, 0usize));
+        cx.simulate_input(o.win, "<=400");
+        if applied_before {
+            rest(cx);
+        }
+        cx.simulate_keystrokes(o.win, "down");
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &o), 400);
+        assert_eq!(selection(cx, &o), TableSelection::Cell(0, 1));
+        let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+        table.update(cx, |t, cx| t.scroll_to_row(300, cx));
+        resize(cx, &o, 1_280.);
+        click_id(cx, o.win, "loaded-filters-clear");
+        resize(cx, &o, 1_280.);
+        assert_eq!(shown(cx, &o), 500);
+        let first = table.read_with(cx, |t, _| t.visible_range().rows().start);
+        assert!(first > 200, "row {first} is on top");
+        assert_eq!(selection(cx, &o), TableSelection::None);
+    }
+}

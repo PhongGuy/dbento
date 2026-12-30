@@ -103,7 +103,8 @@ pub struct FilterScan {
 }
 
 impl FilterScan {
-    /// Tests every batch the scan holds and orders the rows that pass; None once the store wants another answer or is gone.
+    /// Tests every batch the scan holds and orders the rows that pass; None once the store wants
+    /// another answer or is gone.
     pub fn run(self) -> Option<FilterScan> {
         self.run_watched(|| ())
     }
@@ -237,6 +238,12 @@ impl ResultStore {
     /// The loaded rows that arrived under the filter and wait for a scan; 0 without one.
     pub fn unsearched(&self) -> u64 {
         self.rows - self.searched()
+    }
+
+    /// Whether a scan is on its way that will put another filter in force.
+    pub fn awaits_other_filter(&self) -> bool {
+        let shown = self.passed.as_ref().map(|p| &p.tests);
+        (self.awaited.as_ref()).is_some_and(|a| shown != Some(&a.tests))
     }
 
     /// Names the filter the shown rows follow; it changes whenever another takes over, not when
@@ -377,8 +384,8 @@ impl ResultStore {
     }
 
     /// Shows the rows `scan` found; one the store does not await is dropped. Rows that arrived
-    /// meanwhile wait for `catch_up`. Returns how many loaded rows this walked on the caller's
-    /// thread: none, unless another local sort came during the scan.
+    /// meanwhile wait for `catch_up`. Returns what `rebuild_shown` walked: 0 unless another local
+    /// sort came during the scan. No other work is counted.
     pub fn land_filter(&mut self, scan: FilterScan) -> u64 {
         if !self.awaits(&scan) {
             return 0;
@@ -414,14 +421,15 @@ impl ResultStore {
     /// Reads the shown rows off the bits again after the local sort changed; returns how many
     /// loaded rows that walked. The only such walk outside a scan.
     pub(super) fn rebuild_shown(&mut self) -> u64 {
-        let places = self.places();
-        let Some(passed) = &mut self.passed else {
+        let Some(mut passed) = self.passed.take() else {
             return 0;
         };
+        let places = self.places();
         passed.order = match &self.local {
             Some(local) => passing_sorted(&passed.bits, &places, &local.order),
             None => passing(&passed.bits, &places, 0),
         };
+        self.passed = Some(passed);
         self.rows
     }
 
