@@ -656,15 +656,16 @@ pub fn discard_fields_title(n: usize) -> String {
     }
 }
 
-/// The sentence naming the text of the `n` open fields that `verb` drops; None for none.
-pub fn field_detail(verb: &str, n: usize) -> Option<String> {
-    let fields = match n {
-        0 => return None,
-        1 => "an open field".to_owned(),
-        n => format!("{n} open fields"),
+/// The sentence saying that `verb` drops the text of the open fields `names`: the first one's
+/// name and how many more there are. None for none.
+pub fn field_detail(verb: &str, names: &[&str]) -> Option<String> {
+    let (first, rest) = names.split_first()?;
+    let more = match rest.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
     };
     Some(format!(
-        "{verb} drops text in {fields} that cannot be staged."
+        "{verb} drops text in the open field \"{first}\"{more} that cannot be staged."
     ))
 }
 

@@ -72,6 +72,8 @@ pub struct OpenField {
     view: EntityId,
     /// The statement, table row and result column.
     at: (usize, usize, usize),
+    /// Its column's name as shown.
+    pub(crate) name: String,
     text: SharedString,
 }
 
@@ -85,8 +87,18 @@ pub(crate) fn say_dropped(name: &str, why: &str, window: &mut Window, cx: &mut A
 }
 
 impl OpenField {
-    pub(crate) fn new(view: EntityId, at: (usize, usize, usize), text: SharedString) -> Self {
-        Self { view, at, text }
+    pub(crate) fn new(
+        view: EntityId,
+        at: (usize, usize, usize),
+        name: String,
+        text: SharedString,
+    ) -> Self {
+        Self {
+            view,
+            at,
+            name,
+            text,
+        }
     }
 }
 
@@ -298,9 +310,10 @@ impl RecordForm {
         if self.finish_edit(true, window, cx) {
             return None;
         }
-        let at = (self.stmt, self.row, self.editing()?);
+        let open = self.editing.as_ref()?;
+        let at = (self.stmt, self.row, open.col);
         let text = self.editor.read(cx).value();
-        Some(OpenField::new(cx.entity_id(), at, text))
+        Some(OpenField::new(cx.entity_id(), at, open.name.clone(), text))
     }
 
     /// The result column being edited.

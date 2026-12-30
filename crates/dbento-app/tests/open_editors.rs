@@ -115,7 +115,7 @@ fn a_field_that_cannot_be_staged_is_asked_about_and_keep_keeps_it_open(cx: &mut 
         assert!(!left(cx, &o), "{way:?} waits for the answer");
         let says = label_of(cx, o.win, "confirm-detail").unwrap_or_default();
         let want = format!(
-            "{} drops text in an open field that cannot be staged.",
+            "{} drops text in the open field \"pic\" that cannot be staged.",
             way.verb()
         );
         assert_eq!(says, want, "{way:?}");
@@ -592,8 +592,8 @@ fn disconnecting_names_a_field_that_goes_with_the_new_rows(cx: &mut TestAppConte
         assert_eq!(
             label_of(cx, o.win, "confirm-detail").as_deref(),
             Some(
-                "Disconnecting drops it. Disconnecting drops text in an open field that cannot \
-                 be staged."
+                "Disconnecting drops it. Disconnecting drops text in the open field \"pic\" that \
+                 cannot be staged."
             ),
             "row {row}"
         );

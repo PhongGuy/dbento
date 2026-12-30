@@ -127,7 +127,13 @@ fn type_letter(cx: &mut TestAppContext, o: &Opened) {
 fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "confirm-detail")
 }
-const DROPS: &str = "Filtering drops text in an open field that cannot be staged.";
+fn drops(what: Open) -> String {
+    let column = match what {
+        Open::Cell | Open::Record => "name",
+        Open::Inspector | Open::InspectorValid => "pic",
+    };
+    format!("Filtering drops text in the open field \"{column}\" that cannot be staged.")
+}
 
 #[gpui_kit::test]
 fn the_first_letter_asks_about_open_text_and_keep_takes_it_back(cx: &mut TestAppContext) {
@@ -135,7 +141,7 @@ fn the_first_letter_asks_about_open_text_and_keep_takes_it_back(cx: &mut TestApp
         let o = left_open(cx, what);
         let before = text(cx, &o, what);
         type_letter(cx, &o);
-        assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{what:?}");
+        assert_eq!(question(cx, &o), Some(drops(what)), "{what:?}");
         rest(cx);
         assert_eq!(shown(cx, &o), 2, "{what:?}: nothing lands meanwhile");
         click_id(cx, o.win, "discard-keep");
@@ -148,7 +154,7 @@ fn the_first_letter_asks_about_open_text_and_keep_takes_it_back(cx: &mut TestApp
         // The filter field has the keys again.
         cx.simulate_input(o.win, "a");
         cx.run_until_parked();
-        assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{what:?}: again");
+        assert_eq!(question(cx, &o), Some(drops(what)), "{what:?}: again");
     }
 }
 
@@ -180,7 +186,7 @@ fn discard_filters_while_the_connection_is_fenced(cx: &mut TestAppContext) {
     let m = o.model(cx);
     m.update(cx, |m, cx| m.set_fence(Some(Fence::Gone), cx));
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)));
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), text(cx, &o, Open::Cell)), (1, None));
@@ -237,7 +243,7 @@ fn a_held_text_waits_for_an_editor_opened_meanwhile(cx: &mut TestAppContext) {
     assert_eq!((typed(cx, &o), question(cx, &o)), ("a".into(), None));
     cx.simulate_keystrokes(o.win, "enter");
     cx.run_until_parked();
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "Enter asks");
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)), "Enter asks");
     click_id(cx, o.win, "discard-keep");
     assert_eq!(typed(cx, &o), "a", "it stays typed");
     cx.simulate_keystrokes(o.win, "escape");
@@ -275,7 +281,7 @@ fn a_text_never_entered_does_not_filter_by_itself(cx: &mut TestAppContext) {
             assert_eq!(text(cx, &o, what), before, "{at}");
             assert_eq!(question(cx, &o), None, "{at}");
             type_letter(cx, &o);
-            assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{at}");
+            assert_eq!(question(cx, &o), Some(drops(what)), "{at}");
         }
     }
 }
@@ -312,7 +318,7 @@ fn a_paste_asks_as_a_letter_does(cx: &mut TestAppContext) {
     on_pane(cx, &o, |p, w, cx| p.open_column_filter(1, w, cx));
     cx.simulate_keystrokes(o.win, "secondary-v");
     cx.run_until_parked();
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)));
     click_id(cx, o.win, "discard-keep");
     assert_eq!(typed(cx, &o), "");
     // Undo in the field brings the pasted text back, or nothing; neither filters unasked.
@@ -349,7 +355,7 @@ fn a_filter_asks_about_an_editor_out_of_view(cx: &mut TestAppContext) {
     assert!(present(cx, o.win, "cell-editor-away"), "the rows stand");
     // Both inputs live in the header now; the keys are the filter field's.
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)));
     click_id(cx, o.win, "discard-keep");
     assert!(present(cx, o.win, "cell-editor-away"), "it stays open");
     assert_eq!(text(cx, &o, Open::Cell), Some((1, "typed".into())));
@@ -383,7 +389,7 @@ fn a_filter_asks_about_an_inspector_held_on_another_row(cx: &mut TestAppContext)
     click_id(cx, o.win, "cell-1-0");
     edit_sql(cx, &o);
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
     click_id(cx, o.win, "discard-keep");
     assert_eq!(inspected(cx, &o), Some((2, "zz".into())));
     assert_eq!(inspected_id(cx, &o).as_deref(), Some("1"), "its own row");
@@ -412,7 +418,7 @@ fn a_form_kept_while_another_tab_was_shown_is_asked_about(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(inspected(cx, &o), Some((2, "zz".into())), "back");
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     // The filter left no row selected; the next one picked is the one that moved in.

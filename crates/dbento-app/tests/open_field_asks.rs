@@ -24,7 +24,10 @@ const A1: &str = "SELECT *\nFROM main.a\nWHERE (\nid = 1\n)\nORDER BY id ASC";
 const B2: &str = "SELECT *\nFROM main.b\nWHERE (\nid = 2\n)\nORDER BY id ASC";
 
 fn drops(verb: &str) -> String {
-    format!("{verb} drops text in an open field that cannot be staged.")
+    drops_in(verb, "pic")
+}
+fn drops_in(verb: &str, column: &str) -> String {
+    format!("{verb} drops text in the open field \"{column}\" that cannot be staged.")
 }
 fn act<R>(
     cx: &mut TestAppContext,
@@ -125,6 +128,19 @@ fn new_rows_ask_about_an_open_field_that_cannot_be_staged(cx: &mut TestAppContex
             assert_eq!(run_id(cx, &o), run + 1, "{what}: one run");
         }
     }
+}
+
+#[gpui_kit::test]
+fn a_question_about_two_fields_names_the_first(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_inspector(cx, &o);
+    open_cell(cx, &o, Some("typed"));
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.request_clear_browse(cx));
+    replace_rows(cx, &o, "Running");
+    let title = "Discard text in 2 open fields?";
+    let says = "Running drops text in the open field \"name\" and 1 more that cannot be staged.";
+    asks(cx, &o, title, says, "two");
 }
 
 #[gpui_kit::test]
@@ -484,7 +500,7 @@ fn a_cell_that_can_be_staged_no_more_is_asked_about(cx: &mut TestAppContext) {
         };
         let (verb, run) = (if sort { "Sorting" } else { "Running" }, run_id(cx, &o));
         go(cx);
-        asks(cx, &o, FIELD, &drops(verb), verb);
+        asks(cx, &o, FIELD, &drops_in(verb, "name"), verb);
         click_id(cx, o.win, "discard-keep");
         let text = cell_text(cx, &o);
         assert_eq!(text.as_deref(), Some("typed"), "{verb}: Keep");
@@ -580,7 +596,7 @@ fn closing_the_tab_asks_about_a_cell_that_can_be_staged_no_more(cx: &mut TestApp
     let o = stuck_cell(cx, Some("typed"));
     act(cx, &o, |s, w, cx| s.close_tab_at(0, w, cx));
     let says = question(cx, &o).expect("the close asks");
-    assert!(says.contains("open field"), "{says}");
+    assert!(says.contains("the open field \"name\""), "{says}");
     click_id(cx, o.win, "discard-keep");
     assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"), "Keep");
 }
