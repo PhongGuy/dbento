@@ -2,6 +2,8 @@ use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
 
 use super::{ColumnModel, Item, MORE_ATTRIBUTES, builder};
+use crate::Engine;
+use crate::column_filter::{CellTest, FilterTextError, parse_column_filter};
 use crate::value::{CellRef, ColumnInfo, ResultBatch};
 
 fn item(pairs: &[(&str, AttributeValue)]) -> Item {
@@ -216,4 +218,40 @@ fn document_bytes_count_toward_the_builder_total() {
     let mut b = builder(columns.len());
     assert!(model.push(&mut b, &first[0]).is_none(), "one row fits");
     assert_eq!(b.total_bytes(), 1 + r#"{"pk":{"S":"a"}}"#.len() as u64);
+}
+
+/// The rows whose `v` passes `text`, their cells and column written as the driver does.
+fn passing(values: &[AttributeValue], text: &str) -> Result<Vec<usize>, FilterTextError> {
+    let items: Vec<Item> = values.iter().map(|v| item(&[("v", v.clone())])).collect();
+    let (model, columns) = ColumnModel::of(&items, None, &[], true);
+    let batch = batch_of(&model, columns.len(), &items);
+    let test = parse_column_filter(text).unwrap().unwrap();
+    let test = CellTest::new(&test, &columns[0], Some(Engine::Dynamodb))?;
+    Ok((0..values.len())
+        .filter(|&row| test.passes(batch.cell(row, 0), batch.is_number(row, 0)))
+        .collect())
+}
+
+#[test]
+fn an_order_passes_no_collection_of_a_mixed_column() {
+    let values = [
+        AttributeValue::L(vec![n("1"), s("y")]),
+        AttributeValue::L(Vec::new()),
+        AttributeValue::M(item(&[("a", s("x"))])),
+        AttributeValue::M(Item::new()),
+        AttributeValue::Ss(vec!["x".to_owned()]),
+        AttributeValue::Ns(vec!["1".to_owned()]),
+        n("7"),
+        s("m"),
+        AttributeValue::Null(true),
+    ];
+    // Both ends of the alphabet, so each collection's text would pass one of them.
+    assert_eq!(passing(&values, ">!"), Ok(vec![7]));
+    assert_eq!(passing(&values, ">=!"), Ok(vec![7]));
+    assert_eq!(passing(&values, "<~"), Ok(vec![6, 7]));
+    assert_eq!(passing(&values, "<=~"), Ok(vec![6, 7]));
+    assert_eq!(passing(&values, ">5"), Ok(vec![6, 7]));
+    assert_eq!(passing(&values, "=[]"), Ok(vec![1]));
+    assert_eq!(passing(&values, "!=m"), Ok((0..7).collect()));
+    assert_eq!(passing(&values, "'y'"), Ok(vec![0]), "a search reads it");
 }

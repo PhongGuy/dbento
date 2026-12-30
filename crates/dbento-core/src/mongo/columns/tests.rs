@@ -90,7 +90,7 @@ fn a_nullable_column_is_filtered_as_one_without_nulls() {
         (id(1), FilterTextError::OnlyEquals),
         (list, FilterTextError::OnlyEquals),
         (Bson::from(doc! { "a": 1 }), FilterTextError::OnlyEquals),
-        (uuid(), FilterTextError::Bytes),
+        (uuid(), FilterTextError::OnlyEquals),
     ] {
         let values = [Bson::Null, value.clone()];
         for text in [">507f", ">=507f", "<z", "<=z"] {
@@ -102,6 +102,30 @@ fn a_nullable_column_is_filtered_as_one_without_nulls() {
     let dates = [date(0), Bson::Null, date(1_767_225_600_000)];
     assert_eq!(passing(&dates, ">2020-01-01"), Ok(vec![2]));
     assert_eq!(passing(&dates, "<2020-01-01"), Ok(vec![0]));
+}
+
+#[test]
+fn a_binary_column_is_searched_by_the_text_it_shows() {
+    let bytes = Bson::Binary(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: vec![1, 2, 3],
+    });
+    let values = [uuid(), bytes, Bson::Null];
+    for (text, rows) in [
+        ("A0A0a0a0-a0a0", vec![0]),
+        ("aqid", vec![1]),
+        ("=UUID('a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0')", vec![0]),
+        ("!=UUID('a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0')", vec![1]),
+        ("=Binary.createFromBase64('AQID', 0)", vec![1]),
+        ("null", vec![2]),
+        ("!null", vec![0, 1]),
+    ] {
+        assert_eq!(passing(&values, text), Ok(rows), "{text}");
+    }
+    for text in [">a", ">=a", "<a", "<=a"] {
+        let refused = Err(FilterTextError::OnlyEquals);
+        assert_eq!(passing(&values, text), refused, "{text}");
+    }
 }
 
 #[test]

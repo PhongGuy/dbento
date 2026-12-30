@@ -342,7 +342,8 @@ impl Kind {
         match base {
             "int" | "long" | "float" | "double" | "decimal" | "n" | "any" | "mixed" | "null"
             | "" => Kind::Loose,
-            "bindata" | "bytes" | "b" => Kind::Bytes,
+            // MongoDB's `binData` is not among them: its driver writes binary values as text.
+            "bytes" | "b" => Kind::Bytes,
             "string" | "date" | "datetime" | "uuid" | "s" => Kind::Text { ordered: true },
             _ => Kind::Text { ordered: false },
         }
@@ -466,18 +467,34 @@ fn iso_date(text: &str) -> Option<&str> {
     text.strip_prefix("ISODate('")?.strip_suffix("')")
 }
 
-/// Whether `text` is how the MongoDB driver shows an identifier, binary, array or document.
-fn is_wrapped(text: &str) -> bool {
-    const WRAPPERS: [(&str, &str); 6] = [
-        ("ObjectId('", "')"),
-        ("UUID('", "')"),
-        ("Binary.createFromBase64('", ")"),
-        ("Timestamp({ ", " })"),
-        ("[ ", " ]"),
-        ("{ ", " }"),
-    ];
-    let within = |&(start, end): &(&str, &str)| text.starts_with(start) && text.ends_with(end);
-    matches!(text, "[]" | "{}") || WRAPPERS.iter().any(within)
+/// How a driver's text starts and ends for values that no order reaches.
+type Wrappers = &'static [(&'static str, &'static str)];
+
+/// The wrappers of `engine` in a column without one type: MongoDB's identifiers, binary values,
+/// arrays and documents, and DynamoDB's lists, maps and sets.
+fn wrappers(engine: Option<Engine>) -> Wrappers {
+    match engine {
+        Some(Engine::Mongodb) => &[
+            ("ObjectId('", "')"),
+            ("UUID('", "')"),
+            ("Binary.createFromBase64('", ")"),
+            ("Timestamp({ ", " })"),
+            ("[ ", " ]"),
+            ("[]", ""),
+            ("{ ", " }"),
+            ("{}", ""),
+        ],
+        Some(Engine::Dynamodb) => &[("[", "]"), ("{", "}"), ("<<", ">>")],
+        _ => &[],
+    }
+}
+
+fn is_wrapped(text: &str, wrappers: Wrappers) -> bool {
+    let within = |&(start, end): &(&str, &str)| match end {
+        "" => text == start,
+        end => text.starts_with(start) && text.ends_with(end),
+    };
+    wrappers.iter().any(within)
 }
 
 /// A timestamp's text without the `Z` that marks it as UTC.
@@ -539,6 +556,8 @@ pub struct CellTest {
     kind: Kind,
     form: Form,
     ask: Ask,
+    /// The cells an order passes over, in a column that can hold values of several types.
+    unordered: Wrappers,
 }
 
 impl CellTest {
@@ -555,7 +574,18 @@ impl CellTest {
     ) -> Result<CellTest, FilterTextError> {
         let kind = Kind::of(column, engine);
         let form = Form::of(column, engine, kind);
-        let ready = |ask| Ok(CellTest { kind, form, ask });
+        let unordered = match kind {
+            Kind::Loose => wrappers(engine),
+            Kind::Bool | Kind::Bytes | Kind::Number { .. } | Kind::Text { .. } => &[],
+        };
+        let ready = |ask| {
+            Ok(CellTest {
+                kind,
+                form,
+                ask,
+                unordered,
+            })
+        };
         let (op, value) = match test {
             ColumnTest::IsNull => return ready(Ask::Null),
             ColumnTest::NotNull => return ready(Ask::NotNull),
@@ -607,14 +637,8 @@ impl CellTest {
             Ask::Null | Ask::NotNull => false,
             Ask::Contains(needle) => folded(text).contains(needle.as_str()),
             Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
-            // MongoDB orders values of one type only, and the value asked for is none of these.
-            Ask::Cmp { op, .. }
-                if op.orders()
-                    && (self.kind, self.form) == (Kind::Loose, Form::IsoDate)
-                    && is_wrapped(text) =>
-            {
-                false
-            }
+            // These engines order values of one type only, and the one asked for is none of these.
+            Ask::Cmp { op, .. } if op.orders() && is_wrapped(text, self.unordered) => false,
             Ask::Cmp { op, value, number } => {
                 op.holds(self.order(text, stored_number, value, number.as_ref()))
             }
