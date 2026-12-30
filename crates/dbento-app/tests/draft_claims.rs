@@ -1,6 +1,6 @@
 //! Claims on drafts between processes, here two owners over one folder: a lock is held by the
 //! open file, so a second owner in this process is kept out as another process would be.
-use dbento_app::drafts::claim::{Claim, DraftOwner};
+use dbento_app::drafts::claim::{Claim, DraftOwner, MAX_CLAIMS};
 use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped, Moved, Why};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -253,4 +253,22 @@ fn an_unreadable_draft_is_this_process_s_to_forget_unless_another_has_it() {
     assert_eq!(write(), moved(Why::Changed, false));
     drop(held);
     assert_eq!(std::fs::read(&d0).unwrap(), b"{");
+}
+
+#[test]
+fn one_process_claims_no_more_than_its_share_and_a_release_makes_room() {
+    let t = two();
+    let mut held: Vec<Claim> = (0..MAX_CLAIMS)
+        .map(|n| t.a.claim(&format!("d{n}")))
+        .collect();
+    assert!(held.iter().all(|c| matches!(c, Claim::Held(_))));
+    let full = |id: &str| matches!(t.a.claim(id), Claim::Full);
+    assert!(full("more") && !t.lock("more").exists(), "it holds no file");
+    assert!(is_free(&t.a, "d0"), "one it has is no new one");
+    assert!(!t.a.new_slot().claimed(), "a tab still opens");
+    let other = t.b.claim("more");
+    assert!(is_busy(&t.a, "more"), "another's is told apart");
+    drop(other);
+    held.pop();
+    assert!(is_free(&t.a, "more"));
 }

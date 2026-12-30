@@ -29,9 +29,10 @@ pub fn signalled() -> Option<i32> {
 }
 
 /// Watches SIGTERM, SIGHUP and SIGINT on its own thread; registered before this returns.
-/// A TERM and a HUP that come together count as the TERM. The first signal records its code, then calls `request_quit`. [`BACKSTOP`] after it, or on a
-/// second signal, `stop_proxies()` runs and the app exits with the first signal's code; before
-/// [`work_kept`] a second signal only cuts the wait to [`SECOND_GRACE`] after the first.
+/// A TERM and a HUP that come together count as the TERM. The first signal records its code, then
+/// calls `request_quit`. [`BACKSTOP`] after it, or on a second signal, `stop_proxies()` runs and
+/// the app exits with the first signal's code; before [`work_kept`] a second signal only cuts the
+/// wait to [`SECOND_GRACE`] after the first.
 #[cfg(unix)]
 pub fn watch_signals(request_quit: impl Fn() + Send + 'static) -> std::io::Result<()> {
     unix::watch(request_quit)
@@ -245,6 +246,7 @@ mod unix {
             let _ = finished.recv_timeout(STOP_WAIT);
         }
     }
+
     #[cfg(test)]
     mod tests {
         use super::*;

@@ -254,7 +254,7 @@ impl DraftSlot {
         match self.drafts.claim(&own.id) {
             Claim::Busy => Owner::Them,
             Claim::NoAnswer => Owner::Unknown,
-            claim @ (Claim::Held(_) | Claim::Unprotected) => {
+            claim @ (Claim::Held(_) | Claim::Unprotected | Claim::Full) => {
                 own.claim = claim.held();
                 Owner::Us
             }

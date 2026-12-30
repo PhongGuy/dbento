@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::support::{click_id, label_of, present, services, start, wait_real};
 use dbento_app::app::{AppPaths, LeftOutTab, SavedState, TabState, WorkspaceSession};
-use dbento_app::drafts::claim::{Claim, DraftOwner};
+use dbento_app::drafts::claim::{Claim, DraftOwner, MAX_CLAIMS};
 use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
 use dbento_app::file_lock::{Locker, try_take};
 use dbento_app::launch::Target;
@@ -331,6 +331,54 @@ fn a_discard_says_that_one_of_the_tabs_may_be_in_use(cx: &mut TestAppContext) {
     assert!(detail.contains(&cannot_tell(2)), "{detail}");
     click_id(cx, a.win, DISCARD);
     assert!(!d.has("d0") && !d.has("d1"), "both go, as agreed");
+}
+
+#[gpui_kit::test]
+fn tabs_over_the_share_of_claims_open_and_still_overwrite_nothing(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..MAX_CLAIMS + 2).map(|n| format!("d{n:03}")).collect();
+    let tabs: Vec<_> = names.iter().map(|id| ("lite", id.as_str())).collect();
+    let d = disk(&tabs);
+    let last = names.last().unwrap();
+    let over = &names[MAX_CLAIMS];
+    let other = d.hold(last);
+    let a = d.launch(cx);
+    assert_eq!(a.sqls(cx).len(), MAX_CLAIMS + 1, "all but the one in use");
+    assert!(matches!(d.other.claim(over), Claim::Held(_)), "unclaimed");
+    drop(other);
+    pass(cx, 4000);
+    assert_eq!(a.sqls(cx).len(), MAX_CLAIMS + 2);
+    assert_ne!(a.notice(cx), in_use(1), "it was given up");
+    d.write("lite", over, "SELECT 'newer'");
+    a.set(cx, MAX_CLAIMS, "SELECT 'ours'");
+    pass(cx, 500);
+    let kept: Vec<_> = (d.other.load(&d.root()).into_iter())
+        .map(|d| d.sql)
+        .collect();
+    for sql in ["SELECT 'newer'", "SELECT 'ours'"] {
+        assert!(kept.iter().any(|k| k == sql), "{sql} is lost");
+    }
+}
+
+// The order of what is due at one moment differs with each seed.
+#[gpui_kit::test(iterations = 40)]
+fn a_text_that_moves_during_a_recheck_opens_no_second_tab(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    d.write("lite", "d1", "SELECT 'newer'");
+    // Its write is due with the second round, the first to find d0 free.
+    a.set(cx, 0, "SELECT 'ours'");
+    pass(cx, 250);
+    drop(other);
+    pass(cx, 1000);
+    let mut ids: Vec<String> = a.shell.read_with(cx, |s, cx| {
+        let ids = s.tabs().iter().map(|t| t.read(cx).draft_id());
+        ids.flatten().map(str::to_owned).collect()
+    });
+    ids.sort();
+    let all = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), all, "{:?}", a.sqls(cx));
 }
 
 #[gpui_kit::test]

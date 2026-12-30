@@ -13,6 +13,9 @@ use crate::quit_save::report;
 
 /// How long a claim waits for the disk to answer; the lock itself is never waited for.
 const CLAIM_LIMIT: Duration = Duration::from_millis(250);
+/// How many drafts one process claims at once. Each claim is an open file, and an app started from
+/// the macOS Finder may have only 256 of them.
+pub const MAX_CLAIMS: usize = 100;
 // How many ids a new draft tries before it goes without a claim.
 const NEW_IDS: usize = 8;
 
@@ -28,6 +31,8 @@ pub enum Claim {
     Unprotected,
     /// The disk did not answer in time; asking again may.
     NoAnswer,
+    /// No other process has the draft now, but this one holds `MAX_CLAIMS` already.
+    Full,
 }
 
 impl Claim {
@@ -35,7 +40,7 @@ impl Claim {
     pub fn held(self) -> Option<Arc<DraftClaim>> {
         match self {
             Claim::Held(claim) => Some(claim),
-            Claim::Busy | Claim::Unprotected | Claim::NoAnswer => None,
+            Claim::Busy | Claim::Unprotected | Claim::NoAnswer | Claim::Full => None,
         }
     }
 }
@@ -110,6 +115,11 @@ impl DraftOwner {
         let file = match held.locks.remove(&path) {
             Some(lock) => lock.file,
             None => match self.locker.lock_within(&path, Duration::ZERO, limit) {
+                // Asked for all the same, since a draft another process has stays closed.
+                Locked::Held(file) if held.locks.len() >= MAX_CLAIMS => {
+                    release(file, &path);
+                    return Claim::Full;
+                }
                 Locked::Held(file) => file,
                 Locked::Busy => return Claim::Busy,
                 Locked::NoAnswer => return Claim::NoAnswer,
@@ -142,6 +152,8 @@ impl DraftOwner {
 pub struct Claims {
     /// The drafts to use, each with its claim, None where locks do not work.
     pub free: HashMap<String, Option<Arc<DraftClaim>>>,
+    /// The drafts to use without a claim, since this process holds as many as it may.
+    pub full: Vec<String>,
     /// The drafts another process owns.
     pub busy: Vec<String>,
     /// The drafts nothing is known about, since the disk did not answer in time.
@@ -171,6 +183,7 @@ impl Drafts {
             match self.claim_within(&id, limit.saturating_sub(start.elapsed())) {
                 Claim::Busy => claims.busy.push(id),
                 Claim::NoAnswer => claims.silent.push(id),
+                Claim::Full => claims.full.push(id),
                 claim @ (Claim::Held(_) | Claim::Unprotected) => {
                     claims.free.insert(id, claim.held());
                 }
@@ -192,7 +205,7 @@ impl Drafts {
             let id = Drafts::new_id();
             match self.claim(&id) {
                 Claim::Busy => {}
-                claim @ (Claim::Held(_) | Claim::Unprotected | Claim::NoAnswer) => {
+                claim @ (Claim::Held(_) | Claim::Unprotected | Claim::NoAnswer | Claim::Full) => {
                     return (id, claim.held());
                 }
             }

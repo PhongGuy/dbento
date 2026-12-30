@@ -253,6 +253,9 @@ impl Shell {
     // `last` round: then those without ever an answer are opened as they are.
     fn claim_tabs(&mut self, ids: Vec<String>, limit: Duration, last: bool, dir: &Path) -> Mine {
         let store = self.draft_store();
+        // A tab's text may have moved to a new draft that the round before took for another's.
+        let claimed = &self.sharing.claimed;
+        let ids = ids.into_iter().filter(|id| !claimed.contains(id)).collect();
         let before = std::mem::take(&mut self.sharing.waiting);
         let used = |id: &String| before.get(id) == Some(&true);
         let mut claims = store.claim_all(ids, limit);
@@ -266,6 +269,9 @@ impl Shell {
             }
             !unsure
         });
+        claims
+            .free
+            .extend(claims.full.into_iter().map(|id| (id, None)));
         for id in claims.silent {
             match used(&id) {
                 false if last => drop(claims.free.insert(id, None)),
