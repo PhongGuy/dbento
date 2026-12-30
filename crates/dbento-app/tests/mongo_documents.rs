@@ -59,7 +59,7 @@ async fn a_rows_document_keeps_absent_and_null_apart_and_follows_the_shown_rows(
 
     s.set_column_text(0, "=1", Some(Engine::Mongodb));
     let scan = s.filter_scan().unwrap().run().unwrap();
-    assert!(s.land_filter(scan).is_none());
+    s.land_filter(scan);
     assert_eq!(doc(&s, 0), Some(json!({"_id": 1, "a": null})));
     assert!(s.document(1).is_none(), "a hidden row has no document");
 }

@@ -656,7 +656,11 @@ impl Render for RecordForm {
                 let store = &m.results()[self.stmt].store;
                 // A sorted store reorders as rows arrive, so its shown rows key by count too.
                 let sorted = store.local_sort();
-                let rows = if sorted.is_some() { store.rows() } else { 0 };
+                let rows = if sorted.is_some() {
+                    store.searched()
+                } else {
+                    0
+                };
                 let filter = store.filter_mark();
                 let key = (m.run_id(), m.epoch(), self.stmt, r, sorted, rows, filter);
                 match &self.document_cache {

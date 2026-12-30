@@ -5,6 +5,7 @@ use crate::support::{
     MANY, Opened, click_id, grid_offset, grid_table, label_of, opened, present, wait_real,
 };
 use dbento_app::copy::copy_text;
+use dbento_app::export::{Done, Rest, export_notice};
 use dbento_app::grid_menu::{GridTarget, menu_sections};
 use dbento_app::results_pane::ResultView;
 use gpui_kit::component::table::TableSelection;
@@ -238,4 +239,27 @@ fn clearing_a_filter_over_the_first_rows_loads_nothing(cx: &mut TestAppContext) 
     wait_real(cx, "the pause", |cx| m.read_with(cx, |m, _| m.has_more()));
     let loaded = m.read_with(cx, |m, _| m.results()[0].store.rows());
     clear_at_the_end(cx, &o, loaded);
+}
+
+#[test]
+fn an_export_says_how_many_loaded_rows_were_not_searched() {
+    let done = |unsearched, rest| Done {
+        rows: 12,
+        rest,
+        whole: false,
+        sheet_full: false,
+        cells_cut: 0,
+        left_out: Some(8_988),
+        unsearched,
+    };
+    let left = "Exported 12 filtered rows to o.csv; the column filters left out 8,988 loaded rows.";
+    assert_eq!(export_notice(&done(0, Rest::None), "o.csv"), left);
+    assert_eq!(
+        export_notice(&done(1_000, Rest::None), "o.csv"),
+        format!("{left} 1,000 loaded rows were not searched yet.")
+    );
+    assert_eq!(
+        export_notice(&done(1, Rest::Withheld), "o.csv"),
+        format!("{left} 1 loaded row was not searched yet. More rows are not loaded.")
+    );
 }

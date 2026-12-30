@@ -78,7 +78,7 @@ fn scan_land_push_and_stop() {
                 let done = scan.run().unwrap();
                 scans.push(at.elapsed());
                 let at = Instant::now();
-                assert!(s.land_filter(done).is_none());
+                s.land_filter(done);
                 lands.push(at.elapsed());
                 assert_eq!(s.shown(), matches, "{case}");
             }
@@ -116,7 +116,7 @@ fn scan_land_push_and_stop() {
         }
         if !text.is_empty() {
             let done = ask(&mut s, col, text).run().unwrap();
-            assert!(s.land_filter(done).is_none());
+            s.land_filter(done);
         }
         assert_eq!((s.rows(), s.shown()), (ROWS, matches), "{what}");
         let mut pushes = Vec::new();

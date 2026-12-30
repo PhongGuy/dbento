@@ -2799,6 +2799,7 @@ impl TabModel {
             let _ = this.update(cx, |m, cx| {
                 m.key_task = None;
                 m.value_landed(answer, cx);
+                m.search_new(cx);
                 cx.notify();
             });
         }));
@@ -3111,6 +3112,7 @@ impl TabModel {
             let _ = this.update(cx, |m, cx| {
                 m.message_task = None;
                 m.browse_landed(answer, want, first, sent, cx);
+                m.search_new(cx);
                 m.flush_follow(cx);
                 cx.notify();
             });
@@ -6255,6 +6257,7 @@ impl TabModel {
                 }
                 let alive = this.update(cx, |m, cx| {
                     queued.into_iter().for_each(|e| m.apply(e));
+                    m.search_new(cx);
                     m.flush_history(cx);
                     m.flush_browse(cx);
                     m.flush_save(cx);

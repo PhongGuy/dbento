@@ -28,11 +28,21 @@ fn ids(s: &ResultStore) -> Vec<i64> {
         })
         .collect()
 }
-fn land(s: &mut ResultStore, scan: Option<FilterScan>) {
+/// Lands `scan`, then every scan the rows that arrived meanwhile need; says how many ran.
+fn land(s: &mut ResultStore, scan: Option<FilterScan>) -> usize {
     let mut scan = scan;
+    let mut ran = 0;
     while let Some(next) = scan {
-        scan = s.land_filter(next.run().expect("nothing stopped it"));
+        s.land_filter(next.run().expect("nothing stopped it"));
+        scan = s.catch_up();
+        ran += 1;
     }
+    ran
+}
+/// Searches the rows no scan has seen yet.
+fn catch_up(s: &mut ResultStore) -> usize {
+    let scan = s.catch_up();
+    land(s, scan)
 }
 /// Types `text` in column `col` and asks for the scan it needs, if any.
 fn ask(s: &mut ResultStore, col: usize, text: &str) -> Option<FilterScan> {
@@ -135,18 +145,25 @@ fn a_sort_and_a_filter_combine_in_either_order() {
 }
 
 #[test]
-fn rows_that_arrive_are_tested() {
+fn rows_that_arrive_wait_until_a_scan_has_searched_them() {
     for sorted in [false, true] {
         let (mut s, batches) = empty(ROWS);
-        for (n, b) in batches.into_iter().enumerate() {
-            s.push(b);
-            if n == 0 {
-                if sorted {
-                    s.sort_local(1, false);
-                }
-                filter(&mut s, 2, "=3");
-            }
+        let mut batches = batches.into_iter();
+        s.push(batches.next().unwrap());
+        if sorted {
+            s.sort_local(1, false);
         }
+        filter(&mut s, 2, "=3");
+        assert!(s.catch_up().is_none(), "every row was searched");
+        let (mark, shown, first) = (s.filter_mark(), ids(&s), s.rows());
+        for b in batches {
+            s.push(b);
+            assert_eq!(ids(&s), shown, "nothing is tested as it arrives");
+            assert_eq!(s.searched(), first);
+        }
+        assert_eq!(s.rows(), 5000);
+        assert_eq!(catch_up(&mut s), 1, "one scan takes them all");
+        assert_eq!((s.searched(), s.filter_mark()), (5000, mark));
         let mut rebuilt = full();
         if sorted {
             rebuilt.sort_local(1, false);
@@ -157,25 +174,126 @@ fn rows_that_arrive_are_tested() {
 }
 
 #[test]
+fn rows_that_arrive_during_a_catch_up_wait_for_the_next() {
+    for sorted in [false, true] {
+        let (mut s, batches) = empty(ROWS);
+        if sorted {
+            s.sort_local(1, true);
+        }
+        let mut batches = batches.into_iter();
+        s.push(batches.next().unwrap());
+        filter(&mut s, 2, "=3");
+        let mark = s.filter_mark();
+        s.push(batches.next().unwrap());
+        let second = s.rows();
+        let scan = s.catch_up().unwrap();
+        assert!(s.awaits(&scan) && s.is_filtered());
+        for b in batches {
+            s.push(b);
+            assert!(s.catch_up().is_none(), "one scan at a time");
+        }
+        assert!(
+            ask(&mut s, 2, "=3").is_none() && s.awaits(&scan),
+            "the same filter asked for again leaves it running"
+        );
+        s.land_filter(scan.run().unwrap());
+        assert_eq!((s.searched(), s.filter_mark()), (second, mark));
+        assert!(ids(&s).iter().all(|&id| id as u64 <= second));
+        assert_eq!(catch_up(&mut s), 1, "each batch is searched once");
+        assert_eq!((s.searched(), s.shown()), (5000, 500));
+        assert_eq!(s.filter_mark(), mark, "still the same filter");
+        let mut rebuilt = full();
+        if sorted {
+            rebuilt.sort_local(1, true);
+        }
+        filter(&mut rebuilt, 2, "=3");
+        assert_eq!(ids(&s), ids(&rebuilt), "sorted {sorted}");
+    }
+}
+
+#[test]
+fn a_sort_over_rows_not_searched_yet_leaves_them_out() {
+    let (mut s, batches) = empty(ROWS);
+    let mut batches = batches.into_iter();
+    s.push(batches.next().unwrap());
+    let first = s.rows();
+    filter(&mut s, 2, "=3");
+    for b in batches {
+        s.push(b);
+    }
+    s.sort_local(0, true);
+    let last = ids(&s)[0];
+    assert!(last as u64 <= first && last % 10 == 3, "{last}");
+    assert!(ids(&s).iter().rev().is_sorted());
+    // A copy holds the same rows and knows how many were searched.
+    let copy = s.snapshot();
+    assert_eq!((copy.searched(), copy.rows()), (first, 5000));
+    s.clear_local_sort();
+    assert!(ids(&s).is_sorted());
+    catch_up(&mut s);
+    assert_eq!(ids(&s), (3..=5_000).step_by(10).collect::<Vec<_>>());
+}
+
+#[test]
+fn another_filter_replaces_a_catch_up_and_searches_every_row() {
+    let (mut s, batches) = empty(ROWS);
+    let mut batches = batches.into_iter();
+    s.push(batches.next().unwrap());
+    filter(&mut s, 2, "=3");
+    let mark = s.filter_mark();
+    for b in batches {
+        s.push(b);
+    }
+    let catching = s.catch_up().unwrap();
+    let other = ask(&mut s, 2, "=4").unwrap();
+    assert!(catching.run().is_none(), "a replaced catch-up stops");
+    // Back at the shown filter the rows it has not searched still wait.
+    let back = ask(&mut s, 2, "=3").expect("some rows were not searched");
+    assert!(other.run().is_none() && s.awaits(&back));
+    let other = ask(&mut s, 2, "=4").unwrap();
+    assert_eq!(land(&mut s, Some(other)), 1);
+    assert_ne!(s.filter_mark(), mark);
+    assert_eq!(s.searched(), 5000);
+    assert_eq!(ids(&s), (4..=5_000).step_by(10).collect::<Vec<_>>());
+    s.clear_column_filters();
+    assert_eq!((s.searched(), s.shown()), (5000, 5000));
+    assert!(s.catch_up().is_none(), "nothing to search without a filter");
+}
+
+#[test]
+fn a_filter_over_no_rows_searches_the_first_that_arrive() {
+    let (mut s, batches) = empty(ROWS);
+    filter(&mut s, 2, "=3");
+    assert_eq!((s.searched(), s.is_filtered()), (0, true));
+    for b in batches {
+        s.push(b);
+    }
+    assert_eq!((s.searched(), s.shown(), s.rows()), (0, 0, 5000));
+    assert_eq!(catch_up(&mut s), 1);
+    assert_eq!((s.searched(), s.shown()), (5000, 500));
+}
+
+#[test]
 fn a_scan_lands_over_rows_that_arrived_meanwhile() {
     let (mut s, batches) = empty(ROWS);
     let mut batches = batches.into_iter();
     s.push(batches.next().unwrap());
+    let first = s.rows();
     let scan = ask(&mut s, 2, "=3").unwrap();
     assert!(s.awaits(&scan) && s.holds_filter() && !s.is_filtered());
     let done = scan.run().unwrap();
     for b in batches {
         s.push(b);
     }
-    assert!(
-        s.land_filter(done).is_none(),
-        "few rows are tested in place"
-    );
+    s.land_filter(done);
+    assert_eq!(s.searched(), first, "what it saw shows at once");
+    assert!(s.is_filtered() && ids(&s).iter().all(|&id| id as u64 <= first));
+    assert_eq!(catch_up(&mut s), 1);
     assert_eq!(s.shown(), 500);
 }
 
 #[test]
-fn a_batch_arriving_while_another_filter_is_scanned_is_in_both_answers() {
+fn a_batch_arriving_while_another_filter_is_scanned_waits_for_it() {
     for sorted in [false, true] {
         let (mut s, batches) = empty(ROWS);
         let mut batches = batches.into_iter();
@@ -184,13 +302,14 @@ fn a_batch_arriving_while_another_filter_is_scanned_is_in_both_answers() {
             s.sort_local(1, false);
         }
         filter(&mut s, 2, "=3");
+        let shown = ids(&s);
         let done = ask(&mut s, 2, "=4").unwrap().run().unwrap();
         for b in batches {
             s.push(b);
         }
-        assert_eq!(s.shown(), 500, "the filter in force took the new rows");
-        assert!(ids(&s).iter().all(|id| id % 10 == 3));
-        assert!(s.land_filter(done).is_none());
+        assert!(s.catch_up().is_none(), "the other filter's scan goes first");
+        assert_eq!(ids(&s), shown, "the filter in force took no new rows");
+        land(&mut s, Some(done));
         let mut rebuilt = full();
         if sorted {
             rebuilt.sort_local(1, false);
@@ -201,39 +320,24 @@ fn a_batch_arriving_while_another_filter_is_scanned_is_in_both_answers() {
 }
 
 #[test]
-fn a_few_large_rows_are_scanned_again_too() {
-    let (mut s, batches) = empty(
+fn a_landing_never_searches_what_arrived_meanwhile() {
+    let small = support::batches(ROWS);
+    let wide = support::batches(
         "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
-         SELECT x, hex(zeroblob(5000)) AS wide FROM r",
+         SELECT x, hex(zeroblob(5000)) AS wide, x % 10 AS digit FROM r",
     );
-    let held: usize = batches.iter().map(ResultBatch::heap_bytes).sum();
-    assert!(held > 2 << 20, "300 rows hold {held} bytes");
-    let done = ask(&mut s, 0, "<=2").unwrap().run().unwrap();
-    for b in batches {
-        s.push(b);
-    }
-    let again = s
-        .land_filter(done)
-        .expect("past 2 MiB nothing is tested in place");
-    assert!(s.land_filter(again.run().unwrap()).is_none());
-    assert_eq!(ids(&s), [1, 2]);
-}
-
-#[test]
-fn many_new_rows_are_scanned_again() {
-    let (columns, batches) = support::batches(ROWS);
-    let mut s = ResultStore::new(columns);
-    let scan = ask(&mut s, 2, "=3").unwrap();
-    let done = scan.run().unwrap();
-    for _ in 0..5 {
+    for (columns, batches) in [small, wide] {
+        let mut s = ResultStore::new(columns);
+        let done = ask(&mut s, 2, "=3").unwrap().run().unwrap();
         for b in &batches {
             s.push(b.clone());
         }
+        let rows = s.rows();
+        s.land_filter(done);
+        assert_eq!((s.is_filtered(), s.searched(), s.shown()), (true, 0, 0));
+        assert_eq!(catch_up(&mut s), 1);
+        assert_eq!((s.searched(), s.shown()), (rows, rows / 10));
     }
-    let again = s.land_filter(done).expect("25,000 rows are too many");
-    assert!(!s.is_filtered());
-    assert!(s.land_filter(again.run().unwrap()).is_none());
-    assert_eq!(s.shown(), 2_500);
 }
 
 #[test]
@@ -248,8 +352,8 @@ fn only_the_latest_scan_lands() {
     // An answer that finished before it was replaced, or for another run's rows, is dropped.
     let late = ask(&mut s, 0, "<=9").unwrap().run().unwrap();
     s.clear_column_filters();
-    assert!(s.land_filter(late).is_none());
-    assert_eq!(s.shown(), 5000);
+    s.land_filter(late);
+    assert_eq!((s.shown(), s.is_filtered()), (5000, false));
     let scan = ask(&mut s, 0, "<=9").unwrap();
     drop(s);
     assert!(scan.run().is_none(), "a dropped store stops its scan");
@@ -355,14 +459,14 @@ fn a_scan_lands_over_a_sort_that_changed_meanwhile() {
     let mut s = full();
     let done = ask(&mut s, 2, "=3").unwrap().run().unwrap();
     s.sort_local(1, true);
-    assert!(s.land_filter(done).is_none());
+    s.land_filter(done);
     let mut rebuilt = full();
     rebuilt.sort_local(1, true);
     filter(&mut rebuilt, 2, "=3");
     assert_eq!(ids(&s), ids(&rebuilt));
     let done = ask(&mut s, 2, "=4").unwrap().run().unwrap();
     s.clear_local_sort();
-    assert!(s.land_filter(done).is_none());
+    s.land_filter(done);
     assert_eq!(ids(&s), (4..=5_000).step_by(10).collect::<Vec<_>>());
 }
 
@@ -389,6 +493,8 @@ fn the_ledger_follows_a_filtered_push_and_sort() {
     for b in batches {
         let held = b.heap_bytes() as u64;
         s.push(b);
+        assert_eq!(ledger.total(), before + held, "untested rows have no bits");
+        catch_up(&mut s);
         assert_eq!(ledger.total(), s.heap_bytes() as u64);
         assert!(ledger.total() > before + held, "the new bits are paid for");
         before = ledger.total();

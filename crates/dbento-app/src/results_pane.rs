@@ -253,26 +253,30 @@ pub(crate) fn loaded_rows(n: u64) -> String {
     format!("{} loaded {noun}", group_digits(n))
 }
 
-/// What the column filters left of the loaded rows: "12 of 1,000 loaded rows match", with
-/// ", the rest is not searched" when `rest`.
-pub fn match_text(shown: u64, loaded: u64, rest: bool) -> String {
-    let verb = if loaded == 1 { "matches" } else { "match" };
+/// What the column filters left of the `searched` loaded rows: "12 of 1,000 loaded rows match",
+/// with ", the rest is not searched" when `rest`.
+pub fn match_text(shown: u64, searched: u64, rest: bool) -> String {
+    let verb = if searched == 1 { "matches" } else { "match" };
     let rest = if rest {
         ", the rest is not searched"
     } else {
         ""
     };
-    format!("{} {verb}{rest}", match_short(shown, loaded))
+    format!("{} {verb}{rest}", match_short(shown, searched))
 }
 
 /// [`match_text`] from the first footer level: "12 of 1,000 loaded rows".
-pub fn match_short(shown: u64, loaded: u64) -> String {
-    format!("{} of {}", group_digits(shown), loaded_rows(loaded))
+pub fn match_short(shown: u64, searched: u64) -> String {
+    format!("{} of {}", group_digits(shown), loaded_rows(searched))
 }
 
 /// [`match_text`] once the footer is compact, in place of the row count: "12 of 1,000 loaded".
-pub fn match_compact(shown: u64, loaded: u64) -> String {
-    format!("{} of {} loaded", group_digits(shown), group_digits(loaded))
+pub fn match_compact(shown: u64, searched: u64) -> String {
+    format!(
+        "{} of {} loaded",
+        group_digits(shown),
+        group_digits(searched)
+    )
 }
 
 /// The one phrase for rows past those loaded.
@@ -2598,7 +2602,10 @@ impl ResultsPane {
             _ => Rest::None,
         };
         let whole = m.whole_export(stmt).is_some();
-        let left_out = store.is_filtered().then(|| store.rows() - store.shown());
+        let left_out = store
+            .is_filtered()
+            .then(|| store.searched() - store.shown());
+        let unsearched = store.unsearched();
         let store = store.snapshot();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -2617,8 +2624,10 @@ impl ResultsPane {
                         sheet_full: w.sheet_full,
                         cells_cut: w.cells_cut,
                         left_out,
+                        unsearched,
                     };
-                    let complete = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
+                    let complete =
+                        rest == Rest::None && unsearched == 0 && !w.sheet_full && w.cells_cut == 0;
                     ui::Notice {
                         text: export_notice(&done, &file),
                         kind: if complete {
@@ -4484,12 +4493,15 @@ impl Render for ResultsPane {
             };
             // A failure, a write or a statement that never ran has no rows to count.
             let counts_rows = !failed && status.is_none() && plan_shown.is_none();
-            let (shown_rows, loaded) = (r.store.shown(), r.store.rows());
+            let (shown_rows, searched) = (r.store.shown(), r.store.searched());
+            // Rows can wait for their search after the end, too.
+            let waiting = r.store.unsearched() > 0;
+            let rest = waiting || rest_unsearched(r.store.end());
             // The record view shows a failed result's rows, so there the filter still counts.
             let shows_rows =
                 counts_rows || (failed && plan_shown.is_none() && self.view == ResultView::Record);
-            let matching = (shows_rows && loaded > 0 && r.store.is_filtered())
-                .then(|| match_text(shown_rows, loaded, rest_unsearched(r.store.end())));
+            let matching = (shows_rows && r.store.rows() > 0 && r.store.is_filtered())
+                .then(|| match_text(shown_rows, searched, rest));
             // The footer's level holds while its shape does; a new shape measures from the top.
             let mut h = DefaultHasher::new();
             (
@@ -4516,9 +4528,9 @@ impl Render for ResultsPane {
             matching
                 .is_some()
                 .then(|| {
-                    let digits = (shown_rows.checked_ilog10(), loaded.checked_ilog10());
+                    let digits = (shown_rows.checked_ilog10(), searched.checked_ilog10());
                     let filters = r.store.column_filters().count();
-                    (digits, filters, rest_unsearched(r.store.end()))
+                    (digits, filters, rest)
                 })
                 .hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
@@ -4815,12 +4827,12 @@ impl Render for ResultsPane {
                 .is_some()
                 .then(|| self.loaded_filters_chip(ix, compact, cx))
                 .flatten();
-            let settled = !m.running();
+            let settled = !m.running() && !waiting;
             let matches = matching.map(|text| {
                 let words = match level {
                     0 => text.clone(),
-                    1 => match_short(shown_rows, loaded),
-                    _ => match_compact(shown_rows, loaded),
+                    1 => match_short(shown_rows, searched),
+                    _ => match_compact(shown_rows, searched),
                 };
                 let mut tip = text.clone();
                 if compact && counts_rows {

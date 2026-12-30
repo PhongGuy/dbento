@@ -201,7 +201,8 @@ impl ResultStore {
     }
 
     /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row, and
-    /// after `release_rows` one is only counted.
+    /// after `release_rows` one is only counted. Under a column filter its rows stay hidden until
+    /// a scan by `catch_up` has landed.
     pub fn push(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
             return;
@@ -243,7 +244,6 @@ impl ResultStore {
             local.order = merged;
             self.local = Some(local);
         }
-        self.filter_pushed();
         self.settle();
     }
 

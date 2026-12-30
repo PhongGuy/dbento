@@ -1,18 +1,12 @@
 //! Column filters over a store's loaded rows: the texts, the scan that tests them on another
 //! thread, and the rows that passed.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dbento_core::{CellTest, Engine, FilterTextError, ResultBatch, parse_column_filter};
 
 use super::{ResultStore, Window};
-
-/// The most rows and bytes that arrived during a scan and are still tested as it lands, on the
-/// main thread; more are scanned again.
-const IN_PLACE_ROWS: usize = 20_000;
-const IN_PLACE_BYTES: usize = 2 << 20;
 
 /// Words of 64 rows a scan tests between two looks at its stop flag: cells can be megabytes.
 const WORDS_PER_LOOK: usize = 4;
@@ -58,7 +52,7 @@ impl ColumnField {
 pub(super) struct Passed {
     generation: u64,
     tests: Tests,
-    /// One entry per batch of the store, in the same order.
+    /// One entry per batch searched so far, in the store's order; later batches wait for a scan.
     bits: Vec<Bits>,
     /// The loaded row each shown row reads.
     pub(super) order: Vec<u32>,
@@ -83,8 +77,10 @@ pub struct FilterScan {
     generation: u64,
     stop: Arc<AtomicBool>,
     tests: Tests,
+    /// Whether it goes on where the filter in force stopped searching.
+    catches_up: bool,
     todo: Vec<Arc<ResultBatch>>,
-    done: Vec<(Arc<ResultBatch>, Bits)>,
+    done: Vec<Bits>,
 }
 
 impl FilterScan {
@@ -98,7 +94,7 @@ impl FilterScan {
                 }
                 bits.push(test_word(&batch, &self.tests, word));
             }
-            self.done.push((batch, bits.into()));
+            self.done.push(bits.into());
         }
         (!self.stopped()).then_some(self)
     }
@@ -125,12 +121,6 @@ fn test_word(batch: &ResultBatch, tests: &[(usize, CellTest)], word: usize) -> u
     (first..batch.len().min(first + 64))
         .filter(|&row| passes(row))
         .fold(0, |bits, row| bits | 1 << (row - first))
-}
-
-fn test_batch(batch: &ResultBatch, tests: &[(usize, CellTest)]) -> Bits {
-    (0..words(batch))
-        .map(|word| test_word(batch, tests, word))
-        .collect()
 }
 
 /// Appends the loaded row of every set bit that `window` shows, for a batch of `batch_len` rows
@@ -183,7 +173,21 @@ impl ResultStore {
         self.is_filtered() || self.awaited.is_some()
     }
 
-    /// Names the filter the shown rows follow; it changes whenever another takes over.
+    /// The loaded rows the filter in force has tested, from the first on; every loaded row
+    /// without one. Rows that arrive later are not shown before a scan has seen them.
+    pub fn searched(&self) -> u64 {
+        let next = self.passed.as_ref().map(|p| p.bits.len());
+        next.and_then(|ix| self.starts.get(ix).copied())
+            .unwrap_or(self.rows)
+    }
+
+    /// The loaded rows that arrived under the filter and wait for a scan; 0 without one.
+    pub fn unsearched(&self) -> u64 {
+        self.rows - self.searched()
+    }
+
+    /// Names the filter the shown rows follow; it changes whenever another takes over, not when
+    /// the same one has searched more rows.
     pub fn filter_mark(&self) -> Option<u64> {
         self.passed.as_ref().map(|p| p.generation)
     }
@@ -223,7 +227,8 @@ impl ResultStore {
     }
 
     /// Applies every text that reads and forgets the blank ones. None when the rows already
-    /// follow, or a scan for the same is on its way.
+    /// follow, or a scan for the same is on its way; what `catch_up` gives when only rows that
+    /// arrived later are missing.
     pub fn filter_scan(&mut self) -> Option<FilterScan> {
         self.fields
             .retain(|_, field| !matches!(field.read, Ok(None)));
@@ -244,14 +249,27 @@ impl ResultStore {
             self.drop_filter();
             return None;
         }
-        // Back at the filter shown now: a scan for another one is no longer wanted.
-        if self.passed.as_ref().is_some_and(|p| p.tests == tests) {
-            self.awaited = None;
-            return None;
-        }
         if self.awaited.as_ref().is_some_and(|a| a.tests == tests) {
             return None;
         }
+        // Back at the filter shown now: a scan for another one is no longer wanted.
+        if self.passed.as_ref().is_some_and(|p| p.tests == tests) {
+            self.awaited = None;
+            return self.catch_up();
+        }
+        Some(self.await_scan(tests, 0, false))
+    }
+
+    /// The scan of the rows that arrived since the filter in force last searched. None without
+    /// such rows or a filter, and while the store awaits another scan: one runs at a time.
+    pub fn catch_up(&mut self) -> Option<FilterScan> {
+        let passed = self.passed.as_ref().filter(|_| self.awaited.is_none())?;
+        let (tests, from) = (Arc::clone(&passed.tests), passed.bits.len());
+        (from < self.batches.len()).then(|| self.await_scan(tests, from, true))
+    }
+
+    /// Awaits a scan by `tests` of the batches from `from` on.
+    fn await_scan(&mut self, tests: Tests, from: usize, catches_up: bool) -> FilterScan {
         let generation = next_generation();
         let stop = Arc::new(AtomicBool::new(false));
         self.awaited = Some(Awaited {
@@ -259,13 +277,14 @@ impl ResultStore {
             tests: Arc::clone(&tests),
             stop: Arc::clone(&stop),
         });
-        Some(FilterScan {
+        FilterScan {
             generation,
             stop,
             tests,
-            todo: self.batches.clone(),
+            catches_up,
+            todo: self.batches[from..].to_vec(),
             done: Vec::new(),
-        })
+        }
     }
 
     /// Empties every field and shows every loaded row again; a scan on its way stops.
@@ -287,48 +306,46 @@ impl ResultStore {
             .is_some_and(|a| a.generation == scan.generation)
     }
 
-    /// Shows the rows `scan` found; one the store does not await is dropped. Some: too much
-    /// arrived meanwhile, run it again.
-    pub fn land_filter(&mut self, mut scan: FilterScan) -> Option<FilterScan> {
+    /// Shows the rows `scan` found; one the store does not await is dropped. Rows that arrived
+    /// meanwhile wait for `catch_up`.
+    pub fn land_filter(&mut self, scan: FilterScan) {
         if !self.awaits(&scan) {
-            return None;
+            return;
         }
-        // The scan keeps its batches alive, so an address names one batch only.
-        let found: HashMap<_, _> = scan
-            .done
-            .iter()
-            .map(|(batch, bits)| (Arc::as_ptr(batch), bits))
-            .collect();
-        let missing: Vec<_> = self
-            .batches
-            .iter()
-            .filter(|batch| !found.contains_key(&Arc::as_ptr(batch)))
-            .cloned()
-            .collect();
-        let rows: usize = missing.iter().map(|b| b.len()).sum();
-        let bytes: usize = missing.iter().map(|b| b.heap_bytes()).sum();
-        if rows > IN_PLACE_ROWS || bytes > IN_PLACE_BYTES {
-            scan.todo = missing;
-            return Some(scan);
-        }
-        let bits = self
-            .batches
-            .iter()
-            .map(|batch| match found.get(&Arc::as_ptr(batch)) {
-                Some(bits) => Arc::clone(bits),
-                None => test_batch(batch, &scan.tests),
-            })
-            .collect();
         self.awaited = None;
-        self.passed = Some(Passed {
-            generation: scan.generation,
-            tests: scan.tests,
-            bits,
-            order: Vec::new(),
-        });
-        self.rebuild_shown();
+        // Batches only join at the end while a filter holds, so a scan's bits still fit in order.
+        match &mut self.passed {
+            Some(passed) if scan.catches_up => {
+                let from = passed.bits.len();
+                passed.bits.extend(scan.done);
+                match self.local {
+                    None => self.append_shown(from),
+                    // Under a sort the new rows belong anywhere.
+                    Some(_) => self.rebuild_shown(),
+                }
+            }
+            _ => {
+                self.passed = Some(Passed {
+                    generation: scan.generation,
+                    tests: scan.tests,
+                    bits: scan.done,
+                    order: Vec::new(),
+                });
+                self.rebuild_shown();
+            }
+        }
         self.settle();
-        None
+    }
+
+    /// Adds the passing rows of the searched batches from `from` on below the shown ones.
+    fn append_shown(&mut self, from: usize) {
+        let Some(Passed { bits, order, .. }) = &mut self.passed else {
+            return;
+        };
+        for (ix, bits) in bits.iter().enumerate().skip(from) {
+            let (len, start) = (self.batches[ix].len(), self.starts[ix]);
+            append_passing(order, bits, len, start, self.windows[ix]);
+        }
     }
 
     /// Reads the shown rows off the bits again, after the filter or the local sort changed.
@@ -342,38 +359,19 @@ impl ResultStore {
             .flat_map(|b| b.iter())
             .map(|w| w.count_ones())
             .sum();
-        let mut order = Vec::with_capacity(matches as usize);
-        if let Some(local) = &self.local {
-            order.extend(local.order.iter().copied().filter(|&row| {
-                self.batch_of(row.into())
-                    .is_some_and(|(ix, r)| passed.bits[ix][r / 64] >> (r % 64) & 1 == 1)
-            }));
-        } else {
-            for (ix, bits) in passed.bits.iter().enumerate() {
-                let (len, start) = (self.batches[ix].len(), self.starts[ix]);
-                append_passing(&mut order, bits, len, start, self.windows[ix]);
-            }
-        }
-        passed.order = order;
-        self.passed = Some(passed);
-    }
-
-    /// Tests the batch just pushed by the filter in force and shows its passing rows.
-    pub(super) fn filter_pushed(&mut self) {
-        let (Some(passed), Some(batch)) = (&mut self.passed, self.batches.last()) else {
-            return;
+        passed.order = Vec::with_capacity(matches as usize);
+        let Some(local) = &self.local else {
+            self.passed = Some(passed);
+            return self.append_shown(0);
         };
-        let bits = test_batch(batch, &passed.tests);
-        // Without a local sort the new rows go last; with one they belong anywhere.
-        if let (None, Some(&start), Some(&window)) =
-            (&self.local, self.starts.last(), self.windows.last())
-        {
-            append_passing(&mut passed.order, &bits, batch.len(), start, window);
-        }
-        passed.bits.push(bits);
-        if self.local.is_some() {
-            self.rebuild_shown();
-        }
+        let passes = |row: u32| {
+            let (ix, r) = self.batch_of(row.into())?;
+            // The sort holds rows no scan has seen yet, too.
+            Some(passed.bits.get(ix)?[r / 64] >> (r % 64) & 1 == 1)
+        };
+        let shown = (local.order.iter().copied()).filter(|&row| passes(row) == Some(true));
+        passed.order.extend(shown);
+        self.passed = Some(passed);
     }
 
     /// The heap bytes of the filter in force: its shown order and its bits.

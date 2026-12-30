@@ -135,8 +135,8 @@ pub enum Unloaded {
 /// " with ..." when unbound), or "Table not loaded" for a refused one; an ended result with
 /// columns and no rows "No rows", "No rows match <filter> and the column filters" with what is
 /// set of the two, or that it failed late, was stopped before any arrived or had
-/// its rows freed by a close. Loaded rows that all fail their column filters say so, ended or
-/// not, and whether more exist; else None.
+/// its rows freed by a close. Loaded rows of which none shows under their column filters say so,
+/// ended or not, and how many wait to be searched and whether more exist; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
@@ -159,16 +159,26 @@ pub fn empty_text(
     }
     let r = &results[body_subject(results, selected)?];
     if none_match(&r.store) {
-        let loaded = r.store.rows();
-        let verb = if loaded == 1 { "matches" } else { "match" };
-        let more = match rest_unsearched(r.store.end()) {
-            true => ". More rows are not loaded.",
-            false => "",
+        let (searched, left) = (r.store.searched(), r.store.unsearched());
+        let verb = if searched == 1 { "matches" } else { "match" };
+        let mut sentences = Vec::new();
+        if searched > 0 {
+            let searched = loaded_rows(searched);
+            sentences.push(format!("None of the {searched} {verb} the column filters"));
+        }
+        if left > 0 {
+            let be = if left == 1 { "is" } else { "are" };
+            sentences.push(format!("{} {be} not searched yet", loaded_rows(left)));
+        }
+        if rest_unsearched(r.store.end()) {
+            sentences.push("More rows are not loaded".to_owned());
+        }
+        let end = if sentences.len() > 1 || left > 0 {
+            "."
+        } else {
+            ""
         };
-        return Some(format!(
-            "None of the {} {verb} the column filters{more}",
-            loaded_rows(loaded)
-        ));
+        return Some(sentences.join(". ") + end);
     }
     let empty = r.store.end().is_some() && !r.store.columns().is_empty() && r.store.rows() == 0;
     let stopped = matches!(r.store.end(), Some(StatementEnd::Stopped { reason, .. })
@@ -188,7 +198,7 @@ pub fn empty_text(
     })
 }
 
-/// Whether loaded rows are there and the column filters over them hide every one.
+/// Whether loaded rows are there and none shows, hidden by the column filters or not searched yet.
 pub fn none_match(store: &ResultStore) -> bool {
     store.is_filtered() && store.rows() > 0 && store.shown() == 0
 }

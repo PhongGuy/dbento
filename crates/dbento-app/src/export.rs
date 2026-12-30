@@ -37,14 +37,16 @@ pub struct Done {
     pub sheet_full: bool,
     /// Cells cut to the XLSX cell limit.
     pub cells_cut: u64,
-    /// Loaded rows the column filters left out; None without a filter.
+    /// Searched rows the column filters left out; None without a filter.
     pub left_out: Option<u64>,
+    /// Loaded rows that arrived under the filter and no scan had searched yet.
+    pub unsearched: u64,
 }
 
 /// The completion notice for `done` written to `file`; when the result has more, it says only
 /// the loaded rows went and points at Whole result when offered, else at Fetch all when that
-/// would load the rest. A filtered one counts what the column filters left out instead. Then it
-/// names what the XLSX limits left out.
+/// would load the rest. A filtered one counts what the column filters left out and what they had not
+/// searched yet instead. Then it names what the XLSX limits left out.
 pub fn export_notice(done: &Done, file: &str) -> String {
     let rows = done.rows;
     let loaded = || {
@@ -56,12 +58,17 @@ pub fn export_notice(done: &Done, file: &str) -> String {
     };
     let filtered = |left_out| {
         let kind = |n| plural(n, "row", "rows");
+        let unsearched = match done.unsearched {
+            0 => String::new(),
+            1 => " 1 loaded row was not searched yet.".to_owned(),
+            n => format!(" {} loaded rows were not searched yet.", group_digits(n)),
+        };
         let more = match done.rest {
             Rest::None => "",
             Rest::Fetchable | Rest::Withheld => " More rows are not loaded.",
         };
         format!(
-            "Exported {} filtered {} to {file}; the column filters left out {} loaded {}.{more}",
+            "Exported {} filtered {} to {file}; the column filters left out {} loaded {}.{unsearched}{more}",
             group_digits(rows),
             kind(rows),
             group_digits(left_out),

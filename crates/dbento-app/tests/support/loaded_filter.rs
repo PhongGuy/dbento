@@ -1,9 +1,10 @@
 //! A query result whose loaded rows are filtered.
+use dbento_app::runner::Event;
 use dbento_app::tab_model::{FILTER_DEBOUNCE, TabModel};
 use dbento_core::CellRef;
 use gpui_kit::{Entity, TestAppContext};
 
-use super::{Opened, opened};
+use super::{Opened, batches, opened};
 
 pub const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT); \
                      INSERT INTO t VALUES (1, 'ann', 'x'), (2, 'bob', NULL), (3, 'Joanna', 'y');";
@@ -48,4 +49,14 @@ pub fn shown(cx: &mut TestAppContext, o: &Opened) -> u64 {
 pub fn rest(cx: &mut TestAppContext) {
     cx.executor().advance_clock(FILTER_DEBOUNCE);
     cx.run_until_parked();
+}
+/// Adds the rows of `sql` to the first result as a stream does, without asking for their search.
+pub fn arrive(m: &mut TabModel, sql: &str) {
+    for batch in batches(sql).1 {
+        m.apply(Event::Batch {
+            run_id: m.run_id(),
+            stmt: 0,
+            batch,
+        });
+    }
 }

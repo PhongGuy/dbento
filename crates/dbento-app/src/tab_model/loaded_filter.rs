@@ -152,6 +152,17 @@ impl TabModel {
         self.resting.take_if(|r| r.stmt == stmt);
     }
 
+    /// Searches the rows that arrived under a filter and were not tested yet, each result one
+    /// scan at a time; call it wherever rows may have arrived or a scan has landed.
+    pub fn search_new(&mut self, cx: &mut Context<Self>) {
+        let scans: Vec<_> = (self.results.iter_mut())
+            .filter_map(|r| r.store.catch_up())
+            .collect();
+        for scan in scans {
+            self.scan_loaded(scan, cx);
+        }
+    }
+
     // Tests the rows off the main thread and lands the answer on the store that waits for it,
     // wherever that is by then; without one it is dropped.
     fn scan_loaded(&mut self, scan: FilterScan, cx: &mut Context<Self>) {
@@ -163,9 +174,8 @@ impl TabModel {
                 let Some(store) = stores.find(|s| s.awaits(&scan)) else {
                     return;
                 };
-                if let Some(again) = store.land_filter(scan) {
-                    m.scan_loaded(again, cx);
-                }
+                store.land_filter(scan);
+                m.search_new(cx);
                 cx.notify();
             });
         })

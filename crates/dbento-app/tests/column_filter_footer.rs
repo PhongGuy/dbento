@@ -1,6 +1,6 @@
 //! What a result filtered over its loaded rows says: counts, what was not searched, how to clear.
 use crate::support::filter::{FIELD, grid_focused, open_field, pane, typed};
-use crate::support::loaded_filter::{T, narrow, queried, rest, shown};
+use crate::support::loaded_filter::{T, arrive, narrow, queried, rest, shown};
 use crate::support::{
     MANY, Opened, click_id, has_tip, label_of, opened, present, resize, wait_real,
 };
@@ -10,6 +10,7 @@ use dbento_app::results_pane::{
 use dbento_app::runner::{Event, ParkEnd, StatementEnd, StopReason};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Focusable as _, Role, TestAppContext, px};
+use std::time::Duration;
 
 const MATCHES: &str = "column-filter-matches";
 const CLEAR: &str = "loaded-filters-clear";
@@ -38,14 +39,17 @@ fn the_texts_count_in_the_right_number_and_admit_the_rest() {
     assert_eq!(filters_text(2), "2 column filters");
 }
 
+fn stopped(rows: u64) -> StatementEnd {
+    StatementEnd::Stopped {
+        rows,
+        reason: StopReason::User,
+    }
+}
+
 #[test]
 fn only_a_whole_result_was_searched_whole() {
     assert!(rest_unsearched(None), "still streaming or paused");
-    let stopped = StatementEnd::Stopped {
-        rows: 5,
-        reason: StopReason::User,
-    };
-    assert!(rest_unsearched(Some(&stopped)));
+    assert!(rest_unsearched(Some(&stopped(5))));
 }
 
 #[gpui_kit::test]
@@ -542,4 +546,84 @@ fn the_footer_counts_the_result_that_shows(cx: &mut TestAppContext) {
     assert_eq!(show(0), counted, "and back");
     click_id(cx, o.win, CLEAR);
     assert_eq!((shown(cx, &o), matches(cx, &o)), (3, None));
+}
+
+/// While rows wait for their search, each text counts the searched ones and says that some are
+/// left, a result that is loaded whole included.
+#[gpui_kit::test]
+fn rows_not_searched_yet_are_not_counted_as_searched(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    let more = |cx: &mut TestAppContext| {
+        m.update(cx, |m, cx| {
+            arrive(m, "SELECT 9 AS id, 'ann' AS name, 'n' AS note");
+            cx.notify();
+        })
+    };
+    narrow(cx, &m, 0, 1, "ann");
+    more(cx);
+    let part = "2 of 3 loaded rows match, the rest is not searched";
+    assert_eq!(drawn(cx, &o), (Some(Role::Label), Some(part.into())));
+    show_record(cx, &o);
+    assert_eq!(matches(cx, &o).as_deref(), Some(part), "in the record view");
+    m.update(cx, |m, cx| m.search_new(cx));
+    cx.run_until_parked();
+    let whole = "3 of 4 loaded rows match".to_owned();
+    assert_eq!(drawn(cx, &o), (Some(Role::Status), Some(whole)));
+}
+
+#[gpui_kit::test]
+fn nothing_matching_so_far_says_how_many_rows_still_wait(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "zoe");
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 9 AS id, 'zoe' AS name, 'n' AS note");
+        cx.notify();
+    });
+    let none = "None of the 3 loaded rows match the column filters.";
+    assert_eq!(
+        empty(cx, &o),
+        Some(format!("{none} 1 loaded row is not searched yet."))
+    );
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 10 AS id, 'zoe' AS name, 'n' AS note");
+        m.apply(Event::StatementDone {
+            run_id: m.run_id(),
+            stmt: 0,
+            end: stopped(4),
+            elapsed: Duration::ZERO,
+        });
+        cx.notify();
+    });
+    assert_eq!(
+        empty(cx, &o),
+        Some(format!(
+            "{none} 2 loaded rows are not searched yet. More rows are not loaded."
+        ))
+    );
+    m.update(cx, |m, cx| m.search_new(cx));
+    cx.run_until_parked();
+    assert_eq!((shown(cx, &o), empty(cx, &o)), (2, None));
+}
+
+#[gpui_kit::test]
+fn a_filter_before_the_first_row_admits_that_nothing_was_searched(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT 1 AS a WHERE 0");
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 0, "5");
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 5 AS a UNION ALL SELECT 6");
+        cx.notify();
+    });
+    assert_eq!(
+        matches(cx, &o).as_deref(),
+        Some("0 of 0 loaded rows match, the rest is not searched")
+    );
+    assert_eq!(
+        empty(cx, &o).as_deref(),
+        Some("2 loaded rows are not searched yet.")
+    );
 }

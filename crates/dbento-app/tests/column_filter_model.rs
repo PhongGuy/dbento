@@ -1,6 +1,6 @@
 //! Column filters on a tab's results: where they apply, when they land, and what they hold back.
 use crate::support;
-use crate::support::loaded_filter::{QUERY, T, firsts, narrow, queried, rest};
+use crate::support::loaded_filter::{self, QUERY, T, firsts, narrow, queried, rest};
 use crate::support::{MANY, fixture, opened, ready, spec, wait_real};
 use dbento_app::results_pane::{auto_pause_compact, auto_pause_short, auto_pause_text};
 use dbento_app::runner::{Event, RunnerTuning, StatementEnd};
@@ -390,7 +390,7 @@ fn rows_that_pour_in_during_a_scan_are_scanned_too(cx: &mut TestAppContext) {
     let loaded = m.update(cx, |m, cx| {
         assert!(m.type_loaded(0, 0, "=5", cx));
         m.apply_loaded(0, cx);
-        // More than a landing tests on the main thread, before the scan gets a turn.
+        // All of it lands before the scan gets a turn, and nothing asks for its search.
         for batch in std::iter::repeat_n(&batches, 5).flatten() {
             m.apply(Event::Batch {
                 run_id: m.run_id(),
@@ -447,4 +447,32 @@ fn the_pause_says_why() {
     );
     assert_eq!(auto_pause_short(p), "auto-load paused");
     assert_eq!(auto_pause_compact(p), None, "an icon, as for a local sort");
+}
+
+#[gpui_kit::test]
+fn one_scan_at_a_time_searches_a_burst(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    let mark = |m: &TabModel| m.results()[0].store.filter_mark();
+    let before = m.read_with(cx, |m, _| mark(m));
+    m.update(cx, |m, cx| {
+        for id in 10..20 {
+            loaded_filter::arrive(m, &format!("SELECT {id} AS id, 'ann' AS name, 'n' AS note"));
+            m.search_new(cx);
+        }
+        let store = &m.results()[0].store;
+        assert_eq!(
+            (store.rows(), store.searched()),
+            (13, 3),
+            "none is tested here"
+        );
+        assert_eq!(store.shown(), 2);
+    });
+    cx.run_until_parked();
+    m.read_with(cx, |m, _| {
+        let store = &m.results()[0].store;
+        assert_eq!((store.searched(), store.shown()), (13, 12));
+        assert_eq!(mark(m), before);
+    });
 }

@@ -1,9 +1,9 @@
 //! Rows picked before a filter changed are not written, copied, shown or acted on after it.
-use crate::support::loaded_filter::{narrow, queried};
+use crate::support::filter::selection;
+use crate::support::loaded_filter::{self, narrow, queried};
 use crate::support::{self, Opened, click_id, label_of, present, wait_real};
 use crate::value_panel::{press, select};
 use dbento_app::results_pane::ResultsPane;
-use dbento_app::runner::Event;
 use dbento_app::tab_model::TabModel;
 use dbento_core::RelationRef;
 use gpui_kit::component::table::TableSelection;
@@ -210,15 +210,10 @@ fn save_value_over(
     std::fs::read_to_string(&out).ok()
 }
 
-/// Adds a row to the first result, as a stream still running does.
-fn arrive(m: &mut TabModel, sql: &str) {
-    for batch in support::batches(sql).1 {
-        m.apply(Event::Batch {
-            run_id: m.run_id(),
-            stmt: 0,
-            batch,
-        });
-    }
+/// Adds the rows of `sql` as a stream still running does, and asks for their search.
+fn arrive(m: &mut TabModel, sql: &str, cx: &mut Context<TabModel>) {
+    loaded_filter::arrive(m, sql);
+    m.search_new(cx);
 }
 
 /// The value panel reads the cell again once the file is chosen; by then another row may be there.
@@ -232,8 +227,8 @@ fn a_filter_changed_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn a_filter_and_sort_that_leave_the_row_there_keep_the_value(cx: &mut TestAppContext) {
-    let below = save_value_over(cx, |m, _| {
-        arrive(m, "SELECT 9 AS id, 'Hanna' AS name, 'n' AS note")
+    let below = save_value_over(cx, |m, cx| {
+        arrive(m, "SELECT 9 AS id, 'Hanna' AS name, 'n' AS note", cx)
     });
     assert_eq!(below.as_deref(), Some("Joanna"));
 }
@@ -248,8 +243,8 @@ fn a_sort_changed_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn a_row_that_arrives_above_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) {
-    let above = save_value_over(cx, |m, _| {
-        arrive(m, "SELECT 0 AS id, 'Hanna' AS name, 'n' AS note")
+    let above = save_value_over(cx, |m, cx| {
+        arrive(m, "SELECT 0 AS id, 'Hanna' AS name, 'n' AS note", cx)
     });
     assert_eq!(above, None);
 }
@@ -295,4 +290,44 @@ fn a_filter_changed_while_an_insert_names_its_columns_refuses_the_export(cx: &mu
     wait_real(cx, "the notice", |cx| present(cx, win, "notice"));
     assert_eq!(label_of(cx, win, "notice").as_deref(), Some(CHANGED));
     assert!(!out.exists(), "nothing is written");
+}
+
+/// What the tab holds as rows arrive: nothing of it is asked for by hand.
+#[gpui_kit::test]
+fn rows_that_arrive_in_order_keep_the_selection_and_the_menu(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    click_id(cx, o.win, "cell-1-1");
+    let picked = selection(cx, &o);
+    assert_ne!(picked, TableSelection::None);
+    cx.update_window(o.win, |_, w, cx| w.right_click("cell-1-1", cx))
+        .unwrap();
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 9 AS id, 'Hanna' AS name, 'n' AS note", cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(loaded_filter::firsts(cx, &m, 0), ["1", "3", "9"]);
+    assert_eq!(selection(cx, &o), picked, "the same row is still there");
+    assert!(present(cx, o.win, "grid-menu-copy-csv"), "the menu stays");
+}
+
+#[gpui_kit::test]
+fn an_export_goes_on_when_the_filter_searched_more_rows(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    click_id(cx, o.win, "result-export");
+    click_id(cx, o.win, "export-save");
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 9 AS id, 'Hanna' AS name, 'n' AS note", cx)
+    });
+    cx.run_until_parked();
+    let out = o.files.path().join("rows.csv");
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the notice", |cx| present(cx, o.win, "notice"));
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(written, "id,name,note\n1,ann,x\n3,Joanna,y\n9,Hanna,n\n");
 }
