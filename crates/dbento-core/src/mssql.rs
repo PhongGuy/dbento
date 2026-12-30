@@ -22,8 +22,8 @@ use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{CA_UNREAD, tls_error};
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits,
-    OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    CancelHandle, ConnectError, ConnectParams, ConnectReason, Driver, ExecuteError, ExtendError,
+    Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::ColumnInfo;
@@ -652,6 +652,15 @@ fn tiberius_config(
     Ok(config)
 }
 
+/// The cause a server error's number names.
+fn server_cause(code: u32) -> ConnectReason {
+    match code {
+        18456 => ConnectReason::LoginRefused,
+        4060 => ConnectReason::DatabaseNotOpened,
+        _ => ConnectReason::Other,
+    }
+}
+
 /// A failed login as a `ConnectError`: a refused certificate is `Tls` with the fix in Dbento's
 /// terms (tiberius's own advice names its API, so it is cut); a server error is
 /// `"<target>: <message> (<number>)"`; anything else names the target.
@@ -676,7 +685,12 @@ fn connect_error(host: &str, target: &str, e: &tiberius::error::Error) -> Connec
                 "{target}: the server redirects to {host}:{port}, and redirects are not followed"
             )
         }
-        Error::Server(t) => format!("{target}: {} ({})", t.message(), t.code()),
+        Error::Server(t) => {
+            return ConnectError::Open {
+                message: format!("{target}: {} ({})", t.message(), t.code()),
+                cause: server_cause(t.code()),
+            };
+        }
         other @ (Error::Io { .. }
         | Error::Protocol(_)
         | Error::Encoding(_)
@@ -686,7 +700,7 @@ fn connect_error(host: &str, target: &str, e: &tiberius::error::Error) -> Connec
         | Error::ParseInt(_)
         | Error::BulkInput(_)) => format!("{target}: {other}"),
     };
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 /// Whether server error `code` is a refused write: 3906 (a read-only database) always, and
@@ -848,6 +862,77 @@ mod tests {
     }
 
     #[test]
+    fn each_code_names_its_cause() {
+        for (code, cause) in [
+            (18456, ConnectReason::LoginRefused),
+            (4060, ConnectReason::DatabaseNotOpened),
+            (208, ConnectReason::Other),
+        ] {
+            assert_eq!(server_cause(code), cause, "{code}");
+        }
+    }
+
+    /// One TDS packet from the server that ends its message.
+    fn packet(body: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(body.len() + 8).unwrap().to_be_bytes();
+        let mut packet = vec![0x04, 0x01, length[0], length[1], 0, 0, 1, 0];
+        packet.extend_from_slice(body);
+        packet
+    }
+
+    /// The error of a login that a made-up server refuses with `number`.
+    async fn login_refused_with(number: u32) -> Error {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_util::compat::TokioAsyncWriteCompatExt as _;
+        let (near, mut far) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            // The pre-login answer: a version, and no encryption.
+            let hello = [0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF, 16, 0, 0, 0, 0, 0, 2];
+            let mut token = number.to_le_bytes().to_vec();
+            // State, class, a one-letter message, no server or procedure, line 1.
+            token.extend_from_slice(&[1, 14, 1, 0, b'x', 0, 0, 0, 1, 0, 0, 0]);
+            let mut refusal = vec![0xAA, u8::try_from(token.len()).unwrap(), 0];
+            refusal.append(&mut token);
+            refusal.extend_from_slice(&[0xFD, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for answer in [packet(&hello), packet(&refusal)] {
+                let mut last = false;
+                while !last {
+                    let mut head = [0; 8];
+                    far.read_exact(&mut head).await.unwrap();
+                    let length = usize::from(u16::from_be_bytes([head[2], head[3]]));
+                    let mut body = vec![0; length - head.len()];
+                    far.read_exact(&mut body).await.unwrap();
+                    last = head[1] & 1 == 1;
+                }
+                far.write_all(&answer).await.unwrap();
+            }
+        });
+        let mut config = Config::new();
+        config.encryption(EncryptionLevel::NotSupported);
+        config.authentication(AuthMethod::sql_server("u", "p"));
+        tiberius::Client::connect(config, near.compat_write())
+            .await
+            .map(drop)
+            .expect_err("the login is refused")
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_carries_the_cause_of_its_code() {
+        for (code, cause) in [
+            (18456, ConnectReason::LoginRefused),
+            (4060, ConnectReason::DatabaseNotOpened),
+            (208, ConnectReason::Other),
+        ] {
+            let e = connect_error("h", "t", &login_refused_with(code).await);
+            assert_eq!(
+                e.to_string(),
+                format!("cannot open the database: t: x ({code})")
+            );
+            assert_eq!(e.cause(), cause, "{code}");
+        }
+    }
+
+    #[test]
     fn a_tls_failure_ends_with_the_ways_out_shared_with_mysql() {
         let e = Error::Tls("UnknownIssuer. To connect anyway you can: skip it".into());
         match connect_error("h", "t", &e) {
@@ -929,7 +1014,7 @@ mod tests {
             port: 11000,
         };
         match connect_error("db.example.com", "app@db.example.com:1433", &e) {
-            ConnectError::Open { message } => assert!(
+            ConnectError::Open { message, .. } => assert!(
                 message.contains("gw.example.net:11000")
                     && message.contains("app@db.example.com:1433"),
                 "{message}"

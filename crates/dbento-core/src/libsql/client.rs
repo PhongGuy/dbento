@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::libsql::cursor::Cursor;
 use crate::postgres::rustls_config;
-use crate::session::refused;
+use crate::session::{ConnectReason, dial_cause};
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
 use crate::workspace::ConnectionConfig;
@@ -231,12 +231,9 @@ impl Client {
         token: Option<&Secret>,
         ca: Option<&CaPem>,
     ) -> Result<Client, ConnectError> {
-        let origin = conn
-            .url()
-            .and_then(Origin::of)
-            .ok_or_else(|| ConnectError::Open {
-                message: "the connection has no http, https or libsql `url`".to_owned(),
-            })?;
+        let origin = conn.url().and_then(Origin::of).ok_or_else(|| {
+            ConnectError::open("the connection has no http, https or libsql `url`")
+        })?;
         // `rustls_config` names `conn.host()`, which a libsql connection lacks: name the url's host.
         let tls = if origin.tls {
             let config = rustls_config(conn, ca, None).map_err(|mut e| {
@@ -531,7 +528,7 @@ impl Client {
             .await
             .map_err(|e| match e {
                 DialError::Io(e) => HttpError::Io {
-                    refused: refused(&e),
+                    refused: dial_cause(&e) == ConnectReason::NothingListens,
                     message: e.to_string(),
                 },
                 DialError::Route(e) => HttpError::Io {
@@ -607,7 +604,7 @@ fn hyper_error(e: &hyper::Error) -> HttpError {
         HttpError::Protocol(e.to_string())
     } else {
         HttpError::Io {
-            refused: refused(e),
+            refused: dial_cause(e) == ConnectReason::NothingListens,
             message: e.to_string(),
         }
     }

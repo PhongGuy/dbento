@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::because;
-use crate::session::{AiAccessError, ConnectError, HostKeyProblem, TlsSetting};
+use crate::session::{
+    AiAccessError, ConnectError, ConnectReason, HostKeyProblem, TlsSetting, io_cause,
+};
 use crate::{ConnectionConfig, HostKey, Workspace};
 
 const CANARY: &str = "hunter2";
@@ -57,7 +59,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::NotFound {
             path: format!("/w/md://u:{CANARY}@h").into(),
         },
-        ConnectError::Open { message: c() },
+        ConnectError::open(c()),
         ConnectError::Refused {
             address: format!("{}:5432", host()),
             message: c(),
@@ -95,6 +97,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::SshConnect {
             address: login(),
             message: c(),
+            cause: ConnectReason::Other,
         },
         auth(None, Vec::new()),
         ConnectError::SshUnsupported { message: c() },
@@ -120,6 +123,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::ProxyConnect {
             address: format!("{}:1", host()),
             message: c(),
+            cause: ConnectReason::Other,
         },
         ConnectError::ProxyAuth {
             address: format!("{}:1", host()),
@@ -271,7 +275,7 @@ fn each_withheld_text_reads_as_planned() {
     let c = || CANARY.to_owned();
     let cases = [
         (
-            ConnectError::Open { message: c() },
+            ConnectError::open(c()),
             "cannot open the database: could not connect. W",
         ),
         (
@@ -301,6 +305,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "b:22".into(),
                 message: c(),
+                cause: ConnectReason::Other,
             },
             "cannot reach the SSH server b:22: could not connect. W",
         ),
@@ -308,6 +313,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "o:hunter2@b:22".into(),
                 message: c(),
+                cause: ConnectReason::Other,
             },
             "cannot reach the SSH server (withheld):22: could not connect. W",
         ),
@@ -315,6 +321,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::ProxyConnect {
                 address: "[::1]:1".into(),
                 message: c(),
+                cause: ConnectReason::Other,
             },
             "cannot reach the database through the proxy [::1]:1: could not connect. W",
         ),
@@ -361,9 +368,7 @@ fn each_withheld_text_reads_as_planned() {
     );
     let sure = conn_with_database();
     assert_eq!(
-        ConnectError::Open { message: c() }
-            .withheld(&sure)
-            .to_string(),
+        ConnectError::open(c()).withheld(&sure).to_string(),
         "cannot open the database: could not connect. The error message is withheld, because `database` looks like it holds a login. Correct that field to see it."
     );
     assert_eq!(
@@ -418,4 +423,138 @@ fn a_reason_is_as_sure_as_its_field() {
         panic!("one field");
     };
     assert!(!field.is_sure() && because(field.key()).contains("may hold a password"));
+}
+
+/// Each error that carries a cause, with `cause` in it and a password in its text.
+fn with_cause(cause: ConnectReason) -> [ConnectError; 3] {
+    let message = || format!("said {CANARY}");
+    [
+        ConnectError::Open {
+            message: message(),
+            cause,
+        },
+        ConnectError::SshConnect {
+            address: "b:22".into(),
+            message: message(),
+            cause,
+        },
+        ConnectError::ProxyConnect {
+            address: "p:1".into(),
+            message: message(),
+            cause,
+        },
+    ]
+}
+
+#[test]
+fn an_error_without_a_cause_is_other() {
+    assert_eq!(ConnectReason::default(), ConnectReason::Other);
+    let e = ConnectError::open("words");
+    assert!(
+        matches!(&e, ConnectError::Open { message, cause: ConnectReason::Other } if message == "words"),
+        "{e:?}"
+    );
+}
+
+/// Each cause with what an error says for it, and what one about a proxy says.
+fn every_cause() -> [(ConnectReason, &'static str, &'static str); 9] {
+    const UNKNOWN: &str = "could not connect.";
+    let after = Duration::from_secs(10);
+    [
+        (ConnectReason::Other, UNKNOWN, UNKNOWN),
+        (
+            ConnectReason::TimedOut { after },
+            "the server did not answer within 10 s.",
+            "the proxy did not answer within 10 s.",
+        ),
+        (
+            ConnectReason::HostNotFound,
+            "the host name could not be looked up.",
+            "the proxy's host name could not be looked up.",
+        ),
+        (
+            ConnectReason::NothingListens,
+            "nothing accepts connections there.",
+            "nothing accepts connections at the proxy.",
+        ),
+        (
+            ConnectReason::LoginRefused,
+            "the server refused the login.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::NoDatabase,
+            "the database does not exist.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::DatabaseNotOpened,
+            "the server could not open the database: it may not exist, be offline, or be closed to this login.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::TooManyConnections,
+            "too many connections are open.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::SshSettings,
+            "the SSH settings could not be read.",
+            UNKNOWN,
+        ),
+    ]
+}
+
+#[test]
+fn each_cause_has_its_sentence() {
+    const W: &str = "The error message is withheld, because `user` may hold a password.";
+    for (cause, sentence, of_proxy) in every_cause() {
+        let shown = with_cause(cause).map(|e| e.withheld(&unsure()).to_string());
+        assert_eq!(
+            shown,
+            [
+                format!("cannot open the database: {sentence} {W}"),
+                format!("cannot reach the SSH server b:22: {sentence} {W}"),
+                format!("cannot reach the database through the proxy p:1: {of_proxy} {W}"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_unflagged_error_never_shows_its_cause() {
+    let other = with_cause(ConnectReason::Other);
+    for (e, other) in with_cause(ConnectReason::LoginRefused)
+        .into_iter()
+        .zip(other)
+    {
+        assert_eq!(e.withheld(&plain()).to_string(), other.to_string());
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_of_an_invalid_name_is_host_not_found() {
+    let e = tokio::net::TcpStream::connect(("dbento.invalid", 1))
+        .await
+        .expect_err("the name is reserved");
+    assert_eq!(io_cause(&e), ConnectReason::HostNotFound, "{e:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_windows_lookup_codes_are_host_not_found() {
+    for code in 11001..=11004 {
+        let e = std::io::Error::from_raw_os_error(code);
+        assert_eq!(io_cause(&e), ConnectReason::HostNotFound, "{code}");
+    }
+    let e = std::io::Error::from_raw_os_error(11005);
+    assert_eq!(io_cause(&e), ConnectReason::Other);
+}
+
+#[test]
+fn a_custom_io_error_is_other() {
+    let e = std::io::Error::other("failed to lookup address information: connection refused");
+    assert_eq!(io_cause(&e), ConnectReason::Other);
+    let e = std::io::Error::from_raw_os_error(i32::MAX);
+    assert_eq!(io_cause(&e), ConnectReason::Other, "an unknown OS code");
 }

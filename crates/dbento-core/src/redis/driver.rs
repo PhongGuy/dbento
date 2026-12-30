@@ -35,9 +35,9 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, 
 use crate::mysql::key_pem;
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, TlsSetting,
-    Writes,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, Driver, ExecuteError,
+    ExtendError, Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    TlsSetting, Writes, io_cause,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
@@ -563,16 +563,16 @@ impl Driver for RedisSession {
             "command",
         )
         .await?;
-        let table = CommandTable::from_value(&reply).map_err(|e| ConnectError::Open {
-            message: format!("{target}: {e}"),
-        })?;
+        let table = CommandTable::from_value(&reply)
+            .map_err(|e| ConnectError::open(format!("{target}: {e}")))?;
         // Every read-only connect asks the server's ACL afresh; a writable session never probes.
         let (enforcement, unprobeable) = if params.read_only {
             let found = within(&target, probe(&mut connection, &table))
                 .await?
                 .map_err(|e| match e {
-                    ConnectError::Open { message } => ConnectError::Open {
+                    ConnectError::Open { message, cause } => ConnectError::Open {
                         message: format!("{target}: {message}"),
+                        cause,
                     },
                     other @ (ConnectError::NotFound { .. }
                     | ConnectError::Tls { .. }
@@ -885,9 +885,7 @@ pub(crate) fn client(
         },
         _ => ConnectionAddr::Tcp(host, port),
     };
-    let invalid = |e: RedisError| ConnectError::Open {
-        message: format!("{}: {e}", conn.display_target()),
-    };
+    let invalid = |e: RedisError| ConnectError::open(format!("{}: {e}", conn.display_target()));
     let info = addr
         .into_connection_info()
         .map_err(invalid)?
@@ -936,6 +934,7 @@ async fn tunneled(
         .map_err(|e| match e {
             DialError::Io(e) => ConnectError::Open {
                 message: format!("{target}: {e}"),
+                cause: io_cause(&e),
             },
             DialError::Route(e) => e,
         })?;
@@ -961,8 +960,11 @@ async fn tunneled(
 /// The connection's DB index, 0 when it names none.
 fn db_index(conn: &ConnectionConfig) -> Result<u32, ConnectError> {
     let db = conn.database().unwrap_or("0");
-    db.parse::<u32>().map_err(|_| ConnectError::Open {
-        message: format!("{}: `{db}` is not a DB index", conn.display_target()),
+    db.parse::<u32>().map_err(|_| {
+        ConnectError::open(format!(
+            "{}: `{db}` is not a DB index",
+            conn.display_target()
+        ))
     })
 }
 
@@ -1105,6 +1107,9 @@ async fn within<T>(target: &str, f: impl Future<Output = T>) -> Result<T, Connec
                 "{target}: the server did not answer within {} s",
                 CONNECT_TIMEOUT.as_secs()
             ),
+            cause: ConnectReason::TimedOut {
+                after: CONNECT_TIMEOUT,
+            },
         })
 }
 
@@ -1117,28 +1122,38 @@ async fn handshake(
     grant: &str,
 ) -> Result<Value, ConnectError> {
     match within(target, conn.send_packed_command(cmd)).await? {
-        Ok(Value::ServerError(e)) if e.code() == "NOPERM" => Err(ConnectError::Open {
-            message: format!(
-                "{target}: the user may not run {}, which Dbento needs: grant it with +{grant}",
-                grant.to_uppercase()
-            ),
-        }),
+        Ok(Value::ServerError(e)) if e.code() == "NOPERM" => Err(ConnectError::open(format!(
+            "{target}: the user may not run {}, which Dbento needs: grant it with +{grant}",
+            grant.to_uppercase()
+        ))),
         Ok(Value::ServerError(e)) => Err(ConnectError::Open {
             message: format!("{target}: {} {}", e.code(), e.details().unwrap_or_default()),
+            cause: server_cause(Some(e.code())),
         }),
         Ok(value) => Ok(value),
         Err(e) => Err(open_error(target, e)),
     }
 }
 
+/// The cause an error reply's code names.
+fn server_cause(code: Option<&str>) -> ConnectReason {
+    match code {
+        Some("WRONGPASS" | "NOAUTH") => ConnectReason::LoginRefused,
+        _ => ConnectReason::Other,
+    }
+}
+
 // The server's own words never hold the password, so `detail` is safe to show.
 fn open_error(target: &str, e: RedisError) -> ConnectError {
-    if let Some(code @ ("WRONGPASS" | "NOAUTH")) = e.code() {
+    let cause = server_cause(e.code());
+    if cause == ConnectReason::LoginRefused {
         return ConnectError::Open {
             message: format!(
-                "{target}: the server refused the login ({code}): {}",
+                "{target}: the server refused the login ({}): {}",
+                e.code().unwrap_or_default(),
                 e.detail().unwrap_or_default()
             ),
+            cause,
         };
     }
     if e.kind() == ErrorKind::RESP3NotSupported {
@@ -1146,8 +1161,17 @@ fn open_error(target: &str, e: RedisError) -> ConnectError {
             reason: format!("{target}: {}", too_old("a version before 6.0")),
         };
     }
+    // redis-rs bounds its own connect too, by the same limit.
+    let cause = if e.is_timeout() {
+        ConnectReason::TimedOut {
+            after: CONNECT_TIMEOUT,
+        }
+    } else {
+        stored::<std::io::Error>(&e).map_or(ConnectReason::Other, io_cause)
+    };
     ConnectError::Open {
         message: format!("{target}: {e}"),
+        cause,
     }
 }
 
@@ -1162,15 +1186,19 @@ fn dial_error(conn: &ConnectionConfig, target: &str, e: RedisError) -> ConnectEr
     }
 }
 
-/// The rustls error behind `e`, stored directly (a config failure) or inside an `io::Error`
-/// (a handshake failure). `source()` alone hides both: it yields the `Arc` that holds them.
-pub(super) fn rustls_cause(e: &RedisError) -> Option<&rustls::Error> {
+/// The `T` that `e` keeps. `source()` alone hides it: it yields the `Arc` that holds it.
+fn stored<T: std::error::Error + 'static>(e: &RedisError) -> Option<&T> {
     type Stored = std::sync::Arc<dyn std::error::Error + Send + Sync>;
     let inner: &(dyn std::error::Error + 'static) =
         &**std::error::Error::source(e)?.downcast_ref::<Stored>()?;
-    inner.downcast_ref::<rustls::Error>().or_else(|| {
-        inner
-            .downcast_ref::<std::io::Error>()?
+    inner.downcast_ref::<T>()
+}
+
+/// The rustls error behind `e`, stored directly (a config failure) or inside an `io::Error`
+/// (a handshake failure).
+pub(super) fn rustls_cause(e: &RedisError) -> Option<&rustls::Error> {
+    stored::<rustls::Error>(e).or_else(|| {
+        stored::<std::io::Error>(e)?
             .get_ref()?
             .downcast_ref::<rustls::Error>()
     })

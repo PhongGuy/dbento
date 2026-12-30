@@ -48,7 +48,7 @@ impl ClientSettings {
         timeout: Option<Duration>,
         read_only: bool,
     ) -> Result<ClientSettings, ConnectError> {
-        let open = |message: String| ConnectError::Open { message };
+        let open = |message: String| ConnectError::open(message);
         let endpoint = match conn.endpoint() {
             Some(text) => Some(
                 endpoint_origin(text)

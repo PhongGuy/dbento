@@ -52,7 +52,7 @@ impl ClientSettings {
         conn: &ConnectionConfig,
         identity: AwsIdentity,
     ) -> Result<Self, ConnectError> {
-        let open = |message: String| ConnectError::Open { message };
+        let open = |message: String| ConnectError::open(message);
         let endpoint = match conn.endpoint() {
             Some(text) => Some(
                 endpoint_origin(text)

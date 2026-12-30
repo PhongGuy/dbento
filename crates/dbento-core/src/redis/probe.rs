@@ -25,9 +25,8 @@ pub(crate) async fn probe(
     conn: &mut MultiplexedConnection,
     table: &CommandTable,
 ) -> Result<Probe, ConnectError> {
-    let failed = |e: ::redis::RedisError| ConnectError::Open {
-        message: format!("the read-only probe failed: {e}"),
-    };
+    let failed =
+        |e: ::redis::RedisError| ConnectError::open(format!("the read-only probe failed: {e}"));
     // A refused MULTI would let every call run for real, so nothing else goes out without its OK.
     let multi = conn
         .send_packed_command(&::redis::cmd("MULTI"))
@@ -64,9 +63,9 @@ pub(crate) async fn probe(
     match replies.pop() {
         Some(Value::Okay) => {}
         other => {
-            return Err(ConnectError::Open {
-                message: format!("the read-only probe's DISCARD answered {other:?}"),
-            });
+            return Err(ConnectError::open(format!(
+                "the read-only probe's DISCARD answered {other:?}"
+            )));
         }
     }
     let mut probe = verdict(table, &calls, &replies);

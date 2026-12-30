@@ -245,11 +245,11 @@ mod split;
 mod surreal;
 mod unconfirmed;
 pub use session::{
-    AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
-    Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate, Outcome, Pending,
-    PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement, ResultStream, Script,
-    ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded, WriteFate, Writes,
-    connect, read_only_residual,
+    AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ConnectReason, ExecuteError,
+    ExtendError, Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate,
+    Outcome, Pending, PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement,
+    ResultStream, Script, ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded,
+    WriteFate, Writes, connect, read_only_residual,
 };
 
 pub mod snippet;

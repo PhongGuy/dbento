@@ -254,7 +254,7 @@ async fn a_set_left_with_only_a_socket_member_says_it_cannot_cross_ssh() {
     let proxy = Route::Proxy("proxy:3128".to_owned());
     let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &proxy, e);
     assert!(
-        matches!(&mapped, ConnectError::ProxyConnect { address, message }
+        matches!(&mapped, ConnectError::ProxyConnect { address, message, .. }
             if address == "proxy:3128"
                 && message.contains("advertised a local socket")
                 && message.contains("the proxy reaches TCP members only")
@@ -280,7 +280,7 @@ async fn a_set_left_with_only_an_advertised_socket_says_it_was_not_dialled() {
     assert_eq!(accepts.load(Ordering::SeqCst), 0, "the socket was dialled");
     let mapped = connect_error(&mongo_conn(), None, &Route::Direct, e);
     assert!(
-        matches!(&mapped, ConnectError::Open { message }
+        matches!(&mapped, ConnectError::Open { message, .. }
             if message.contains("advertised a local socket")
                 && message.contains("does not name")
                 && !message.contains("dbento-p4")),
@@ -372,7 +372,7 @@ async fn a_named_socket_is_never_dialled_through_the_proxy() {
     );
     let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e);
     assert!(
-        matches!(&mapped, ConnectError::Open { message }
+        matches!(&mapped, ConnectError::Open { message, .. }
             if message.contains("non-TCP address") && !message.contains("dbento-p5")),
         "{mapped:?}"
     );

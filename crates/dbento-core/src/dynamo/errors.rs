@@ -7,7 +7,7 @@ use super::ops::DynamoOp;
 use super::statement::Kind;
 use crate::aws::seeded::refresh_failure;
 use crate::aws::tunnel::{TunnelDown, TunnelRefused, in_chain};
-use crate::session::{ConnectError, ExecuteError};
+use crate::session::{ConnectError, ConnectReason, ExecuteError};
 
 /// The hint on every throttling error.
 pub(crate) const THROTTLED_HINT: &str = "the table's capacity is exhausted; retry later";
@@ -323,7 +323,9 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let message = match classify(error) {
-        Failure::TunnelDown { message, .. } => return Some(ConnectError::SshTunnel { message }),
+        Failure::TunnelDown { message, .. } => {
+            return Some(ConnectError::SshTunnel { message });
+        }
         Failure::TunnelRefused(e) if is_proxy(&e) => return Some(e),
         Failure::TunnelRefused(e) => {
             return Some(ConnectError::SshTunnel {
@@ -332,7 +334,10 @@ where
         }
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
         Failure::Service { code, message, .. } if AUTH.contains(&code.as_str()) => {
-            format!("{target}: {code}: {message}; {auth_hint}")
+            return Some(ConnectError::Open {
+                message: format!("{target}: {code}: {message}; {auth_hint}"),
+                cause: ConnectReason::LoginRefused,
+            });
         }
         Failure::Credentials { message, hint } => match hint {
             Some(hint) => format!("{target}: {message}; {hint}"),
@@ -348,7 +353,7 @@ where
         Failure::Refused(op) => format!("{target}: {} was refused", op.name()),
         Failure::Unbuilt(cause) | Failure::Other(cause) => format!("{target}: {cause}"),
     };
-    Some(ConnectError::Open { message })
+    Some(ConnectError::open(message))
 }
 
 #[cfg(test)]

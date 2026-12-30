@@ -53,9 +53,9 @@ use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
-    ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting, TruncatedBy,
-    Writes, earlier_failed, refused,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver,
+    ExecuteError, ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting,
+    TruncatedBy, Writes, dial_cause, earlier_failed, io_cause,
 };
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -136,12 +136,23 @@ fn pg_config(
     config
 }
 
+/// The cause a server error's SQLSTATE names.
+fn server_cause(code: &tokio_postgres::error::SqlState) -> ConnectReason {
+    match code.code() {
+        "28P01" | "28000" => ConnectReason::LoginRefused,
+        "3D000" => ConnectReason::NoDatabase,
+        "53300" => ConnectReason::TooManyConnections,
+        _ => ConnectReason::Other,
+    }
+}
+
 /// The server's message for a server error; a TLS failure as `Tls`; else the target plus the
 /// error and its sources.
 fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectError {
     if let Some(db) = e.as_db_error() {
         return ConnectError::Open {
             message: db.message().to_owned(),
+            cause: server_cause(db.code()),
         };
     }
     let mut chain = String::new();
@@ -173,7 +184,8 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         message.push_str(": ");
         message.push_str(&chain);
     }
-    if refused(&e) {
+    let cause = dial_cause(&e);
+    if cause == ConnectReason::NothingListens {
         let address = format!(
             "{}:{}",
             conn.host().unwrap_or_default(),
@@ -181,7 +193,7 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         );
         return ConnectError::Refused { address, message };
     }
-    ConnectError::Open { message }
+    ConnectError::Open { message, cause }
 }
 
 /// The connect did not finish within `CONNECT_TIMEOUT`, naming the host and port.
@@ -194,6 +206,9 @@ fn timed_out(conn: &ConnectionConfig) -> ConnectError {
             conn.display_target(),
             CONNECT_TIMEOUT.as_secs()
         ),
+        cause: ConnectReason::TimedOut {
+            after: CONNECT_TIMEOUT,
+        },
     }
 }
 
@@ -2070,6 +2085,7 @@ impl Driver for PgDriver {
                     message:
                         "the connection has no database host for the proxy to reach; set `host`"
                             .to_owned(),
+                    cause: ConnectReason::Other,
                 })?;
                 let port = conn.port().unwrap_or(5432);
                 let target = CancelTarget::Proxy {
@@ -2113,6 +2129,7 @@ impl Driver for PgDriver {
                         .map_err(|e| match e {
                             DialError::Io(e) => ConnectError::Open {
                                 message: format!("{host}:{port}: {e}"),
+                                cause: io_cause(&e),
                             },
                             DialError::Route(e) => e,
                         })?;
@@ -3789,6 +3806,23 @@ mod unread_tests;
 mod tests {
     use super::*;
     use tokio_postgres::types::Kind;
+
+    #[test]
+    fn each_code_names_its_cause() {
+        for (code, cause) in [
+            ("28P01", ConnectReason::LoginRefused),
+            ("28000", ConnectReason::LoginRefused),
+            ("3D000", ConnectReason::NoDatabase),
+            ("53300", ConnectReason::TooManyConnections),
+            ("57P03", ConnectReason::Other),
+        ] {
+            assert_eq!(
+                server_cause(&tokio_postgres::error::SqlState::from_code(code)),
+                cause,
+                "{code}"
+            );
+        }
+    }
 
     /// A connection whose peer never answers, but ends as `end` says.
     struct Ending(Option<io::ErrorKind>);

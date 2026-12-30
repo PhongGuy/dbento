@@ -126,7 +126,9 @@ async fn ssh_g_failures_read_as_ssh_connect_errors() {
     ] {
         let w = ws(&format!("host = \"{alias}\"\n"));
         match probe_host_key(&w, w.declared("c").unwrap(), &env, &SshSecrets::default()).await {
-            Err(ConnectError::SshConnect { address, message }) => {
+            Err(ConnectError::SshConnect {
+                address, message, ..
+            }) => {
                 assert_eq!(address, alias, "{why}: the ssh host is the address");
                 assert!(message.contains(alias), "{why}: {message}");
             }
