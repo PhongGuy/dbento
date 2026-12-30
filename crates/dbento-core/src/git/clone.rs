@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use super::commit::ALWAYS_LOCAL;
+use super::commit::{ALWAYS_LOCAL, local, rev};
 use super::lock::git_dir;
+use super::private::team_ref;
+use super::rules::GITIGNORE;
 use super::{GitError, GitOptions, SyncError, commit_pending, run};
 use crate::team::{Binding, Role};
 
@@ -83,15 +85,32 @@ pub fn clone(url: &str, binding: &Binding, opts: &GitOptions) -> Result<(), Clon
     set_up(binding, opts)
 }
 
-/// Write and commit the join .gitignore when `binding.dir` has none; also finishes a clone
-/// whose setup failed earlier. A read member gets the patterns in the repository's own
+/// Whether the branch here or the team's as last fetched has a `.gitignore`. One that is only missing
+/// on disk is the user's to bring back, and one that the team added comes with the next pull.
+fn is_in_git(binding: &Binding, opts: &GitOptions) -> Result<bool, SyncError> {
+    let dir = binding.dir.as_path();
+    for tip in ["HEAD", &team_ref(binding)] {
+        if let Some(tip) = rev(dir, tip, opts)? {
+            let list = ["ls-tree", "--name-only", &tip, "--", GITIGNORE];
+            if !local(&list, dir, opts)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Write and commit the join .gitignore when neither `binding.dir` nor git has one; also finishes a
+/// clone whose setup failed earlier. A read member gets the patterns in the repository's own
 /// exclude file instead, since a local commit it can never push would stop it following.
 pub(crate) fn set_up(binding: &Binding, opts: &GitOptions) -> Result<(), CloneError> {
     let dest = binding.dir.as_path();
     match binding.role {
         Role::Read => exclude_locally(dest, opts),
         Role::Write => {
-            if dest.join(".gitignore").symlink_metadata().is_err() {
+            if dest.join(".gitignore").symlink_metadata().is_err()
+                && !is_in_git(binding, opts).map_err(CloneError::Setup)?
+            {
                 fs::write(dest.join(".gitignore"), join_gitignore())?;
                 match commit_pending(binding, "Add .gitignore", opts) {
                     // A folder left by an earlier join may lack files. Once it is bound, its first
