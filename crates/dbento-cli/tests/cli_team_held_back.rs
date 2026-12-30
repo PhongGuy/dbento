@@ -275,8 +275,9 @@ async fn unsent() -> (Env, std::path::PathBuf, String) {
     std::fs::rename(&e.bare, &away).unwrap();
     let (code, stdout, stderr) = e.sync_with(&["--share", &share]).await;
     assert_eq!(code, 1, "{stderr}");
-    assert_eq!(stdout, on_its_way(&e));
-    assert!(e.status().await.ends_with(&on_its_way(&e)));
+    assert_eq!(stdout, on_its_way(&e), "after the sync");
+    let status = e.status().await;
+    assert!(status.ends_with(&on_its_way(&e)), "{status}");
     (e, away, share)
 }
 
