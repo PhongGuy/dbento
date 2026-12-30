@@ -5,12 +5,13 @@ use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::rename_secret::not_moved_text;
 use dbento_app::rename_secret::{
-    Held, RenameKeys, adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, probe,
-    rename_keys, stays_line, still_renamed,
+    Held, Probe, Probed, RenameKeys, adopt_held, bind_rename_keys, env_lines, env_notice,
+    left_behind_text, move_ask, probe, probe_all, rename_keys, stays_line, still_renamed,
+    withheld_keys,
 };
 use dbento_core::{
-    Edit, MemoryStore, Secret, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, secret_renames,
+    Edit, MemoryStore, RenameMatch, Secret, SecretError, SecretKey, SecretRename, SecretStore,
+    SshHome, Workspace, closed_renames, secret_renames,
 };
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -845,8 +846,8 @@ fn closed_another_host_moves_nothing(cx: &mut TestAppContext) {
     assert!(a.holds(&a.password("nopg")) && !a.holds(&a.password("pg2")));
 }
 
-/// Leaves this workspace, sets its stored snapshot to `seen`, renames nopg to pg2 and zw to
-/// zw2 exactly, and starts the app again on it; answers the new window and the workspace
+/// Leaves this workspace, sets its stored snapshot to `seen`, rewrites dbento.toml as `lite` then
+/// `body`, and starts the app again on it; answers the new window and the workspace
 /// the first window moved to, which must outlive the test. The first window stays open but
 /// quiescent: `away` waited for its last state write, and nothing after it changes its state,
 /// so no queued change can replay over the edited snapshot.
@@ -854,12 +855,17 @@ fn restarted_with(
     cx: &mut TestAppContext,
     a: &App,
     seen: Option<&str>,
+    body: &str,
 ) -> (AnyWindowHandle, support::Fx) {
     let other = a.away(cx);
     a.put_seen_on_disk(seen);
-    let body = format!("{LITE}{}{}", pg("pg2", "x", "x", ""), zw("zw2"));
-    std::fs::write(a.dir.join("dbento.toml"), body).unwrap();
+    std::fs::write(a.dir.join("dbento.toml"), format!("{LITE}{body}")).unwrap();
     (a.restart(cx), other)
+}
+
+/// nopg renamed to pg2 and zw to zw2, nothing else changed.
+fn both_renamed() -> String {
+    format!("{}{}", pg("pg2", "x", "x", ""), zw("zw2"))
 }
 
 fn nothing_moved_and_snapshot_rewritten(cx: &mut TestAppContext, a: &App, win: AnyWindowHandle) {
@@ -882,7 +888,7 @@ fn nothing_moved_and_snapshot_rewritten(cx: &mut TestAppContext, a: &App, win: A
 fn closed_without_a_snapshot_nothing_moves_and_one_is_written(cx: &mut TestAppContext) {
     let a = app(cx, &with_zw(&pg("nopg", "x", "x", "")), memory(), no_env());
     a.save(&a.password("nopg"));
-    let (win, _other) = restarted_with(cx, &a, None);
+    let (win, _other) = restarted_with(cx, &a, None, &both_renamed());
     nothing_moved_and_snapshot_rewritten(cx, &a, win);
 }
 
@@ -890,7 +896,7 @@ fn closed_without_a_snapshot_nothing_moves_and_one_is_written(cx: &mut TestAppCo
 fn closed_a_corrupt_snapshot_moves_nothing_and_is_rewritten(cx: &mut TestAppContext) {
     let a = app(cx, &with_zw(&pg("nopg", "x", "x", "")), memory(), no_env());
     a.save(&a.password("nopg"));
-    let (win, _other) = restarted_with(cx, &a, Some(BROKEN));
+    let (win, _other) = restarted_with(cx, &a, Some(BROKEN), &both_renamed());
     nothing_moved_and_snapshot_rewritten(cx, &a, win);
 }
 
@@ -1465,4 +1471,845 @@ fn a_failed_move_over_an_unreadable_tls_ca_names_the_file_not_a_retype() {
             "{text}"
         );
     }
+}
+
+/// The logins `full` types into its four user fields.
+struct Users {
+    db: &'static str,
+    ssh: &'static str,
+    hop: &'static str,
+    ai: &'static str,
+}
+
+/// Four users with a `:`, each its own.
+const COLON: Users = Users {
+    db: "u:1",
+    ssh: "s:2",
+    hop: "h:3",
+    ai: "b:4",
+};
+/// The same fields as the state file keeps them.
+const MASKED: Users = Users {
+    db: "(withheld)",
+    ssh: "(withheld)",
+    hop: "(withheld)",
+    ai: "(withheld)",
+};
+
+/// Postgres `name` reading `db` through an SSH server, two jump hosts and a proxy, with `extra`
+/// lines of its own.
+fn tunnelled(name: &str, users: &Users, db: &str, extra: &str) -> String {
+    format!(
+        "{}[connections.{name}.ssh]\nhost = \"jump\"\nuser = \"{}\"\njump = [\"{}@bastion\", \"ops@inner\"]\n{}",
+        pg(name, users.db, db, extra),
+        users.ssh,
+        users.hop,
+        proxied(name),
+    )
+}
+
+/// The AI login of `name`, which no connection with a client key may have.
+fn ai(name: &str, users: &Users) -> String {
+    format!("[connections.{name}.ai]\nuser = \"{}\"\n", users.ai)
+}
+
+/// Every slot but the client key's passphrase.
+fn full(name: &str, users: &Users) -> String {
+    format!("{}{}", tunnelled(name, users, "d", ""), ai(name, users))
+}
+
+/// The proxy table of `name`, the same login for every connection.
+fn proxied(name: &str) -> String {
+    format!(
+        "[connections.{name}.proxy]\ntype = \"socks5\"\nhost = \"p\"\nport = 1080\nuser = \"alice\"\n"
+    )
+}
+
+/// The pairs found between the stored list of `old` and `new`, with the keys the shell gives them.
+fn stored(old: &Workspace, new: &Workspace, home: &SshHome) -> Vec<(SecretRename, RenameKeys)> {
+    let closed = closed_renames(old.source_text(), new).unwrap();
+    closed
+        .renames
+        .into_iter()
+        .map(|r| {
+            assert!(matches!(r.matched, RenameMatch::Withheld { .. }), "{r:?}");
+            let keys = withheld_keys(new, &r, Some(home));
+            (r, keys)
+        })
+        .collect()
+}
+
+fn save(store: &MemoryStore, key: &SecretKey) {
+    store.set(key, &Secret::new(SECRET)).unwrap();
+}
+
+/// The (from, to) names of what `probe_all` kept.
+fn kept(probed: &[Probed]) -> Vec<(&str, &str)> {
+    let names = probed
+        .iter()
+        .map(|p| (p.rename.from.as_str(), p.rename.to.as_str()));
+    names.collect()
+}
+
+#[test]
+fn withheld_keys_equal_todays_keys_in_every_slot() {
+    let (_d, home) = temp_home();
+    let keyed = |name: &str| tunnelled(name, &COLON, "d", KEY);
+    for (a, b, client_key) in [
+        (full("a", &COLON), full("b", &COLON), false),
+        (keyed("a"), keyed("b"), true),
+    ] {
+        let (old, new) = (at_w(&a), at_w(&b));
+        let today = rename_keys(&old, &new, &secret_renames(&old, &new)[0], Some(&home));
+        let slots = [
+            &today.password,
+            &today.ssh_password,
+            &today.ssh_passphrase,
+            &today.proxy_password,
+        ];
+        assert!(slots.iter().all(|s| s.is_some()), "{today:?}");
+        assert_eq!(today.passphrase.is_some(), client_key);
+        assert_eq!(today.ai_password.is_some(), !client_key);
+        assert_eq!(today.ssh_jump.len(), 4, "two hops, two secrets each");
+        let pairs = stored(&old, &new, &home);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].1, today);
+    }
+}
+
+#[test]
+fn withheld_keys_bind_to_the_same_ca() {
+    let (_d, home) = temp_home();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+    let open = |name: &str| {
+        let body = pg(name, "u:1", "d", "tls_ca = \"ca.pem\"\n");
+        Workspace::from_text(
+            dir.path().to_path_buf(),
+            &dir.path().join("dbento.toml"),
+            &format!("{LITE}{body}"),
+        )
+        .unwrap()
+    };
+    let (old, new) = (open("a"), open("b"));
+    let today = rename_keys(&old, &new, &secret_renames(&old, &new)[0], None);
+    let today = bind_rename_keys(today).unwrap();
+    let store = MemoryStore::new();
+    save(&store, &today.password.as_ref().unwrap().0);
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
+    assert_eq!(probed[0].keys, today);
+    assert!(probed[0].held.as_ref().unwrap().silent.password);
+}
+
+#[test]
+fn two_look_alikes_are_told_apart_by_the_keychain() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            pg(a, "alice:x", "d", ""),
+            pg(b, "bob:y", "d", "")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("d", "c"));
+    let store = MemoryStore::new();
+    save(&store, &old.secret_target("a").unwrap());
+    save(&store, &old.secret_target("b").unwrap());
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
+    assert_eq!(kept(&probed), [("a", "d"), ("b", "c")]);
+    for p in &probed {
+        let held = p.held.as_ref().unwrap();
+        assert!(held.silent.password && !held.ask.movable(), "{held:?}");
+    }
+    // With one password saved, only that one's pair is known.
+    store.delete(&old.secret_target("b").unwrap()).unwrap();
+    let probed = probe_all(&store, stored(&old, &new, &home)).moves;
+    assert_eq!(kept(&probed), [("a", "d")]);
+}
+
+#[test]
+fn equal_pins_move_neither() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            pg(a, "alice:x", "d", ""),
+            pg(b, "alice:x", "d", "")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("c", "d"));
+    let store = MemoryStore::new();
+    save(&store, &old.secret_target("a").unwrap());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty(),
+        "two new names have the held key"
+    );
+    let one = at_w(&pg("c", "alice:x", "d", ""));
+    assert_eq!(
+        kept(&probe_all(&store, stored(&old, &one, &home)).moves),
+        [("a", "c")]
+    );
+    save(&store, &old.secret_target("b").unwrap());
+    assert!(
+        probe_all(&store, stored(&old, &one, &home))
+            .moves
+            .is_empty(),
+        "two old names hold it"
+    );
+}
+
+/// A setting that holds a login, which no secret is pinned to.
+const FLAGGED: &str = "settings = { application_name = \"password=p\" }\n";
+
+#[test]
+fn a_shared_proxy_password_proves_nothing() {
+    let (_d, home) = temp_home();
+    let one = |name: &str| format!("{}{}", pg(name, "u", "d", FLAGGED), proxied(name));
+    let (old, new) = (at_w(&format!("{}{}", one("a"), one("b"))), at_w(&one("c")));
+    let store = MemoryStore::new();
+    save(&store, &old.proxy_password_target("a").unwrap());
+    assert_eq!(
+        kept(&probe_all(&store, stored(&old, &new, &home)).moves),
+        [("a", "c")],
+        "held once, it tells"
+    );
+    save(&store, &old.proxy_password_target("b").unwrap());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_shared_proxy_password_is_no_proof_of_a_withheld_login() {
+    let (_d, home) = temp_home();
+    let one = |name: &str, user: &str| format!("{}{}", pg(name, user, "d", ""), proxied(name));
+    let old = at_w(&format!("{}{}", one("a", "alice:x"), one("b", "bob:y")));
+    let new = at_w(&one("c", "bob:y"));
+    let store = MemoryStore::new();
+    save(&store, &old.proxy_password_target("a").unwrap());
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
+}
+
+#[test]
+fn one_old_name_proven_for_two_new_ones_moves_nothing() {
+    let (_d, home) = temp_home();
+    let old = at_w(&pg("a", "alice:x", "d", ""));
+    let new = at_w(&format!(
+        "{}{}",
+        pg("c", "alice:x", "d", ""),
+        pg("d", "bob:y", "d", "")
+    ));
+    let store = MemoryStore::new();
+    for name in ["c", "d"] {
+        save(&store, &new.secret_target(name).unwrap().renamed("a"));
+    }
+    assert!(
+        probe_all(&store, stored(&old, &new, &home))
+            .moves
+            .is_empty()
+    );
+}
+
+/// Counts the reads of each key, which all fail with `fails` when that is set.
+struct Counting {
+    inner: MemoryStore,
+    fails: Option<SecretError>,
+    reads: std::sync::Mutex<Vec<SecretKey>>,
+}
+impl SecretStore for Counting {
+    fn get(&self, k: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.reads.lock().unwrap().push(k.clone());
+        match &self.fails {
+            Some(e) => Err(e.clone()),
+            None => self.inner.get(k),
+        }
+    }
+    fn set(&self, k: &SecretKey, s: &Secret) -> Result<(), SecretError> {
+        self.inner.set(k, s)
+    }
+    fn delete(&self, k: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(k)
+    }
+}
+
+/// `name` for `user` on `db` through the bastion that every such connection shares.
+fn bastioned(name: &str, user: &str, db: &str) -> String {
+    format!(
+        "{}[connections.{name}.ssh]\nhost = \"jump\"\nuser = \"ops\"\n",
+        pg(name, user, db, "")
+    )
+}
+
+#[test]
+fn a_check_reads_each_key_once() {
+    let (_d, home) = temp_home();
+    let four = |names: [&str; 4]| {
+        let one = |(i, name): (usize, &&str)| bastioned(name, &format!("u{i}:p"), "d");
+        at_w(&names.iter().enumerate().map(one).collect::<String>())
+    };
+    let (old, new) = (four(["a", "b", "c", "d"]), four(["e", "f", "g", "h"]));
+    for fails in [None, Some(locked())] {
+        let store = Counting {
+            inner: MemoryStore::new(),
+            fails,
+            reads: std::sync::Mutex::default(),
+        };
+        save(&store.inner, &old.secret_target("a").unwrap());
+        probe_all(&store, stored(&old, &new, &home));
+        let reads = store.reads.into_inner().unwrap();
+        assert!(!reads.is_empty());
+        for (i, key) in reads.iter().enumerate() {
+            assert!(!reads[..i].contains(key), "{key:?} was read again");
+        }
+    }
+}
+
+#[test]
+fn look_alikes_that_stay_behind_are_named() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d1"),
+            bastioned(b, "bob:y", "d2")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("c", "e"));
+    let ssh = |name: &str| old.ssh_password_target(name, "ops@jump:22").unwrap();
+    let left = |store: &MemoryStore| probe_all(store, stored(&old, &new, &home)).left;
+    let store = MemoryStore::new();
+    assert!(left(&store).is_empty(), "nothing is saved");
+    save(&store, &ssh("a"));
+    save(&store, &ssh("b"));
+    assert_eq!(left(&store), ["a", "b"]);
+    // One known pair leaves the other name's connection as the only one still in doubt.
+    save(&store, &old.secret_target("a").unwrap());
+    assert_eq!(left(&store), ["b"]);
+    save(&store, &old.secret_target("b").unwrap());
+    assert!(left(&store).is_empty(), "both are known");
+}
+
+#[test]
+fn an_old_name_whose_only_candidate_went_to_another_is_not_named() {
+    let (_d, home) = temp_home();
+    let old = at_w(&format!(
+        "{}{}",
+        bastioned("a", "alice:x", "d"),
+        bastioned("b", "bob:y", "d")
+    ));
+    let new = at_w(&bastioned("c", "alice:x", "d"));
+    let store = MemoryStore::new();
+    save(&store, &old.secret_target("a").unwrap());
+    save(
+        &store,
+        &old.ssh_password_target("b", "ops@jump:22").unwrap(),
+    );
+    let all = probe_all(&store, stored(&old, &new, &home));
+    assert_eq!(kept(&all.moves), [("a", "c")]);
+    assert!(all.left.is_empty(), "{:?}", all.left);
+}
+
+#[test]
+fn look_alikes_that_cannot_be_read_are_named_with_the_reason() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d"),
+            bastioned(b, "bob:y", "d")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("c", "e"));
+    let said = |fails: SecretError| {
+        let store = Broken {
+            inner: MemoryStore::new(),
+            get: Some(fails),
+            set_fails: false,
+        };
+        let all = probe_all(&store, stored(&old, &new, &home));
+        assert!(all.moves.is_empty() && all.left.is_empty(), "{all:?}");
+        left_behind_text(&all.left, all.unchecked.as_ref(), &[])
+    };
+    assert_eq!(
+        said(locked()).unwrap(),
+        format!(
+            "Dbento couldn't check the secrets saved for a and b: {}. If there were any, save them again for the new connections in Edit connection.",
+            locked()
+        )
+    );
+    assert_eq!(said(unavailable()), None, "no keychain is no error");
+    let ca = SecretError::TlsCaUnreadable {
+        connection: "c".into(),
+        path: "/w/ca.pem".into(),
+        reason: "gone".into(),
+    };
+    assert!(
+        said(ca)
+            .unwrap()
+            .contains("gone. Make the tls_ca file readable first. If")
+    );
+}
+
+#[test]
+fn the_left_behind_notice_names_at_most_ten() {
+    let names = |n: usize| (0..n).map(|i| format!("c{i:02}")).collect::<Vec<_>>();
+    assert_eq!(left_behind_text(&[], None, &[]), None);
+    assert_eq!(
+        left_behind_text(&["a".into(), "b".into()], None, &[]).unwrap(),
+        "Secrets saved for a and b stay under the old names: with their logins withheld, the old and new connections look alike, so Dbento can't tell which is which. Save the passwords again for the new connections in Edit connection."
+    );
+    let crowded = left_behind_text(&[], None, &names(12)).unwrap();
+    assert!(
+        crowded.starts_with("Dbento didn't look for secrets saved for c00, ")
+            && crowded.contains("c09 and 2 more: too many connections look alike."),
+        "{crowded}"
+    );
+    let both = left_behind_text(&["a".into()], None, &names(1)).unwrap();
+    assert!(
+        both.contains("for a stay") && both.contains("for c00:"),
+        "{both}"
+    );
+}
+
+/// What `probe_all` finds for `a` renamed to `b`, with the slots `saved` picks held under `a`.
+fn split(
+    old: &str,
+    new: &str,
+    saved: impl Fn(&RenameKeys) -> Vec<&Option<(SecretKey, SecretKey)>>,
+) -> Probe {
+    let (_d, home) = temp_home();
+    let pairs = stored(&at_w(old), &at_w(new), &home);
+    let store = MemoryStore::new();
+    for slot in saved(&pairs[0].1) {
+        save(&store, &slot.as_ref().expect("the slot has a key").0);
+    }
+    let mut probed = probe_all(&store, pairs).moves;
+    assert_eq!(probed.len(), 1, "one rename");
+    probed.remove(0).held.unwrap()
+}
+
+#[test]
+fn each_proof_counts_only_for_its_own_passphrase() {
+    let colon = |name: &str| tunnelled(name, &COLON, "d", KEY);
+    // Only the settings are withheld here, so the account is known to be the same.
+    let known = Users {
+        db: "u",
+        ssh: "s",
+        hop: "h",
+        ai: "b",
+    };
+    let plain = |name: &str| tunnelled(name, &known, "d", &format!("{KEY}{FLAGGED}"));
+    let with_ai = |name: &str| {
+        format!(
+            "{}{}",
+            tunnelled(name, &known, "d", FLAGGED),
+            ai(name, &known)
+        )
+    };
+    let none = Held::default();
+
+    let all = split(&colon("a"), &colon("b"), |k| {
+        vec![
+            &k.password,
+            &k.passphrase,
+            &k.ssh_password,
+            &k.ssh_passphrase,
+            &k.proxy_password,
+        ]
+    });
+    assert_eq!((all.silent, all.ask), (all.found, none), "all is proven");
+
+    let changed = split(&colon("a"), &tunnelled("b", &COLON, "e", KEY), |k| {
+        vec![&k.password, &k.ssh_password]
+    });
+    assert_eq!(
+        (changed.silent, changed.ask),
+        (none, changed.found),
+        "a visible change asks"
+    );
+
+    let unproven = split(&colon("a"), &colon("b"), |k| {
+        vec![&k.ssh_password, &k.ssh_passphrase, &k.proxy_password]
+    });
+    assert_eq!(
+        (unproven.silent, unproven.ask),
+        (none, unproven.found),
+        "nothing shows that it is the same account"
+    );
+
+    let logins = split(&with_ai("a"), &with_ai("b"), |k| {
+        vec![&k.ssh_password, &k.proxy_password, &k.ai_password]
+    });
+    assert_eq!((logins.silent, logins.ask), (logins.found, none));
+
+    let phrases = Held {
+        passphrase: true,
+        ssh_passphrase: true,
+        ..none
+    };
+    let alone = split(&plain("a"), &plain("b"), |k| {
+        vec![&k.passphrase, &k.ssh_passphrase, &k.proxy_password]
+    });
+    assert_eq!(alone.ask, phrases, "a proxy password proves neither");
+    assert!(alone.silent.proxy_password, "but moves itself");
+
+    let by_password = split(&plain("a"), &plain("b"), |k| {
+        vec![&k.password, &k.passphrase, &k.ssh_passphrase]
+    });
+    assert!(by_password.silent.password && by_password.silent.passphrase);
+    assert_eq!(
+        by_password.ask,
+        Held {
+            ssh_passphrase: true,
+            ..none
+        }
+    );
+
+    let by_ssh = split(&plain("a"), &plain("b"), |k| {
+        vec![&k.ssh_password, &k.passphrase, &k.ssh_passphrase]
+    });
+    assert!(by_ssh.silent.ssh_password && by_ssh.silent.ssh_passphrase);
+    assert_eq!(
+        by_ssh.ask,
+        Held {
+            passphrase: true,
+            ..none
+        }
+    );
+
+    let empty = split(&colon("a"), &colon("b"), |_| Vec::new());
+    assert!(!empty.silent.movable() && !empty.ask.movable());
+}
+
+#[test]
+fn a_jump_host_secret_is_its_own_proof() {
+    let (_d, home) = temp_home();
+    let known = Users { db: "u", ..COLON };
+    let old = at_w(&full("a", &known));
+    let pairs = stored(&old, &at_w(&full("b", &known)), &home);
+    let store = MemoryStore::new();
+    save(&store, &hpp("a", "h:3@bastion:22"));
+    let held = probe_all(&store, pairs).moves.remove(0).held.unwrap();
+    assert!(held.silent.ssh_jump && !held.ask.movable(), "{held:?}");
+}
+
+#[test]
+fn an_exact_pair_is_silent_and_a_same_login_pair_asks() {
+    for (db, silent) in [("x", true), ("y", false)] {
+        let (old, new) = (at_w(&pg("a", "x", "x", "")), at_w(&pg("b", "x", db, "")));
+        let r = secret_renames(&old, &new).remove(0);
+        let keys = rename_keys(&old, &new, &r, None);
+        let store = MemoryStore::new();
+        save(&store, &old.secret_target("a").unwrap());
+        let held = probe_all(&store, vec![(r, keys)])
+            .moves
+            .remove(0)
+            .held
+            .unwrap();
+        assert_eq!(
+            (held.silent.movable(), held.ask.movable()),
+            (silent, !silent)
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_ca_is_an_error_and_proves_nothing() {
+    let (_d, home) = temp_home();
+    let ca = |name: &str| pg(name, "u:1", "d", "tls_ca = \"gone.pem\"\n");
+    let one = stored(&at_w(&ca("a")), &at_w(&ca("b")), &home);
+    let probed = probe_all(&MemoryStore::new(), one).moves;
+    assert!(
+        matches!(probed[0].held, Err(SecretError::TlsCaUnreadable { .. })),
+        "{:?}",
+        probed[0].held.as_ref().err()
+    );
+    let old = at_w(&format!("{}{}", ca("a"), ca("b")));
+    let many = stored(&old, &at_w(&ca("c")), &home);
+    assert_eq!(many.len(), 2);
+    assert!(probe_all(&MemoryStore::new(), many).moves.is_empty());
+}
+
+#[test]
+fn the_withheld_question_says_what_it_cannot_tell() {
+    let (_d, home) = temp_home();
+    let says = |db: &str| {
+        let (old, new) = (
+            at_w(&pg("a", "x:1", "x", "")),
+            at_w(&pg("b", "x:1", db, "")),
+        );
+        let (r, _) = stored(&old, &new, &home).remove(0);
+        let held = Held {
+            password: true,
+            ..Held::default()
+        };
+        let ask = move_ask(&r, held);
+        assert_eq!(ask.title.to_string(), "Move the saved secret to b?");
+        assert_eq!(ask.choices[0].label.to_string(), "Keep under a");
+        ask.detail.unwrap().to_string()
+    };
+    assert_eq!(
+        says("x"),
+        "a looks renamed to b in dbento.toml, but part of its login is withheld, so Dbento can't tell whether it is the same one. Saved password for: (withheld)@127.0.0.1:9/x. Now: (withheld)@127.0.0.1:9/x. Move it only if this is the same login."
+    );
+    assert_eq!(
+        says("y"),
+        "a was renamed to b in dbento.toml, and these settings changed too: database. Saved password for: (withheld)@127.0.0.1:9/x. Now: (withheld)@127.0.0.1:9/y. Part of the login is withheld and may differ too. Move it only if this is the same login."
+    );
+}
+
+#[test]
+fn the_withheld_variable_hint_says_the_login_may_differ() {
+    let (_d, home) = temp_home();
+    let (old, new) = (
+        at_w(&pg("a", "x:1", "x", "")),
+        at_w(&pg("b", "y:2", "x", "")),
+    );
+    let (r, _) = stored(&old, &new, &home).remove(0);
+    assert_eq!(
+        env_lines(&r, Held::default(), &env_with(&["DBENTO_SECRET_A"])),
+        [
+            "DBENTO_SECRET_A -> DBENTO_SECRET_B: part of the login is withheld and may differ; rename it only if this is the same login"
+        ]
+    );
+}
+
+/// The keys `name` has in the file at `dir` now, in every slot.
+fn keys_of(dir: &Path, name: &str, hop: &str, ssh: &str) -> Vec<SecretKey> {
+    let ws = Workspace::open(dir).unwrap();
+    vec![
+        ws.secret_target(name).unwrap(),
+        ws.ssh_password_target(name, ssh).unwrap(),
+        ws.ssh_jump_password_target(name, hop).unwrap(),
+        ws.proxy_password_target(name).unwrap(),
+        ws.ai_password_target(name).unwrap(),
+    ]
+}
+
+#[gpui_kit::test]
+fn closed_a_colon_user_renamed_keeps_every_secret(cx: &mut TestAppContext) {
+    let a = app(cx, &full("nopg", &COLON), memory(), no_env());
+    let old = keys_of(&a.dir, "nopg", "h:3@bastion:22", "s:2@jump:22");
+    old.iter().for_each(|k| a.save(k));
+    let seen = format!("{LITE}{}", full("nopg", &MASKED));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &full("pg2", &COLON));
+    let new = keys_of(&a.dir, "pg2", "h:3@bastion:22", "s:2@jump:22");
+    wait_real(cx, "the moved secrets", |_| new.iter().all(|k| a.holds(k)));
+    wait_real(cx, "the old entries gone", |_| {
+        !old.iter().any(|k| a.holds(k))
+    });
+    assert!(!present(cx, win, "confirm-dialog"), "all of it is proven");
+}
+
+#[gpui_kit::test]
+fn closed_a_different_colon_user_takes_nothing_and_hears_nothing(cx: &mut TestAppContext) {
+    let a = app(
+        cx,
+        &with_zw(&pg("nopg", "alice:x", "x", "")),
+        memory(),
+        no_env(),
+    );
+    a.save(&a.password("nopg"));
+    let seen = format!("{LITE}{}", with_zw(&pg("nopg", "(withheld)", "x", "")));
+    let body = format!("{}{}", pg("pg2", "bob:y", "x", ""), zw("zw2"));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &body);
+    a.witnessed(cx);
+    assert!(!present(cx, win, "confirm-dialog"));
+    assert!(a.holds(&a.password("nopg")) && !a.holds(&a.password("pg2")));
+}
+
+/// Waits until `win` asks about a login it cannot see.
+fn asked_blind(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
+    wait_real(cx, "the question", |cx| {
+        label_of(cx, win, "confirm-detail").is_some_and(|d| d.contains("looks renamed to"))
+    });
+    let detail = label_of(cx, win, "confirm-detail").unwrap();
+    assert!(!detail.contains(SECRET), "the question shows no secret");
+    detail
+}
+
+#[gpui_kit::test]
+fn closed_a_passphrase_without_proof_asks(cx: &mut TestAppContext) {
+    let a = app(cx, &pg("nopg", "alice:x", "x", KEY), memory(), no_env());
+    a.save(&a.passphrase("nopg"));
+    let seen = format!("{LITE}{}", pg("nopg", "(withheld)", "x", KEY));
+    let body = pg("pg2", "alice:x", "x", KEY);
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &body);
+    let detail = asked_blind(cx, win);
+    assert!(detail.contains("Saved key passphrase for:"), "{detail}");
+    assert!(!a.holds(&a.passphrase("pg2")), "nothing moves unasked");
+    click_id(cx, win, "rename-secret-move");
+    wait_real(cx, "the moved passphrase", |_| {
+        a.holds(&a.passphrase("pg2")) && !a.holds(&a.passphrase("nopg"))
+    });
+}
+
+#[gpui_kit::test]
+fn closed_a_passphrase_moves_with_a_proven_password(cx: &mut TestAppContext) {
+    let a = app(cx, &pg("nopg", "alice:x", "x", KEY), memory(), no_env());
+    a.save(&a.password("nopg"));
+    a.save(&a.passphrase("nopg"));
+    let seen = format!("{LITE}{}", pg("nopg", "(withheld)", "x", KEY));
+    let body = pg("pg2", "alice:x", "x", KEY);
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &body);
+    wait_real(cx, "the moved secrets", |_| {
+        a.holds(&a.password("pg2")) && a.holds(&a.passphrase("pg2"))
+    });
+    assert!(!present(cx, win, "confirm-dialog"));
+}
+
+#[gpui_kit::test]
+fn closed_another_account_on_the_same_bastion_gets_nothing_unasked(cx: &mut TestAppContext) {
+    let tunnel = |name: &str, user: &str| {
+        format!(
+            "{}[connections.{name}.ssh]\nhost = \"jump\"\nuser = \"ops\"\n",
+            pg(name, user, "x", "")
+        )
+    };
+    let a = app(cx, &tunnel("a", "alice:x"), memory(), no_env());
+    let dir = a.dir.clone();
+    let ssh = |name: &str| {
+        [
+            SecretKey::ssh_password(&dir, name, "ops@jump:22"),
+            SecretKey::ssh_key_passphrase(&dir, name),
+        ]
+    };
+    a.save(&a.password("a"));
+    ssh("a").iter().for_each(|k| a.save(k));
+    let seen = format!("{LITE}{}", tunnel("a", "(withheld)"));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &tunnel("b", "bob:y"));
+    let none_moved = || !ssh("b").iter().any(|k| a.holds(k)) && !a.holds(&a.password("b"));
+    let detail = asked_blind(cx, win);
+    assert!(
+        detail.contains("Saved SSH password and SSH key passphrase for:"),
+        "{detail}"
+    );
+    assert!(none_moved(), "nothing moves before the answer");
+    click_id(cx, win, "rename-secret-keep");
+    cx.run_until_parked();
+    assert!(!present(cx, win, "confirm-dialog"), "one question");
+    assert!(none_moved(), "nor after Keep");
+    assert!(a.holds(&a.password("a")) && ssh("a").iter().all(|k| a.holds(k)));
+}
+
+#[gpui_kit::test]
+fn closed_the_proven_secrets_move_before_the_question_about_the_rest(cx: &mut TestAppContext) {
+    let tunnel = |name: &str, settings: &str| {
+        format!(
+            "{}[connections.{name}.ssh]\nhost = \"jump\"\nuser = \"ops\"\n",
+            pg(name, "x", "x", settings)
+        )
+    };
+    let a = app(cx, &tunnel("nopg", FLAGGED), memory(), no_env());
+    let phrase = |name: &str| SecretKey::ssh_key_passphrase(&a.dir, name);
+    a.save(&a.password("nopg"));
+    a.save(&phrase("nopg"));
+    let masked = "settings = { application_name = \"(withheld)\" }\n";
+    let seen = format!("{LITE}{}", tunnel("nopg", masked));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &tunnel("pg2", FLAGGED));
+    let detail = asked_blind(cx, win);
+    assert!(detail.contains("Saved SSH key passphrase for:"), "{detail}");
+    assert!(a.holds(&a.password("pg2")), "the password is proven");
+    assert!(!a.holds(&phrase("pg2")));
+    click_id(cx, win, "rename-secret-keep");
+    cx.run_until_parked();
+    assert!(a.holds(&phrase("nopg")) && !a.holds(&phrase("pg2")));
+}
+
+#[gpui_kit::test]
+fn open_two_colon_users_are_compared_by_their_real_values(cx: &mut TestAppContext) {
+    let three = |a: &str, b: &str, c: String| {
+        format!(
+            "{}{}{c}",
+            pg(a, "alice:x", "x", ""),
+            pg(b, "bob:y", "x", "")
+        )
+    };
+    let before = three("a", "b", pg("c", "carol:z", "x", ""));
+    let a = app(cx, &before, memory(), no_env());
+    for name in ["a", "b", "c"] {
+        a.save(&a.password(name));
+    }
+    a.outside(cx, &three("a2", "b2", pg("c2", "dave:z", "x", "")));
+    wait_real(cx, "both moves", |_| {
+        a.holds(&a.password("a2")) && a.holds(&a.password("b2"))
+    });
+    assert!(!present(cx, a.win, "confirm-dialog"));
+    assert!(a.holds(&a.password("c")) && !a.holds(&a.password("c2")));
+}
+
+#[gpui_kit::test]
+fn closed_look_alikes_that_stay_behind_are_said_once(cx: &mut TestAppContext) {
+    let two = |a: &str, b: &str| {
+        format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d1"),
+            bastioned(b, "bob:y", "d2")
+        )
+    };
+    let a = app(cx, &with_zw(&two("a", "b")), memory(), no_env());
+    let ssh = |name: &str| SecretKey::ssh_password(&a.dir, name, "ops@jump:22");
+    a.save(&ssh("a"));
+    a.save(&ssh("b"));
+    let masked = two("a", "b")
+        .replace("alice:x", "(withheld)")
+        .replace("bob:y", "(withheld)");
+    let seen = format!("{LITE}{}", with_zw(&masked));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &with_zw(&two("c", "e")));
+    wait_real(cx, "the notice", |cx| present(cx, win, "save-error-ok"));
+    let detail = label_of(cx, win, "confirm-detail").unwrap();
+    assert!(
+        detail.contains("Secrets saved for a and b stay") && !detail.contains(SECRET),
+        "{detail}"
+    );
+    click_id(cx, win, "save-error-ok");
+    cx.run_until_parked();
+    assert!(!present(cx, win, "confirm-dialog"), "one notice for both");
+    let saved = ["a", "b"].map(|name| a.holds(&ssh(name)));
+    let moved = ["c", "e"].map(|name| a.holds(&ssh(name)));
+    assert_eq!((saved, moved), ([true; 2], [false; 2]));
+    // The next start finds only the ride-along rename.
+    wait_real(cx, "the new snapshot", |_| {
+        a.seen_on_disk()
+            .is_some_and(|s| s.contains("[connections.e]"))
+    });
+    let body = format!("{LITE}{}{}", two("c", "e"), zw("zw2"));
+    std::fs::write(a.dir.join("dbento.toml"), body).unwrap();
+    let win = a.restart(cx);
+    a.witnessed(cx);
+    assert!(!present(cx, win, "confirm-dialog"));
+}
+
+#[gpui_kit::test]
+fn closed_a_withheld_rename_without_a_keychain_keeps_the_entry(cx: &mut TestAppContext) {
+    let store = Arc::new(Broken {
+        inner: MemoryStore::new(),
+        get: Some(unavailable()),
+        set_fails: false,
+    });
+    let shared = Arc::clone(&store) as Arc<dyn SecretStore>;
+    let a = app(cx, &pg("nopg", "alice:x", "x", ""), shared, no_env());
+    let old = a.password("nopg");
+    a.save(&old);
+    let seen = format!("{LITE}{}", pg("nopg", "(withheld)", "x", ""));
+    let (win, _other) = restarted_with(cx, &a, Some(&seen), &pg("pg2", "alice:x", "x", ""));
+    wait_real(cx, "the new snapshot", |_| {
+        a.seen_on_disk()
+            .is_some_and(|s| s.contains("[connections.pg2]"))
+    });
+    cx.run_until_parked();
+    assert!(
+        !present(cx, win, "confirm-dialog"),
+        "no error and no question"
+    );
+    assert!(store.inner.get(&old).unwrap().is_some());
+    assert!(store.inner.get(&a.password("pg2")).unwrap().is_none());
 }

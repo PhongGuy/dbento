@@ -185,3 +185,49 @@ fn the_session_keeps_the_installed_connection_list_without_comments(cx: &mut Tes
         "{after}"
     );
 }
+
+/// A queue on `path` with a change to the sidebar width waiting in it.
+fn waiting(path: &std::path::Path, width: f32) -> dbento_app::persist::ChangeQueue<SavedState> {
+    let queue = dbento_app::persist::ChangeQueue::<SavedState>::new(path.to_path_buf());
+    queue.push(Box::new(move |s| s.sidebar_width = Some(width)));
+    queue
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_not_written_over() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let good = r#"{"sidebar_width":321.0}"#;
+    std::fs::write(&path, good).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let queue = waiting(&path, 200.0);
+    let written = queue.write();
+    mode(0o600);
+    assert_eq!(
+        written.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+    assert!(!queue.pending(), "dropped, as a failed save drops it");
+    assert_eq!(queue.writes(), 0);
+}
+
+#[test]
+fn a_file_that_is_not_text_is_set_aside_by_the_next_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let damaged = b"{\"sidebar_width\":\xff}";
+    std::fs::write(&path, damaged).unwrap();
+    waiting(&path, 200.0).write().unwrap();
+    let saved = load_json::<SavedState>(&path).value;
+    assert_eq!(saved.sidebar_width, Some(200.0));
+    assert_eq!(
+        std::fs::read(dir.path().join("state.json.bad")).unwrap(),
+        damaged
+    );
+}
