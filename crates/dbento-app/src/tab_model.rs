@@ -1743,6 +1743,13 @@ impl TabModel {
         closing
     }
 
+    /// Takes a `close` back, leaving the tab as `disconnect` does; nothing on an open model.
+    pub fn reopen(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.closed) {
+            drop(self.disconnect(cx));
+        }
+    }
+
     /// Ends the runner as `close` does but keeps the model open: `link` reads Idle and the
     /// next `run` starts a new runner. The returned `Closing` resolves once the old one ended.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) -> Closing {

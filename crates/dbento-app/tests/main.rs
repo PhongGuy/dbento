@@ -175,6 +175,7 @@ mod keymap_chips;
 mod keymap_edit;
 mod keymap_rebuild;
 mod keymap_table;
+mod late_failures;
 mod late_open;
 mod late_target;
 mod launch_args;

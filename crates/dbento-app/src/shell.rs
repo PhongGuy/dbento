@@ -828,6 +828,10 @@ pub struct Shell {
     // Errors on screen that a waiting request must not open over.
     telling: usize,
     close_confirmed: bool,
+    // Counts the closes that began to wait for the sessions and those taken back, so a wait knows
+    // whether its close still stands; and every tab's text as the last one began.
+    closes: u64,
+    closing_texts: Vec<(EntityId, String, String)>,
     // A close waits for imports whose Commit was sent, so a second request does nothing.
     commit_waiting: bool,
     // The entries of imports whose Commit never answered, which no close waits for again.
@@ -1151,6 +1155,8 @@ impl Shell {
             waiting: None,
             telling: 0,
             close_confirmed: false,
+            closes: 0,
+            closing_texts: Vec::new(),
             commit_waiting: false,
             commits_waived: HashSet::new(),
             close_agreed: None,
@@ -1225,13 +1231,13 @@ impl Shell {
     /// Commit was sent is waited for next, answering false. The first
     /// request with tabs, a catalog session or a running download closes them all, shows
     /// "closing sessions" when there is a tab, answers false, and removes the window once every
-    /// closing resolves or `QUIT_CAP` passes. With neither, or on a second request, it answers true. Another
+    /// closing resolves or `QUIT_CAP` passes. With neither, or on a second request, it
+    /// answers true, unless text typed meanwhile cannot be written: that asks too. Another
     /// discard question on screen is withdrawn as if answered Keep; while its own question is
     /// on screen it answers false and asks nothing.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
-            self.flush_late(cx);
-            return true;
+            return !self.late_text_stays(window, cx);
         }
         if self.commit_waiting {
             return false;
@@ -1293,7 +1299,7 @@ impl Shell {
         {
             return true;
         }
-        self.closing = true;
+        let close = self.begin_closing(cx);
         // The tabs stay on screen so the status bar can say what the window waits for.
         let tabs: Vec<Closing> = self
             .tabs
@@ -1323,8 +1329,12 @@ impl Shell {
                     QUIT_CAP.as_secs()
                 );
             }
-            let _ = this.update(cx, |shell, cx| shell.flush_late(cx));
-            let _ = cx.update(|window, _| window.remove_window());
+            let stays = this.update_in(cx, |shell, window, cx| {
+                shell.closes != close || shell.late_text_stays(window, cx)
+            });
+            if !matches!(stays, Ok(true)) {
+                let _ = cx.update(|window, _| window.remove_window());
+            }
         })
         .detach();
         cx.notify();
@@ -1377,6 +1387,7 @@ impl Shell {
             serial,
             window_close: false,
             about_file: false,
+            late: false,
             dialog,
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1389,6 +1400,7 @@ impl Shell {
                     Ok(1) => close(shell, false, window, cx),
                     Ok(2) => close(shell, true, window, cx),
                     _ if q.about_file => shell.decline_file(),
+                    _ if q.late => shell.stay_open(window, cx),
                     _ => {}
                 }
                 shell.open_waiting(window, cx);
@@ -1499,12 +1511,6 @@ impl Shell {
             let _ = this.update(cx, |s, _| s.saving = false);
         })
         .detach();
-    }
-
-    // Writes any state change no writer has reached yet, now and on this thread, for a window
-    // about to close, which may end the process before a background write lands.
-    fn flush_saved(&mut self) {
-        save_state(&self.state_file);
     }
 
     // Moves legacy passwords under the pins the pre-upgrade file gave them, off the UI thread.
@@ -4015,6 +4021,20 @@ impl Shell {
         });
     }
 
+    // Starts the team sync of the workspace in `dir`, when that folder is bound to a server.
+    fn start_team(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.team = team::session_for(dir, cx).map(|session| {
+            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
+            // Settling a conflict writes the winning side; the sync made that change, so
+            // only the tabs reread it.
+            let settled =
+                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
+                    this.reread_workspace_files(window, cx);
+                });
+            (session, [redraw, settled])
+        });
+    }
+
     // Stops the team sync off the UI thread, keeping its flush for a window close to wait on.
     fn stop_team(&mut self, cx: &mut Context<Self>) {
         if let Some((team, _)) = self.team.take()
@@ -4708,16 +4728,7 @@ impl Shell {
         };
         self.start_watch(&real, window, cx);
         self.load_snippets(cx);
-        self.team = team::session_for(&real, cx).map(|session| {
-            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
-            // Settling a conflict writes the winning side; the sync made that change, so
-            // only the tabs reread it.
-            let settled =
-                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
-                    this.reread_workspace_files(window, cx);
-                });
-            (session, [redraw, settled])
-        });
+        self.start_team(&real, window, cx);
         // Forgetting the folder next time is a small loss, so it never blocks opening.
         self.update_saved(
             move |s| {
@@ -10058,6 +10069,8 @@ struct Question {
     window_close: bool,
     // It is about opening a file, so a newer file shares its answer.
     about_file: bool,
+    // It names text typed while the window closed, so Keep takes the close back.
+    late: bool,
     dialog: confirm::Asked,
 }
 

@@ -1281,10 +1281,15 @@ impl QueryTab {
         self.draft.as_ref().map(DraftSlot::id)
     }
 
+    /// Whether the draft has something to keep, so bringing it in line with the tab writes it.
+    pub(crate) fn keeps_text(&self, cx: &gpui_kit::App) -> bool {
+        self.edited(cx) || self.label.is_some()
+    }
+
     /// Writes the draft now when edited or labelled, else removes it; Err only when such a
     /// tab's draft could not be written. Cancels any pending debounce.
     pub fn flush_draft(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
-        let writes = self.edited(cx) || self.label.is_some();
+        let writes = self.keeps_text(cx);
         let Some(op) = self.take_draft_op(cx) else {
             return Ok(());
         };
@@ -1340,7 +1345,7 @@ impl QueryTab {
     // labelled, else a removal. It takes its place in the slot's order now.
     fn draft_op(&self, cx: &gpui_kit::App) -> Option<DraftOp> {
         let slot = self.draft.as_ref()?;
-        if !self.edited(cx) && self.label.is_none() {
+        if !self.keeps_text(cx) {
             return Some(Box::new(slot.remove_later()));
         }
         let spec = self.model.read(cx).spec();

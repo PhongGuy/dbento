@@ -196,13 +196,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stakes {
-        let tabs = (self.tabs.iter())
-            .map(|tab| {
-                let fields = settle(tab, window, cx);
-                let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
+        let fields: Vec<_> = (self.tabs.iter())
+            .map(|tab| settle(tab, window, cx))
+            .collect();
+        let unkept = self.write_drafts(Vec::new(), cx);
+        let tabs = (self.tabs.iter().zip(fields))
+            .map(|(tab, fields)| {
                 let mut risk = self.tab_risk(tab, fields, cx);
                 let t = tab.read(cx);
-                risk.unkept = unkept.then(|| (t.title(), t.sql(cx)));
+                risk.unkept = (unkept.contains(&tab.entity_id())).then(|| (t.title(), t.sql(cx)));
                 risk
             })
             .collect();
