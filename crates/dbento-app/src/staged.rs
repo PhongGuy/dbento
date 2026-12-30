@@ -648,6 +648,11 @@ pub fn discard_title(n: usize) -> String {
     format!("Discard {}?", pending_label(n))
 }
 
+/// "`verb` drops it." or "drops them.": what the discard question says of `n` pending changes.
+pub fn discard_drops(verb: &str, n: usize) -> String {
+    format!("{verb} drops {}.", if n == 1 { "it" } else { "them" })
+}
+
 /// The notice after a commit: "Committed N change(s) to schema.table". `changes` counts
 /// staged rows, as [`pending_label`] does, so the notice repeats the pill's number.
 pub fn committed_text(changes: usize, rel: &RelationRef) -> String {

@@ -265,6 +265,8 @@ pub enum PaletteCommand {
     OpenWorkspace,
     /// Closes the workspace back to the welcome view.
     CloseWorkspace,
+    /// Asks, then discards the tabs left closed because their connection is gone.
+    DiscardLeftTabs,
     /// Signs in to a team server and clones one of its workspaces.
     JoinTeamWorkspace,
     /// Signs the open team workspace's account out of its server.
@@ -291,7 +293,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 30] = [
+    pub const ALL: [PaletteCommand; 31] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -311,6 +313,7 @@ impl PaletteCommand {
         Self::ReloadWorkspace,
         Self::OpenWorkspace,
         Self::CloseWorkspace,
+        Self::DiscardLeftTabs,
         Self::JoinTeamWorkspace,
         Self::TeamSignOut,
         Self::ToggleHistory,
@@ -351,6 +354,7 @@ impl PaletteCommand {
             Self::ReloadWorkspace => "Reload dbento.toml",
             Self::OpenWorkspace => "Open workspace\u{2026}",
             Self::CloseWorkspace => "Close workspace",
+            Self::DiscardLeftTabs => "Discard left-closed tabs\u{2026}",
             Self::JoinTeamWorkspace => "Join team workspace\u{2026}",
             Self::TeamSignOut => "Sign out of team server",
             Self::ToggleHistory => "Toggle history",
@@ -366,7 +370,8 @@ impl PaletteCommand {
     }
 
     /// The keymap action it stands for; None for `KeyboardShortcuts`, the three that
-    /// close results, `NewIndex`, the team commands and the two shell command ones.
+    /// close results, `NewIndex`, `DiscardLeftTabs`, the team commands and the two shell
+    /// command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -395,6 +400,7 @@ impl PaletteCommand {
             | Self::CloseAllResults
             | Self::CloseOtherResults
             | Self::NewIndex
+            | Self::DiscardLeftTabs
             | Self::JoinTeamWorkspace
             | Self::TeamSignOut
             | Self::InstallShellCommand

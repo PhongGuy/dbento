@@ -91,8 +91,10 @@ fn a_late_open_file_asks_before_it_drops_a_staged_edit(cx: &mut TestAppContext) 
     assert_eq!(edits(cx, &l), 1, "the staged edit is still there");
     assert_eq!(
         label_of(cx, l.win, "confirm-detail").as_deref(),
-        Some("Opening a file drops them.")
+        Some("Opening a file drops it.")
     );
+    let button = label_of(cx, l.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Discard"));
     click_id(cx, l.win, "discard-keep");
     assert_eq!((edits(cx, &l), file(cx, &l)), (1, None), "Keep keeps it");
 }
@@ -187,7 +189,7 @@ fn a_late_open_file_leaves_another_question_on_screen(cx: &mut TestAppContext) {
     answer(cx, app_sqlite(d.path()));
     assert_eq!(
         label_of(cx, l.win, "confirm-detail").as_deref(),
-        Some("Switching workspaces drops them.")
+        Some("Switching workspaces drops it.")
     );
     click_id(cx, l.win, "discard-keep");
     assert_eq!((edits(cx, &l), file(cx, &l)), (1, None));

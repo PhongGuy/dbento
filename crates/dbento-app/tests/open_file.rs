@@ -194,7 +194,7 @@ fn a_folder_opened_after_a_file_leaves_file_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn opening_one_file_too_many_drops_the_oldest_with_its_drafts(cx: &mut TestAppContext) {
+fn opening_one_file_too_many_keeps_the_oldest_files_drafts(cx: &mut TestAppContext) {
     let d = tempfile::tempdir().unwrap();
     let p = sqlite(d.path(), "app.sqlite");
     let files = tempfile::tempdir().unwrap();
@@ -216,13 +216,36 @@ fn opening_one_file_too_many_drops_the_oldest_with_its_drafts(cx: &mut TestAppCo
         ))
         .unwrap();
     let o = file_opened_in(cx, files, &p);
-    wait_real(cx, "the oldest file's drafts to go", |_| {
-        drafts.load(&oldest_dir).is_empty()
-    });
     wait_real(cx, "the state write", |_| {
         let r = o.saved().recent_files;
         r.len() == MAX_RECENT_FILES && r[0].path == p && !r.iter().any(|f| f.path == oldest)
     });
+    // Anything the open left running in the background has its chance to delete first.
+    cx.run_until_parked();
+    let kept: Vec<String> = drafts
+        .load(&oldest_dir)
+        .into_iter()
+        .map(|d| d.sql)
+        .collect();
+    assert_eq!(kept, ["SELECT 1"]);
+}
+
+#[gpui_kit::test]
+fn a_file_pushed_off_the_list_gets_its_text_back_when_opened_again(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let first = sqlite(d.path(), "first.sqlite");
+    let o = file_opened(cx, &first);
+    o.draft_on(cx, "first", "SELECT 'unsaved'");
+    for i in 0..MAX_RECENT_FILES {
+        o.open(cx, &sqlite(d.path(), &format!("next{i}.sqlite")));
+    }
+    wait_real(cx, "the first file to leave the list", |_| {
+        let r = o.saved().recent_files;
+        r.len() == MAX_RECENT_FILES && !r.iter().any(|f| f.path == first)
+    });
+    cx.run_until_parked();
+    o.open(cx, &first);
+    assert_eq!(o.sqls(cx), ["SELECT 'unsaved'"]);
 }
 
 #[gpui_kit::test]

@@ -24,8 +24,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, WindowExt as _, h_flex,
-    resizable_panel, v_resizable,
+    ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, h_flex, resizable_panel,
+    v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -39,7 +39,7 @@ use crate::browse::{BrowseEvent, unavailable_text};
 use crate::carriage_return::{Code, ReturnMarks};
 use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
-use crate::confirm::{Ask, Choice, ask, ask_on};
+use crate::confirm::{Ask, Choice, ask_closable, ask_on};
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
@@ -54,6 +54,7 @@ use crate::message_view::{Follow, GroupRow, MessageView, Panel, dropped_text};
 use crate::nav::NavHistory;
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::objects::s3_url;
+use crate::open_work::DialogSlot;
 use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
@@ -788,14 +789,18 @@ pub struct QueryTab {
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
+    asking_dialog: DialogSlot,
     /// The ranges the last of those dialogs coloured as code behind a carriage return.
     question_code: Vec<Range<usize>>,
     /// The id of the apply prompt whose dialog is on screen.
     prompting: Option<u64>,
+    prompting_dialog: DialogSlot,
     /// The id of the discard question whose dialog is on screen.
     discarding: Option<u64>,
+    discarding_dialog: DialogSlot,
     /// The parameter question whose dialog is on screen.
     asking_params: Option<ParamAsk>,
+    params_dialog: DialogSlot,
     /// Why the last run's placeholders could not be asked for, shown once and cleared.
     param_warning: Option<String>,
     // The text this tab last matched on disk or was generated with; empty for a fresh tab.
@@ -1010,10 +1015,14 @@ impl QueryTab {
             returns,
             results,
             asking: None,
+            asking_dialog: DialogSlot::default(),
             question_code: Vec::new(),
             prompting: None,
+            prompting_dialog: DialogSlot::default(),
             discarding: None,
+            discarding_dialog: DialogSlot::default(),
             asking_params: None,
+            params_dialog: DialogSlot::default(),
             param_warning: None,
             baseline: String::new(),
             file: None,
@@ -1836,7 +1845,7 @@ impl QueryTab {
         let key = pending.as_ref().map(|(key, ..)| *key);
         if self.asking.is_some() && self.asking != key {
             self.asking = None;
-            window.close_dialog(cx);
+            self.asking_dialog.close(window, cx);
         }
         let Some((key, kinds, analyze, sql, write, production, commits_open)) = pending else {
             return;
@@ -1857,6 +1866,7 @@ impl QueryTab {
         };
         let asked = ask_on(engine, spec, window, cx);
         self.question_code = asked.code;
+        self.asking_dialog = asked.dialog;
         let reply = asked.answer;
         cx.spawn_in(window, async move |this, cx| {
             // A dialog that closes unanswered counts as Cancel, which stops the run.
@@ -1901,7 +1911,7 @@ impl QueryTab {
         let pending = self.model.read(cx).params_ask().cloned();
         if self.asking_params.is_some() && self.asking_params != pending {
             self.asking_params = None;
-            window.close_dialog(cx);
+            self.params_dialog.close(window, cx);
         }
         let Some(ask) = pending else {
             return;
@@ -1918,7 +1928,8 @@ impl QueryTab {
                 prefill: known.get(&p.name).cloned(),
             })
             .collect();
-        let reply = ask_params(rows, window, cx);
+        let (reply, dialog) = ask_params(rows, window, cx);
+        self.params_dialog = dialog;
         cx.spawn_in(window, async move |this, cx| {
             let reply = reply.recv().await.ok();
             let _ = this.update(cx, |this, cx| {
@@ -1955,7 +1966,7 @@ impl QueryTab {
         let current = self.model.read(cx).apply_prompt().map(|p| p.id);
         if self.prompting.is_some() && self.prompting != current {
             self.prompting = None;
-            window.close_dialog(cx);
+            self.prompting_dialog.close(window, cx);
         }
         let Some(prompt) = self.model.read(cx).apply_prompt() else {
             return;
@@ -1985,7 +1996,9 @@ impl QueryTab {
             cancel: 0,
         };
         self.prompting = Some(id);
-        let reply = ask(spec, window, cx);
+        let asked = ask_closable(spec, window, cx);
+        self.prompting_dialog = asked.dialog;
+        let reply = asked.answer;
         cx.spawn_in(window, async move |this, cx| {
             let commit = reply.recv().await == Ok(1);
             let _ = this.update(cx, |this, cx| {
@@ -2020,7 +2033,7 @@ impl QueryTab {
         let current = pending.as_ref().map(|(id, _)| *id);
         if self.discarding.is_some() && self.discarding != current {
             self.discarding = None;
-            window.close_dialog(cx);
+            self.discarding_dialog.close(window, cx);
         }
         let Some((id, title)) = pending else {
             return;
@@ -2031,7 +2044,7 @@ impl QueryTab {
         self.discarding = Some(id);
         let spec = Ask {
             title: title.into(),
-            detail: Some("They have not been saved to the database.".into()),
+            detail: Some("Not saved to the database yet.".into()),
             sql: None,
             language: "sql",
             choices: vec![
@@ -2049,7 +2062,9 @@ impl QueryTab {
             default: 0,
             cancel: 0,
         };
-        let reply = ask(spec, window, cx);
+        let asked = ask_closable(spec, window, cx);
+        self.discarding_dialog = asked.dialog;
+        let reply = asked.answer;
         cx.spawn_in(window, async move |this, cx| {
             let discard = reply.recv().await == Ok(1);
             let _ = this.update_in(cx, |this, window, cx| {

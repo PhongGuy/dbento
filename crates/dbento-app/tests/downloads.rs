@@ -35,7 +35,7 @@ fn start(cx: &mut TestAppContext, d: &Entity<Downloads>, req: DownloadRequest) -
     d.update(cx, |d, cx| d.start(req, cx))
 }
 /// A connection whose endpoint is a loopback listener that never answers, so its connect stalls.
-fn stall_spec(port: u16) -> (tempfile::TempDir, RunnerSpec) {
+pub(crate) fn stall_spec(port: u16) -> (tempfile::TempDir, RunnerSpec) {
     let dir = tempfile::tempdir().unwrap();
     let toml = format!(
         "dbento = 1\n[connections.stall]\nengine = \"s3\"\nregion = \"us-east-1\"\nendpoint = \"http://127.0.0.1:{port}\"\naccess_key_id = \"AKIDSTALL\"\nsecret = {{ env = \"{S3_SECRET_VAR}\" }}\nbuckets = [\"b\"]\n"

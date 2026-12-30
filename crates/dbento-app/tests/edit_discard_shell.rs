@@ -50,7 +50,7 @@ fn closing_a_tab_with_staged_edits_asks(cx: &mut TestAppContext) {
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing the tab drops them.")
+        Some("Closing the tab drops it.")
     );
     click(cx, &o, "discard-keep");
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
@@ -68,7 +68,7 @@ fn a_middle_click_on_a_tab_with_staged_edits_asks_and_keep_keeps_it(cx: &mut Tes
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing the tab drops them.")
+        Some("Closing the tab drops it.")
     );
     click(cx, &o, "discard-keep");
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
@@ -97,7 +97,7 @@ fn closing_a_tab_with_edited_sql_and_staged_edits_names_both(cx: &mut TestAppCon
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing the tab drops them. Its SQL is not saved anywhere.")
+        Some("Closing the tab drops it. Its SQL is not saved anywhere.")
     );
     click(cx, &o, "discard-close");
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 0);
@@ -119,7 +119,7 @@ fn switching_workspaces_with_staged_edits_asks(cx: &mut TestAppContext) {
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Switching workspaces drops them.")
+        Some("Switching workspaces drops it.")
     );
     click(cx, &o, "discard-keep");
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
@@ -135,7 +135,7 @@ fn quitting_with_staged_edits_asks(cx: &mut TestAppContext) {
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing Dbento drops them.")
+        Some("Closing Dbento drops it.")
     );
     click(cx, &o, "discard-keep");
     assert!(!cx.update(|cx| cx.windows().is_empty()));
@@ -200,7 +200,7 @@ fn quitting_with_staged_edits_and_a_lost_draft_names_both(cx: &mut TestAppContex
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing Dbento drops them. 1 tab could not be kept as a draft.")
+        Some("Closing Dbento drops it. 1 tab could not be kept as a draft.")
     );
 }
 
@@ -225,7 +225,7 @@ fn a_window_close_replaces_an_open_tab_close_question_with_its_own(cx: &mut Test
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing Dbento drops them.")
+        Some("Closing Dbento drops it.")
     );
     click(cx, &o, "discard-keep");
     // Keep answers the only question left: the tab question went away as Keep.

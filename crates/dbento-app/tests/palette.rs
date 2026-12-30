@@ -1,6 +1,8 @@
 //! The palette: Ctrl+P and Ctrl+Shift+P from the editor and the grid, ranked rows, Enter opens.
 use crate::support;
-use crate::support::{Opened, label_of, launched, opened, present, wait_real};
+use crate::support::{
+    Opened, file_opened, files_changed, label_of, launched, opened, present, rewrite, wait_real,
+};
 use dbento_app::catalog::CatalogQuery;
 use dbento_app::keymap::{NEW_TAB_KEYS, chip_keys};
 use dbento_app::palette::{Mode, short_message};
@@ -286,4 +288,80 @@ fn turning_backgrounds_off_clears_the_open_palettes_tints(cx: &mut TestAppContex
     assert_eq!(looks(cx, &o), (vec![], vec![]));
     set(cx, true);
     assert!(present(cx, o.win, ("palette-tint", 1usize)));
+}
+
+/// The rows the palette shows for the table name "orders", opened over `shell` and closed again.
+fn orders_rows(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    shell: &gpui_kit::Entity<dbento_app::shell::Shell>,
+) -> Vec<String> {
+    cx.update_window(win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.open_palette(Mode::All, w, cx))
+    })
+    .unwrap();
+    wait_real(cx, "the palette", |cx| present(cx, win, "palette"));
+    cx.update_window(win, |_, w, cx| w.input("orders", cx))
+        .unwrap();
+    let rows = (0usize..)
+        .map_while(|n| label_of(cx, win, ("palette-row", n)))
+        .filter(|r| r.contains("orders"))
+        .collect();
+    // The first Escape clears the text, the second closes.
+    for _ in 0..2 {
+        cx.update_window(win, |_, w, cx| w.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    rows
+}
+
+/// Both files give a connection named `app`, so a table kept from the first would open in the
+/// second.
+#[gpui_kit::test]
+fn a_file_opened_over_another_starts_with_no_recent_tables(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let [a, b] = ["a", "b"].map(|name| {
+        let dir = d.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("app.db");
+        rusqlite::Connection::open(&p)
+            .unwrap()
+            .execute_batch(SETUP)
+            .unwrap();
+        p
+    });
+    let o = file_opened(cx, &a);
+    let rel = dbento_core::RelationRef::new("main", "orders");
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| {
+            s.open_relation(0, &rel, dbento_core::RelationKind::Table, w, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(o.shell.read_with(cx, |s, _| s.recent_tables().len()), 1);
+    assert!(
+        !orders_rows(cx, o.win, &o.shell).is_empty(),
+        "offered while its file is open"
+    );
+    o.open(cx, &b);
+    assert_eq!(o.shell.read_with(cx, |s, _| s.recent_tables().to_vec()), []);
+    assert_eq!(orders_rows(cx, o.win, &o.shell), Vec::<String>::new());
+}
+
+#[gpui_kit::test]
+fn a_reload_keeps_the_recent_tables(cx: &mut TestAppContext) {
+    let o = opened(cx, SETUP, "", 0);
+    o.open_relation(cx, "orders", dbento_core::RelationKind::Table);
+    let recent =
+        |cx: &mut TestAppContext| (o.shell).read_with(cx, |s, _| s.recent_tables().to_vec());
+    let before = recent(cx);
+    assert_eq!(before.len(), 1);
+    let more = "[connections.aaa]\nengine = \"sqlite\"\npath = \"data/app.db\"\n";
+    rewrite(&o.fx, "", more);
+    files_changed(cx, &o);
+    let added = (o.shell).read_with(cx, |s, _| s.workspace().unwrap().declared("aaa").is_some());
+    assert!(added, "the changed file was installed");
+    assert_eq!(recent(cx), before);
 }

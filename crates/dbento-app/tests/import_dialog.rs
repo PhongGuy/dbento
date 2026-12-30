@@ -30,7 +30,7 @@ fn csv(o: &Opened, text: &str) -> PathBuf {
     path
 }
 /// Table `t`'s rows as `id:name` pairs, NULL as `-`.
-fn table(o: &Opened) -> String {
+pub(crate) fn table(o: &Opened) -> String {
     rusqlite::Connection::open(o.fx.dir.path().join("data/app.db"))
         .unwrap()
         .query_row(
@@ -253,7 +253,7 @@ fn escape_closes_the_dialog_and_drops_its_form(cx: &mut TestAppContext) {
 }
 
 /// Opens the dialog on `text`, waits for its preview and clicks Import.
-fn run(cx: &mut TestAppContext, o: &Opened, text: &str) {
+pub(crate) fn run(cx: &mut TestAppContext, o: &Opened, text: &str) {
     dialog(cx, o, text);
     wait_real(cx, "the preview", |cx| row(cx, o, 0).is_some());
     click_id(cx, o.win, "import-run");
@@ -348,7 +348,7 @@ fn production_asks_first_and_notes_it_in_the_prompt(cx: &mut TestAppContext) {
     notice(cx, &o, "1 row added to t");
 }
 
-fn million() -> String {
+pub(crate) fn million() -> String {
     (1..=1_000_000).fold(String::from("id,name\n"), |s, i| s + &format!("{i},n\n"))
 }
 

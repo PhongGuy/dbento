@@ -195,16 +195,12 @@ impl Inspector {
         })
     }
 
-    /// Whether any field or cell editor over the followed tab is open; history steps wait.
-    fn editing(&self, cx: &App) -> bool {
-        let form = self
-            .form
-            .as_ref()
-            .is_some_and(|f| f.read(cx).editing().is_some());
-        form || self.tab.as_ref().is_some_and(|t| {
-            let pane = t.read(cx).results_pane().read(cx);
-            pane.editing().is_some() || pane.record_form().read(cx).editing().is_some()
-        })
+    /// Undo or redo on the followed tab, as its results pane does it.
+    fn step_history(&self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = &self.tab {
+            let pane = t.read(cx).results_pane().clone();
+            pane.update(cx, |p, cx| p.step_history(redo, window, cx));
+        }
     }
 
     /// Edit, Duplicate or Delete on the followed row.
@@ -609,11 +605,8 @@ impl Render for Inspector {
                     }
                 }),
             )
-            // An open field's or cell's own Ctrl+Z undoes typing; a history step waits for it.
-            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
-                if let Some(t) = this.tab.as_ref().filter(|_| !this.editing(cx)) {
-                    t.read(cx).model().clone().update(cx, |m, cx| m.undo(cx));
-                }
+            .on_action(cx.listener(|this, _: &UndoEdit, window, cx| {
+                this.step_history(false, window, cx);
             }))
             // Ctrl+S saves as the results pane does, which stages this form's open field.
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
@@ -622,10 +615,8 @@ impl Render for Inspector {
                     pane.update(cx, |p, cx| p.save_edits(window, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
-                if let Some(t) = this.tab.as_ref().filter(|_| !this.editing(cx)) {
-                    t.read(cx).model().clone().update(cx, |m, cx| m.redo(cx));
-                }
+            .on_action(cx.listener(|this, _: &RedoEdit, window, cx| {
+                this.step_history(true, window, cx);
             }))
             .flex()
             .flex_col()

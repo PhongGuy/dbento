@@ -10,44 +10,13 @@ pub(super) const OPENING: &str = "Opening a file";
 // What a settled question goes on to do; boxed, since settling a transaction starts it over.
 type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
-/// The work one tab would lose if its workspace closed.
-pub(super) struct TabRisk {
-    tab: EntityId,
-    /// The staged edits' stamp, when there are any.
-    edits: Option<u64>,
-    /// Each unapplied value panel draft: its editor and text.
-    drafts: Vec<(EntityId, SharedString)>,
-    /// Each open field whose text cannot be staged.
-    fields: Vec<OpenField>,
-    /// The run whose statement would be cancelled.
-    run: Option<u64>,
-    /// Its title and SQL, when they could not be written as a draft.
-    unkept: Option<(String, String)>,
-}
-
-impl TabRisk {
-    fn is_nothing(&self) -> bool {
-        self.edits.is_none()
-            && self.drafts.is_empty()
-            && self.fields.is_empty()
-            && self.run.is_none()
-            && self.unkept.is_none()
-    }
-
-    // Whether agreeing to lose `agreed` covers losing this: the same work, or less of it.
-    fn within(&self, agreed: &TabRisk) -> bool {
-        self.tab == agreed.tab
-            && (self.edits.is_none() || self.edits == agreed.edits)
-            && self.drafts.iter().all(|d| agreed.drafts.contains(d))
-            && self.fields.iter().all(|f| agreed.fields.contains(f))
-            && (self.run.is_none() || self.run == agreed.run)
-            && (self.unkept.is_none() || self.unkept == agreed.unkept)
-    }
-}
-
 // Stages what is typed in `tab`'s open cell and field editors, so it counts as an edit; the
 // fields whose text cannot be staged stay open and are returned.
-fn settle(tab: &Entity<QueryTab>, window: &mut Window, cx: &mut Context<Shell>) -> Vec<OpenField> {
+pub(super) fn settle(
+    tab: &Entity<QueryTab>,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> Vec<OpenField> {
     let pane = tab.read(cx).results_pane().clone();
     pane.update(cx, |p, cx| p.settle_editors(window, cx))
 }
@@ -87,28 +56,6 @@ pub(super) fn script_text(script: &Path) -> Result<String, String> {
 }
 
 impl Shell {
-    /// The work every open tab would lose if the workspace closed now.
-    pub(super) fn at_risk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<TabRisk> {
-        let panel = self.value_panel.clone();
-        self.tabs
-            .iter()
-            .map(|tab| {
-                let fields = settle(tab, window, cx);
-                let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
-                let t = tab.read(cx);
-                let m = t.model().read(cx);
-                TabRisk {
-                    tab: tab.entity_id(),
-                    edits: (!m.edits().is_empty()).then(|| m.edits().stamp()),
-                    drafts: panel.read(cx).draft_texts(tab.entity_id(), cx),
-                    fields,
-                    run: (m.running() || m.settling()).then(|| m.run_id()),
-                    unkept: unkept.then(|| (t.title(), t.sql(cx))),
-                }
-            })
-            .collect()
-    }
-
     /// Opens `script` on `target`, picked in a dialog. On what is open already it opens beside
     /// the other tabs; a target that cannot open is refused before anything closes, and any
     /// other replaces what is open once work not in `agreed` was asked about.
@@ -117,7 +64,7 @@ impl Shell {
         target: ScriptTarget,
         script: PathBuf,
         text: String,
-        agreed: Vec<TabRisk>,
+        agreed: Stakes,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -163,7 +110,7 @@ impl Shell {
     // not in `agreed` was asked about. Another question on screen keeps the user's attention.
     fn replace_open(
         &mut self,
-        agreed: Vec<TabRisk>,
+        agreed: Stakes,
         then: Then,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -181,10 +128,7 @@ impl Shell {
                 shell.replace_open(agreed, then, window, cx)
             });
         }
-        // An agreed form is closed by then, so one with changes is always new.
-        let now = self.at_risk(window, cx);
-        let asked = |risk: &TabRisk| risk.is_nothing() || agreed.iter().any(|a| risk.within(a));
-        if !self.form_unsaved(cx) && now.iter().all(asked) {
+        if self.stakes(Leaving::Workspace, window, cx).within(&agreed) {
             return then(self, window, cx);
         }
         self.guard_discard(OPENING, window, cx, then);
