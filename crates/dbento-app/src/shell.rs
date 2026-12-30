@@ -144,9 +144,11 @@ use crate::workspace_reload::{
 };
 
 mod at_stake;
+mod focus;
 mod left_tabs;
 mod replace;
 use at_stake::{Leaving, Stakes};
+use focus::FocusRepair;
 use replace::{OPENING, field_detail, script_text, settle, settle_all};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
@@ -908,6 +910,7 @@ pub struct Shell {
     snippets_again: bool,
     // Why changes in `snippets/` go unnoticed, while they do.
     snippets_watch_problem: Option<String>,
+    focus_repair: FocusRepair,
 }
 
 impl Shell {
@@ -1185,6 +1188,7 @@ impl Shell {
             snippets_loading: false,
             snippets_again: false,
             snippets_watch_problem: None,
+            focus_repair: FocusRepair::default(),
         };
         // The OS close goes through `request_close`; a shell already gone lets it close.
         let this = cx.weak_entity();
@@ -4271,6 +4275,7 @@ impl Shell {
         self.snippets_watch_problem = None;
         self.snippet_store.update(cx, |store, _| store.clear());
         self.stop_team(cx);
+        self.land_focus(window, cx);
     }
 
     fn clear_workspace(&mut self) {
@@ -9125,6 +9130,7 @@ pub(crate) fn content_size(window: &Window) -> Size<Pixels> {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_focus(window, cx);
         // The side panels share what the tab area leaves at its minimum, so a narrow window
         // squeezes them instead of pushing the dock out of sight.
         // The expanded record takes the inspector's place; the dock stays open underneath.

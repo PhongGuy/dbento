@@ -137,6 +137,7 @@ mod file_mode;
 mod file_state;
 mod file_unlock;
 mod fk_header;
+mod focus_repair;
 mod folder_edits;
 mod follow_reference;
 mod format_keys;
