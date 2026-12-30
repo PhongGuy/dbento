@@ -52,9 +52,10 @@ const COMMIT: &str = "(echo $n >> queries/hand.sql; \"$real\" add queries/hand.s
                       user.name=T -c user.email=t@x commit -qm hand queries/hand.sql) >&2";
 
 /// Squashes and pushes as a sync does, with `act` just before git call number `at` of the squash,
-/// then syncs. Returns how many calls the squash made.
-fn squash_with(cancel_out: bool, act: &str, at: usize) -> usize {
-    let (sb, w) = two_saves(cancel_out);
+/// then syncs, all in a twin of `ready`. Returns how many calls the squash made.
+fn squash_with(ready: &Sandbox, cancel_out: bool, act: &str, at: usize) -> usize {
+    let sb = ready.twin(&["mate", "w"]);
+    let w = sb.path().join("w");
     let b = binding(&w);
     let opts = acting(&sb, &format!("[ $n = {at} ]"), act);
     let squashed = squash_unpushed(&b, &opts);
@@ -101,11 +102,12 @@ fn squash_with(cancel_out: bool, act: &str, at: usize) -> usize {
 fn at_every_call(act: &str) {
     let mut lost = Vec::new();
     for cancel_out in [false, true] {
-        let calls = squash_with(cancel_out, act, 0);
+        let ready = &two_saves(cancel_out).0;
+        let calls = squash_with(ready, cancel_out, act, 0);
         assert!(calls >= 8, "{calls} calls");
         std::thread::scope(|s| {
             let runs: Vec<_> = (1..=calls)
-                .map(|at| s.spawn(move || squash_with(cancel_out, act, at)))
+                .map(|at| s.spawn(move || squash_with(ready, cancel_out, act, at)))
                 .collect();
             for (at, run) in runs.into_iter().enumerate() {
                 if run.join().is_err() {
