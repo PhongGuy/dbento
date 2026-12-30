@@ -8,7 +8,22 @@ use crate::record_form::OpenField;
 /// What the questions say drops the work when a file is opened over it.
 pub(super) const OPENING: &str = "Opening a file";
 
-type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
+/// What replaces the open workspace.
+pub(super) enum Open {
+    Welcome,
+    Workspace(PathBuf),
+    /// A database file or a script. While its question is up, a newer path in `os_open_pending`
+    /// takes its place.
+    File(PathBuf),
+    Script(ScriptOpen),
+}
+
+/// A script's `text`, read from `script`, on its way to the target picked for it.
+pub(super) struct ScriptOpen {
+    pub(super) target: ScriptTarget,
+    pub(super) script: PathBuf,
+    pub(super) text: String,
+}
 
 /// One way out of the open workspace, carried from answer to answer.
 pub(super) struct Exit {
@@ -16,12 +31,8 @@ pub(super) struct Exit {
     pub(super) verb: &'static str,
     /// The folder of the workspace being left, None when none was open.
     pub(super) dir: Option<PathBuf>,
-    /// The folder about to open, which must still open when the work goes.
-    pub(super) into: Option<PathBuf>,
-    /// Whether the file in `os_open_pending` is what opens.
-    pub(super) os_open: bool,
-    /// Closes the workspace and opens what follows.
-    pub(super) then: Then,
+    /// What opens in its place, which must still open when the work goes.
+    pub(super) into: Open,
 }
 
 // Stages what is typed in `tab`'s open cell and field editors, so it counts as an edit; the
@@ -47,6 +58,55 @@ pub(super) fn script_text(script: &Path) -> Result<String, String> {
     }
 }
 
+// The real path of the database file at `db`, or why it is none.
+fn database_file(db: &Path) -> Result<PathBuf, String> {
+    match resolve_file(db)? {
+        (real, kind) if kind != FileKind::Script => Ok(real),
+        _ => Err(format!("{}: not a database file", db.display())),
+    }
+}
+
+/// The real path of the database file or script at `path`, or why it cannot open.
+pub(super) fn openable(path: &Path) -> Result<PathBuf, String> {
+    let (real, kind) = resolve_file(path)?;
+    if kind == FileKind::Script {
+        script_text(&real)?;
+    }
+    Ok(real)
+}
+
+// Why connection `conn` of the workspace in `dir` cannot open.
+fn connection_in(dir: &Path, conn: &str) -> Result<(), String> {
+    let ws = Workspace::open(dir).map_err(|e| e.to_string())?;
+    match ws.connections().iter().any(|c| c.name() == conn) {
+        true => Ok(()),
+        false => Err(script_target_gone(conn)),
+    }
+}
+
+impl Open {
+    // The error's title and text when this cannot open now.
+    fn refusal(&self) -> Option<(&'static str, String)> {
+        const FILE: &str = "Cannot open file";
+        const WORKSPACE: &str = "Cannot open workspace";
+        let (title, tried) = match self {
+            Open::Welcome => return None,
+            Open::Workspace(dir) => (
+                WORKSPACE,
+                Workspace::open(dir).map(drop).map_err(|e| e.to_string()),
+            ),
+            Open::File(path) => (FILE, openable(path).map(drop)),
+            Open::Script(s) => match &s.target {
+                ScriptTarget::File(db) => (FILE, database_file(db).map(drop)),
+                ScriptTarget::Connection { workspace, conn } => {
+                    (WORKSPACE, connection_in(workspace, conn))
+                }
+            },
+        };
+        tried.err().map(|why| (title, why))
+    }
+}
+
 impl Shell {
     /// Opens `script` on `target`, picked in a dialog. On what is open already it opens beside
     /// the other tabs; a target that cannot open is refused before anything closes, and any
@@ -63,18 +123,12 @@ impl Shell {
         if self.closing {
             return;
         }
+        // On what is open already the script opens beside the other tabs.
         if let Some(ws) = &self.workspace {
             match &target {
                 ScriptTarget::File(db) => {
-                    let real = match resolve_file(db) {
-                        Ok((real, kind)) if kind != FileKind::Script => real,
-                        Ok(_) => {
-                            let e = format!("{}: not a database file", db.display());
-                            return show_error("Cannot open file", e, window, cx);
-                        }
-                        Err(e) => return show_error("Cannot open file", e, window, cx),
-                    };
-                    if self.file.as_ref().is_some_and(|f| f.path == real) {
+                    let real = database_file(db).ok();
+                    if real.is_some() && self.file.as_ref().map(|f| &f.path) == real.as_ref() {
                         return self.bind_script_to_file(script, text, window, cx);
                     }
                 }
@@ -82,19 +136,17 @@ impl Shell {
                     if std::fs::canonicalize(workspace).is_ok_and(|real| real == ws.dir()) {
                         return self.bind_script_to(conn, script, text, window, cx);
                     }
-                    if let Err(e) = Workspace::open(workspace) {
-                        return show_error("Cannot open workspace", e.to_string(), window, cx);
-                    }
                 }
             }
         }
-        let open = move |shell: &mut Self, window: &mut Window, cx: &mut Context<Self>| match target
-        {
-            ScriptTarget::File(db) => shell.open_script_on(db, script, text, window, cx),
-            ScriptTarget::Connection { workspace, conn } => {
-                shell.open_script_in(workspace, &conn, script, text, window, cx)
-            }
-        };
+        let into = Open::Script(ScriptOpen {
+            target,
+            script,
+            text,
+        });
+        if self.cannot_open(&into, window, cx) {
+            return;
+        }
         if self.asking.is_some() {
             eprintln!("dbento: skipped opening a script: another question is open");
             return;
@@ -102,16 +154,16 @@ impl Shell {
         let exit = Exit {
             verb: OPENING,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
-            into: None,
-            os_open: false,
-            then: Box::new(open),
+            into,
         };
         self.leave_workspace_for(exit, Some(agreed), window, cx);
     }
 
-    /// Runs `exit.then` once every open transaction has ended and work not in `agreed` was asked
-    /// about. Every answer comes back here, so it ends only what was named. Nothing happens once
-    /// the window closes, another workspace is open or another question is on screen.
+    /// Closes the workspace and opens `exit.into` once every open transaction has ended and work
+    /// not in `agreed` was asked about. Every answer comes back here, so it ends only what was
+    /// named, and a target that went away meanwhile is refused with the workspace left as it is.
+    /// Nothing happens once the window closes, another workspace is open or another question is
+    /// on screen.
     pub(super) fn leave_workspace_for(
         &mut self,
         exit: Exit,
@@ -126,7 +178,7 @@ impl Shell {
         if !dir.is_none_or(|dir| self.still_in(dir, STALE_DIALOG, window, cx)) {
             return;
         }
-        let (verb, os_open) = (exit.verb, exit.os_open);
+        let (verb, os_open) = (exit.verb, matches!(exit.into, Open::File(_)));
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
             if self.asking.is_some() || self.txn_asking {
@@ -153,10 +205,14 @@ impl Shell {
             }
             return;
         }
-        if exit
-            .into
-            .is_some_and(|dir| self.cannot_open(&dir, window, cx))
+        // A newer file took the place of the one first asked about.
+        let mut into = exit.into;
+        if let Open::File(path) = &mut into
+            && let Some(newer) = self.os_open_pending.take()
         {
+            *path = newer;
+        }
+        if self.cannot_open(&into, window, cx) {
             return;
         }
         // Closed now, so a later step finds only what was opened since.
@@ -166,26 +222,36 @@ impl Shell {
         for held in &now.work {
             held.dialog.close(window, cx);
         }
-        (exit.then)(self, window, cx);
+        match into {
+            Open::Welcome => self.leave_workspace(window, cx),
+            Open::Workspace(dir) => self.open_workspace(dir, window, cx),
+            Open::File(path) => self.open_file(path, window, cx),
+            Open::Script(s) => match s.target {
+                ScriptTarget::File(db) => self.open_script_on(db, s.script, s.text, window, cx),
+                ScriptTarget::Connection { workspace, conn } => {
+                    self.open_script_in(workspace, &conn, s.script, s.text, window, cx);
+                }
+            },
+        }
     }
 
-    /// Whether `dir` cannot open in place of the open workspace, which an error then says. The
+    /// Whether `into` cannot open in place of the open workspace, which an error then says. The
     /// welcome view shows its own error instead.
     pub(super) fn cannot_open(
         &mut self,
-        dir: &Path,
+        into: &Open,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.workspace.is_none() {
             return false;
         }
-        let Err(e) = Workspace::open(dir) else {
+        let Some((title, why)) = into.refusal() else {
             return false;
         };
         self.refresh_recents();
         cx.notify();
-        show_error("Cannot open workspace", e.to_string(), window, cx);
+        show_error(title, why, window, cx);
         true
     }
 }

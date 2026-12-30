@@ -155,7 +155,7 @@ use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
 use hop_ask::HopRoom;
-use replace::{Exit, OPENING, script_text};
+use replace::{Exit, OPENING, Open, openable, script_text};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -4095,24 +4095,24 @@ impl Shell {
         }
         // From an open workspace, the same folder (by any path) is a no-op and one that cannot
         // open is refused before anything closes; the welcome view shows its own error instead.
-        if let (Some(dir), Some(ws)) = (&target, &self.workspace) {
-            if std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir()) {
-                return;
-            }
-            if self.cannot_open(dir, window, cx) {
-                return;
-            }
+        if let (Some(dir), Some(ws)) = (&target, &self.workspace)
+            && std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir())
+        {
+            return;
         }
-        let verb = match target {
-            Some(_) => "Switching workspaces",
-            None => "Closing the workspace",
+        let into = target.map_or(Open::Welcome, Open::Workspace);
+        if self.cannot_open(&into, window, cx) {
+            return;
+        }
+        let verb = if matches!(into, Open::Welcome) {
+            "Closing the workspace"
+        } else {
+            "Switching workspaces"
         };
         let exit = Exit {
             verb,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
-            into: target.clone(),
-            os_open: false,
-            then: Box::new(move |shell, window, cx| shell.enter(target, window, cx)),
+            into,
         };
         self.leave_workspace_for(exit, None, window, cx);
     }
@@ -4127,13 +4127,7 @@ impl Shell {
         }
         // With a workspace open a bad file is refused in a dialog; the welcome view instead
         // goes the `open_file` way, which shows its own error.
-        let resolved = resolve_file(&path).and_then(|(canonical, kind)| {
-            if kind == FileKind::Script {
-                script_text(&canonical)?;
-            }
-            Ok(canonical)
-        });
-        let canonical = match resolved {
+        let canonical = match openable(&path) {
             Ok(canonical) => canonical,
             Err(e) if self.workspace.is_some() => {
                 return show_error("Cannot open file", e, window, cx);
@@ -4159,26 +4153,13 @@ impl Shell {
             return;
         }
         // No question is up, so whatever an earlier one left behind (its Keep) is stale.
-        self.os_open_pending = Some(canonical);
+        self.os_open_pending = None;
         let exit = Exit {
             verb: OPENING,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
-            into: None,
-            os_open: true,
-            then: Box::new(|shell, window, cx| {
-                if let Some(path) = shell.os_open_pending.take() {
-                    shell.open_file(path, window, cx);
-                }
-            }),
+            into: Open::File(canonical),
         };
         self.leave_workspace_for(exit, None, window, cx);
-    }
-
-    fn enter(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        match target {
-            Some(dir) => self.open_workspace(dir, window, cx),
-            None => self.leave_workspace(window, cx),
-        }
     }
 
     // Closes the workspace's tabs and catalog sessions, keeping their drafts and saved
