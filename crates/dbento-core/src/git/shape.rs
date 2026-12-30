@@ -190,7 +190,7 @@ fn linked_file(path: &[u8], found: Found) -> SyncError {
 }
 
 /// What `meta`, read without following a link, tells of.
-fn found(meta: std::fs::Metadata) -> Found {
+pub(super) fn found(meta: std::fs::Metadata) -> Found {
     if meta.is_symlink() {
         Found::Link
     } else if meta.is_dir() {

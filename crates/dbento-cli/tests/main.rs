@@ -57,6 +57,8 @@ mod cli_team_conflicts;
 #[cfg(all(feature = "team", unix))]
 mod cli_team_folder;
 #[cfg(all(feature = "team", unix))]
+mod cli_team_left_out;
+#[cfg(all(feature = "team", unix))]
 mod cli_team_submodules;
 mod cli_torture;
 mod cli_update;

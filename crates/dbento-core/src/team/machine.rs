@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::OpenConflict;
 use super::Role;
-use crate::git::{Refusal, TeamDeletes};
+use crate::git::{LeftOut, Refusal, TeamDeletes};
 
 /// Where a bound folder's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,9 @@ pub struct SyncStatus {
     pub note: Option<String>,
     /// The conflicts that wait for the user's choice, by path and newest first, whatever the state.
     pub conflicts: Vec<OpenConflict>,
+    /// The files that stay on this machine though the user may not know, as the last sync that ended
+    /// well or a later look found them; what [`team_left_out`](crate::team_left_out) tells.
+    pub left_out: Vec<LeftOut>,
     /// The last failure, until a sync ends well. Files that were put back are told until the user
     /// has asked for something or saved a file as well.
     pub failed: Option<SyncFailure>,
@@ -75,6 +78,8 @@ pub struct SyncFailure {
     pub text: String,
     /// What the server refused, when that is the reason and it was in this run.
     pub refusal: Option<Refusal>,
+    /// Whether the sync itself went well, and only which files stay on this machine cannot be told.
+    pub look: bool,
 }
 
 impl SyncFailure {
@@ -84,6 +89,15 @@ impl SyncFailure {
             at,
             text: text.into(),
             refusal: None,
+            look: false,
+        }
+    }
+
+    /// What stays on this machine could not be told at `at` for the reason `text`.
+    pub(crate) fn of_look(at: SystemTime, text: String) -> SyncFailure {
+        SyncFailure {
+            look: true,
+            ..SyncFailure::new(at, text)
         }
     }
 
@@ -98,6 +112,7 @@ impl SyncFailure {
             at,
             text: format!("{what}: {}", refusal.rows().join("; ")),
             refusal: Some(refusal),
+            look: false,
         }
     }
 }
@@ -179,7 +194,8 @@ pub(crate) enum Cycle {
 pub(crate) enum Action {
     Run(Cycle),
     Poll,
-    /// Only list the conflicts and see whether an open question still stands, without the server.
+    /// Only list the conflicts and what stays here, and see whether an open question still stands,
+    /// without the server.
     Look,
     /// Nothing until this time, or until the next input when `None`.
     Wait(Option<Instant>),
@@ -230,8 +246,8 @@ pub(crate) struct Machine {
     stream_up: bool,
     last_alive: Instant,
     next_poll: Instant,
-    /// A conflict is listed.
-    conflicts: bool,
+    /// A conflict is listed, or a file that stays on this machine.
+    listed: bool,
     /// A failure stands that a retry may end.
     failing: bool,
     next_look: Instant,
@@ -253,7 +269,7 @@ impl Machine {
             stream_up: false,
             last_alive: now,
             next_poll: now + timing.poll_every,
-            conflicts: false,
+            listed: false,
             failing: false,
             next_look: now + timing.poll_every,
         }
@@ -269,11 +285,11 @@ impl Machine {
         self.dirty
     }
 
-    /// Told before each step whether a conflict is listed and whether a failure stands that a retry
-    /// may end. The one is looked at and the other retried at the poll's pace, however alive the
-    /// notice stream is.
-    pub(crate) fn attend(&mut self, conflicts: bool, failing: bool) {
-        self.conflicts = conflicts;
+    /// Told before each step whether a conflict or a file that stays here is listed and whether a
+    /// failure stands that a retry may end. The one is looked at and the other retried at the poll's
+    /// pace, however alive the notice stream is.
+    pub(crate) fn attend(&mut self, listed: bool, failing: bool) {
+        self.listed = listed;
         self.failing = failing;
     }
 
@@ -440,9 +456,9 @@ impl Machine {
         self.due_now || self.debounce_at.is_some()
     }
 
-    /// When the conflicts and the missing files are looked at next, which needs git but no server.
+    /// When what is listed and the missing files are looked at next, which needs git but no server.
     fn look_at(&self) -> Option<Instant> {
-        let any = self.conflicts || self.asking();
+        let any = self.listed || self.asking();
         (any && self.hold != Hold::GitMissing).then_some(self.next_look)
     }
 

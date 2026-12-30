@@ -80,7 +80,8 @@ pub(crate) enum TeamCommand {
     #[command(after_long_help = "\
 Exit codes:
   0  the folder is in sync, or Ctrl-C ended --watch
-  1  the sync failed or was interrupted, or a saved conflict cannot be read
+  1  the sync failed or was interrupted, or a saved conflict or what stays on this machine
+     cannot be read
   2  the server refused the push
   3  the command line is wrong
   4  a conflict is open
@@ -107,7 +108,7 @@ Exit codes:
     #[command(group(clap::ArgGroup::new("choice").required(true)), after_long_help = "\
 Exit codes:
   0  the conflict is settled and no other is left
-  1  it failed, or another saved conflict cannot be read
+  1  it failed, or another saved conflict or what stays on this machine cannot be read
   2  the server refused the push
   3  the command line is wrong
   4  the conflict is settled and another conflict is open

@@ -14,6 +14,8 @@ pub(crate) struct Told {
     failure: Option<SyncFailure>,
     /// Files that were put back, which no later sync takes back: only the user, by going on.
     put_back: Option<SyncFailure>,
+    /// Why nobody knows which files stay on this machine, until a look can tell.
+    look: Option<SyncFailure>,
     /// Something to know that is no failure, until the user goes on.
     notice: Option<SyncFailure>,
     /// When the last cycle ended.
@@ -49,6 +51,20 @@ impl Told {
         self.failure = None;
     }
 
+    /// The files that stay on this machine were looked for: `failed` is why that cannot be told.
+    pub(crate) fn looked(&mut self, failed: Option<SyncFailure>) {
+        // The same reason keeps its time, so that it is told once.
+        let is_same = |old: &SyncFailure| failed.as_ref().is_some_and(|new| new.text == old.text);
+        if !self.look.as_ref().is_some_and(is_same) {
+            self.look = failed;
+        }
+    }
+
+    /// Whether the last look for the files that stay here failed.
+    pub(crate) fn is_look_due(&self) -> bool {
+        self.look.is_some()
+    }
+
     /// A cycle ended.
     pub(crate) fn cycled(&mut self, now: Instant) {
         self.cycled = Some(now);
@@ -78,10 +94,11 @@ impl Told {
         self.failure.as_ref().is_some_and(|f| f.refusal.is_none())
     }
 
-    /// The failure to show, or, while the sync is `well`, the notice.
+    /// The failure to show, the failed look, or, while the sync is `well`, the notice.
     pub(crate) fn shown(&self, well: bool) -> Option<&SyncFailure> {
         let notice = self.notice.as_ref().filter(|_| well);
-        self.failure.as_ref().or(self.put_back.as_ref()).or(notice)
+        let failure = self.failure.as_ref().or(self.put_back.as_ref());
+        failure.or(self.look.as_ref()).or(notice)
     }
 }
 
@@ -139,6 +156,23 @@ mod tests {
         assert_eq!(text(&early), Some("put back"), "no sync ended well yet");
         early.went_well();
         assert_eq!(text(&early), None);
+    }
+
+    #[test]
+    fn a_failed_look_is_told_until_one_succeeds_and_below_a_failure() {
+        let mut told = Told::default();
+        let later = SyncFailure::new(SystemTime::UNIX_EPOCH + OWN, "look");
+        told.looked(Some(why("look")));
+        told.looked(Some(later));
+        assert_eq!(told.shown(false), Some(&why("look")), "told once");
+        told.failed(why("boom"), false);
+        assert_eq!(text(&told), Some("boom"));
+        told.went_well();
+        told.seen();
+        assert_eq!(text(&told), Some("look"));
+        assert!(!told.may_be_over(), "no sync is due for it");
+        told.looked(None);
+        assert_eq!(text(&told), None);
     }
 
     #[test]

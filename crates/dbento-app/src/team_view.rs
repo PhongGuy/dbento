@@ -1,13 +1,14 @@
 //! What the app shows of a team sync: the status-bar chip with its retry, the panel listing why
 //! the server refused a push, the banner of any other failure, the question before many files are
-//! deleted or emptied for the team, and a row per saved version of a conflicted file.
+//! deleted or emptied for the team, a row per saved version of a conflicted file, and a quiet row per
+//! reason files stay on this machine.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use dbento_core::{
-    ConflictKind, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere, SyncError, SyncState,
-    display_key,
+    ConflictKind, LeftOut, LeftOutWhy, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere,
+    SyncError, SyncState, display_key,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -48,7 +49,15 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
             n => format!("Conflicts in {n} files"),
         },
         SyncState::Synced if view.waiting => "Not synced yet".to_owned(),
-        SyncState::Synced => "Synced".to_owned(),
+        SyncState::Synced => match view
+            .left_out
+            .iter()
+            .map(|left| left.paths.len())
+            .sum::<usize>()
+        {
+            0 => "Synced".to_owned(),
+            n => format!("Synced, {n} only here"),
+        },
         SyncState::Committing => "Saving".to_owned(),
         SyncState::Pulling => "Pulling".to_owned(),
         SyncState::Pushing => "Pushing".to_owned(),
@@ -67,16 +76,28 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
     }
 }
 
-/// The chip's tooltip: the open question, or why a read-only folder is not following. A failure
-/// has its own banner.
+/// How many reasons files stay on this machine the tooltip names.
+const TOLD: usize = 3;
+
+/// The chip's tooltip: the open question, why a read-only folder is not following, or why files stay
+/// on this machine, also where their row is hidden. A failure has its own banner.
 pub fn chip_detail(view: &TeamView) -> Option<String> {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "only two states carry a detail; every other one has none"
+        reason = "only these states carry a detail; every other one has none"
     )]
     match &view.state {
         SyncState::Unconfirmed(asked) => Some(asked.to_string()),
         SyncState::ReadOnly => view.note.clone(),
+        SyncState::Synced if !view.left_out.is_empty() => {
+            let left = view.left_out.iter().take(TOLD).map(ToString::to_string);
+            let more = match view.left_out.len().saturating_sub(TOLD) {
+                0 => None,
+                1 => Some("and 1 more reason".to_owned()),
+                n => Some(format!("and {n} more reasons")),
+            };
+            Some(left.chain(more).collect::<Vec<_>>().join("\n"))
+        }
         _ => None,
     }
 }
@@ -227,7 +248,9 @@ fn retry_button(id: &'static str, says: &'static str, session: &Entity<TeamSessi
 pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let view = session.read(cx).view()?;
     let failed = view.failed.as_ref().filter(|f| f.refusal.is_none())?;
-    let (text, says) = if view.is_well() {
+    let (text, says) = if failed.look {
+        (failed.text.clone(), "Retry")
+    } else if view.is_well() {
         (failed.text.clone(), "Dismiss")
     } else {
         (format!("Sync failed: {}", failed.text), "Retry")
@@ -413,6 +436,72 @@ fn add_again(id: &str) -> String {
 
 /// The most room, in pixels, that the rows of the conflicts take before they scroll.
 pub const CONFLICTS_HEIGHT: f32 = 216.;
+
+/// The most room, in pixels, that the rows of the files left out take before they scroll.
+pub const LEFT_OUT_HEIGHT: f32 = 128.;
+
+/// `team-left-out`, which scrolls past [`LEFT_OUT_HEIGHT`], with a row `team-left-out-row` for each
+/// reason files stay on this machine: `team-left-out-text` and `team-left-out-hide`, keyed by place
+/// with `part_id`. Whatever the sync is doing, they stay, so the window below does. None without any.
+pub fn left_out_rows(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let rows: Vec<AnyElement> = session
+        .read(cx)
+        .left_out()
+        .enumerate()
+        .map(|(at, left)| {
+            let at = at.to_string();
+            let (session, why) = (session.clone(), left.why.clone());
+            let hide = button(part_id("team-left-out-hide", &at), "Hide")
+                .accessibility_label(hide_name(left))
+                .on_click(move |_, _, cx| {
+                    session.update(cx, |t, cx| t.hide_left_out(why.clone(), cx));
+                });
+            let text = label(
+                part_id("team-left-out-text", &at),
+                left.to_string(),
+                theme::dim(cx),
+            );
+            banner_row(part_id("team-left-out-row", &at), cx)
+                .role(Role::Status)
+                .test_support()
+                .child(v_flex().flex_1().min_w_0().child(text))
+                .child(hide)
+                .into_any_element()
+        })
+        .collect();
+    let list = v_flex()
+        .id("team-left-out")
+        .test_support()
+        .flex_none()
+        .max_h(px(LEFT_OUT_HEIGHT));
+    (!rows.is_empty()).then(|| {
+        list.children(rows)
+            .scrolls(ScrollbarAxis::Vertical)
+            .into_any_element()
+    })
+}
+
+/// What the Hide button of `left` is read out as, since there may be several.
+fn hide_name(left: &LeftOut) -> String {
+    let about = match &left.why {
+        LeftOutWhy::Rule { file, pattern, .. } => {
+            format!("\"{}\" in {}", display_key(pattern), display_key(file))
+        }
+        LeftOutWhy::Link => "links".to_owned(),
+        LeftOutWhy::Name { pattern } => format!("names like \"{}\"", display_key(pattern)),
+        LeftOutWhy::Repository => "git repositories".to_owned(),
+        LeftOutWhy::Unreadable => "folders that cannot be read".to_owned(),
+        LeftOutWhy::RootRepository { .. }
+        | LeftOutWhy::Root(_)
+        | LeftOutWhy::Local
+        | LeftOutWhy::Behind
+        | _ => {
+            let first = left.paths.first();
+            first.map_or_else(String::new, |path| display_key(path))
+        }
+    };
+    format!("Hide the note about {about}")
+}
 
 /// The key of `conflict`'s row for `part_id`. It stands for this version of the path alone, so a
 /// row keeps its id while others come and go.

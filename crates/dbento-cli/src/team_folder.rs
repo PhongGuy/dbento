@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     ApiError, BindingRecord, CancelFlag, CloneError, FolderSync, FolderSyncError, GitError,
-    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SubmoduleMove, SyncConfig,
-    SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
+    GitOptions, JoinError, LeftOut, OpenConflict, Refusal, ServerUrl, Settle, SubmoduleMove,
+    SyncConfig, SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
     TeamResolveError, TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key,
     secret_env_var, team_bring_back, team_conflicts, team_join, team_question, team_resolve,
     team_sync, unpushed,
@@ -22,6 +22,7 @@ use crate::confirm::{confirm, stdin_is_terminal};
 use crate::interrupt::Interrupt;
 use crate::team::{api_failed, failed};
 use crate::team_conflicts::{Commands, gone, list, print_conflicts, refused};
+use crate::team_left_out;
 
 const NOT_BOUND: &str = "not a team workspace; join it with `dbento team join`";
 
@@ -50,9 +51,9 @@ pub(crate) fn join(
     }
 }
 
-/// Prints the binding of `dir`, its last failure, the question the next sync would ask and every
-/// open conflict. It changes nothing, waits for no lock and asks no server: "signed in" means a
-/// stored token.
+/// Prints the binding of `dir`, its last failure, the question the next sync would ask, every open
+/// conflict and the files that stay here. It changes nothing, waits for no lock and asks no server:
+/// "signed in" means a stored token.
 pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) -> Exit {
     let data = match TeamFile::new(&paths.team).load() {
         Ok(data) => data,
@@ -117,6 +118,7 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
     for error in &listed.errors {
         println!("error: {error}");
     }
+    team_left_out::in_status(paths, dir);
     Exit::Ok
 }
 
@@ -140,7 +142,7 @@ pub(crate) enum Answer {
 }
 
 /// One sync of the folder bound at or around `dir`, and then every conflict still open, which
-/// [`Listed::exit`](crate::team_conflicts::Listed::exit) counts in.
+/// [`Listed::exit`](crate::team_conflicts::Listed::exit) counts in, and the files that stay here.
 pub(crate) async fn sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
@@ -158,7 +160,11 @@ pub(crate) async fn sync(
     // Outside a team workspace the error has said so, and nothing is listed.
     let listed = list(paths, dir, &git);
     listed.print(&commands);
-    listed.exit(done.unwrap_or(Exit::Failed))
+    let exit = listed.exit(done.unwrap_or(Exit::Failed));
+    match done {
+        Some(Exit::Ok | Exit::Conflicted) => team_left_out::after_sync(paths, dir, exit),
+        _ => exit,
+    }
 }
 
 /// The commands for the folder bound at or around `dir`.
@@ -334,8 +340,13 @@ pub(crate) fn resolve(
         }
         (_, _, rel) => (rel.unwrap_or_default().to_owned(), "version"),
     };
+    let mut synced = false;
     let exit = match team_resolve(tokens, paths, dir, &rel, &how, &base) {
-        Ok(Some(done)) => print_sync(&done),
+        Ok(Some(done)) => {
+            let exit = print_sync(&done);
+            synced = matches!(exit, Exit::Ok | Exit::Conflicted);
+            exit
+        }
         Ok(None) => {
             eprintln!(
                 "kept {} as it is in the folder; deleted your saved {dropped}",
@@ -356,7 +367,12 @@ pub(crate) fn resolve(
     };
     let left = list(paths, dir, &base);
     left.print(&commands);
-    left.exit(exit)
+    let exit = left.exit(exit);
+    if synced {
+        team_left_out::after_sync(paths, dir, exit)
+    } else {
+        exit
+    }
 }
 
 /// Forgets the binding of the folder at or around `dir`; the files and history stay.
@@ -450,6 +466,8 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
         code: Arc::clone(&code),
         last: Mutex::new(None),
         open: Mutex::new(Vec::new()),
+        left_out: Mutex::new(Vec::new()),
+        unknown: Mutex::new(None),
     };
     let show = move |status| printer.show(status);
     let binding = rec.to_binding(&folder);
@@ -512,7 +530,7 @@ fn watch_lost(reason: &str) {
 type EndState = (SyncState, Option<String>, Option<SystemTime>);
 
 /// Turns `--watch` statuses into lines: one per new end state, none for progress, and the open
-/// conflicts whenever they are others than before.
+/// conflicts and the files that stay here whenever they are others than before.
 struct Printer {
     commands: Commands,
     name: String,
@@ -522,12 +540,38 @@ struct Printer {
     /// The path and code of each conflict printed last, and what was told of a repository: its
     /// commands are out of date once the team moves on.
     open: Mutex<Vec<(String, String, Option<SubmoduleMove>)>>,
+    /// The files that stay here, as printed last.
+    left_out: Mutex<Vec<LeftOut>>,
+    /// Why that could not be told, as printed last.
+    unknown: Mutex<Option<String>>,
 }
 
 impl Printer {
     fn show(&self, status: SyncStatus) {
         let conflicts = status.conflicts.clone();
+        let (left_out, reads) = (status.left_out.clone(), status.state == SyncState::ReadOnly);
+        let unknown = status.failed.as_ref().filter(|failed| failed.look);
+        let unknown = unknown.map(|failed| failed.text.clone());
         self.show_end(status);
+        self.show_conflicts(&conflicts);
+        let mut told = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
+        if *told != unknown {
+            if let Some(why) = &unknown {
+                println!("error: {why}");
+            }
+            *told = unknown;
+        }
+        let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        if !team_left_out::is_same_note(&last, &left_out) {
+            // For a reader the files stay all the same: they send nothing.
+            if !reads {
+                team_left_out::changed(&left_out);
+            }
+            *last = left_out;
+        }
+    }
+
+    fn show_conflicts(&self, conflicts: &[OpenConflict]) {
         let now: Vec<_> = conflicts
             .iter()
             .map(|c| (c.path.clone(), c.code.clone(), c.submodule.clone()))
@@ -539,7 +583,7 @@ impl Printer {
         if now.is_empty() {
             println!("all conflicts settled");
         } else {
-            print_conflicts(&self.commands, &conflicts);
+            print_conflicts(&self.commands, conflicts);
         }
         *open = now;
     }
