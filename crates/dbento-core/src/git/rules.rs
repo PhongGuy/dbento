@@ -1,7 +1,7 @@
 //! The rules of every `.gitignore` that is gone or empty in the folder: until the user has said yes
 //! to losing them, what they hid must neither be sent nor stored.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -37,6 +37,8 @@ pub(super) struct Lost {
 /// Every `.gitignore` that was lost, one at least.
 pub(super) struct OldRules {
     pub(super) lost: Vec<Lost>,
+    /// Whether these are all the rules there are, whatever the folder has.
+    alone: bool,
 }
 
 impl OldRules {
@@ -67,7 +69,8 @@ impl OldRules {
                 text: text(dir, id, opts)?,
             });
         }
-        Ok(Some(OldRules { lost }).filter(|rules| !rules.lost.is_empty()))
+        let rules = OldRules { lost, alone: false };
+        Ok(Some(rules).filter(|rules| !rules.lost.is_empty()))
     }
 
     /// The rules in the blobs `files`, each with its path and whether that is empty now. The branch
@@ -86,7 +89,7 @@ impl OldRules {
             })
         });
         let lost = lost.collect::<Result<_, SyncError>>()?;
-        Ok(OldRules { lost })
+        Ok(OldRules { lost, alone: false })
     }
 
     /// Those of `files` that the lost rules hid, with all others that count. When git does not tell,
@@ -152,7 +155,7 @@ impl OldRules {
                 let to = on_disk(&tree, &rules);
                 match self.lost.iter().find(|lost| lost.path == rules) {
                     Some(lost) if there(lost) => fs::write(to, &lost.text)?,
-                    None if has_rules(dir, &rules) => {
+                    None if !self.alone && has_rules(dir, &rules) => {
                         fs::write(to, fs::read(on_disk(dir, &rules))?)?;
                     }
                     _ => {}
@@ -173,6 +176,36 @@ impl OldRules {
         let out = local(&list, dir, aside)?;
         Ok(paths(&out).map(<[u8]>::to_vec).collect())
     }
+}
+
+/// Those of `files` that the rules of any of `commits` hide, where each goes by all rules of that
+/// commit and by none of the folder's.
+pub(super) fn hid_by(
+    dir: &Path,
+    commits: &[String],
+    files: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    let (mut seen, mut hid) = (HashSet::new(), BTreeSet::new());
+    let mut rest = files.to_vec();
+    for commit in commits {
+        if rest.is_empty() {
+            break;
+        }
+        // Most commits that change one file of rules have the others in common, or undo each other.
+        let rules = in_commit(dir, commit, opts)?;
+        if !seen.insert(rules.clone()) {
+            continue;
+        }
+        let files = rules.iter().map(|(path, id)| (&path[..], &id[..], false));
+        let all = OldRules {
+            alone: true,
+            ..OldRules::of(dir, files, opts)?
+        };
+        hid.extend(all.hid(dir, &rest, opts)?);
+        rest.retain(|path| !hid.contains(*path));
+    }
+    Ok(hid)
 }
 
 /// Every `.gitignore` with rules that `commit` has where a sync looks, and the id of its text.

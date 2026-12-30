@@ -36,7 +36,7 @@ fn idle_app(
 }
 
 /// Opens the edit dialog through the row's edit button, as a user does.
-fn edit_form(
+pub(crate) fn edit_form(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     shell: &Entity<dbento_app::shell::Shell>,
@@ -47,7 +47,7 @@ fn edit_form(
     shell.read_with(cx, |s, _| s.connection_form().cloned().unwrap())
 }
 
-fn set(
+pub(crate) fn set(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     f: &Entity<dbento_app::connection_dialog::ConnectionForm>,

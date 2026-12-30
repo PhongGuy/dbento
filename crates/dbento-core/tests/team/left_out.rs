@@ -97,8 +97,8 @@ fn a_rule_of_a_teammate_that_hides_new_queries_is_told_with_them() {
         left.to_string(),
         "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \"queries/\", hides new \
          files like it. To share it, run git add -f on it, then sync. To share all such files, \
-         remove the line; that can also send files it hides for teammates. To keep such files to \
-         yourself, add \"queries/\" to .git/info/exclude."
+         remove the line. Dbento then asks about the ones here, but it can also send files it hides \
+         for teammates with an older Dbento. To keep such files to yourself, add \"queries/\" to .git/info/exclude."
     );
     for n in 1..5 {
         write(&w, &format!("queries/{n}.sql"), "new\n");
@@ -106,12 +106,12 @@ fn a_rule_of_a_teammate_that_hides_new_queries_is_told_with_them() {
     let said = only(&sb, &w).to_string();
     let start = "5 files stay on this machine: queries/1.sql, queries/2.sql, queries/3.sql and 2 \
                  more. Line 2 of .gitignore, \"queries/\", hides new files like these. To share \
-                 them, run git add -f on each, then sync. To share all such files, remove the line; ";
+                 them, run git add -f on each, then sync. To share all such files, remove the line. ";
     assert!(said.starts_with(start), "{said}");
 }
 
 #[test]
-fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
+fn removing_the_line_ends_the_note_and_leaves_the_file_to_be_asked_about() {
     for (rules, after) in [("*.tmp\nqueries/\n", "*.tmp\n"), ("queries/\n", "")] {
         let sb = Sandbox::new();
         let (w, mate) = with_rules(&sb, RULES, rules);
@@ -126,16 +126,18 @@ fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
             sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
         } else {
             synced(&sb, &w);
+            assert_eq!(crate::private::held(&sb, &w), [NEW]);
         }
         assert_eq!(told(&sb, &w), []);
         pulled(&sb, &mate);
-        assert_eq!(read(&mate, NEW).as_deref(), Some("new\n"));
+        let sent = after.is_empty().then_some("new\n");
+        assert_eq!(read(&mate, NEW).as_deref(), sent);
         assert_eq!(read(&mate, RULES).as_deref(), Some(after));
     }
 }
 
 #[test]
-fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone() {
+fn adding_one_by_force_sends_it_alone_and_no_file_of_another_kind_is_told() {
     let sb = Sandbox::new();
     let (w, mate) = with_rules(&sb, RULES, "*.db\nqueries/\n");
     for path in [
@@ -148,21 +150,8 @@ fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone
     ] {
         write(&w, &format!("queries/{path}"), "mine\n");
     }
-    let sends =
-        |what: &str| format!("remove the line; that can also send {what} from here, and files");
-    let left = only(&sb, &w);
-    assert_eq!(left.paths, [NEW]);
-    assert!(left.to_string().contains(&sends("queries/.env")), "{left}");
     write(&w, "queries/customers.csv", "mine\n");
-    let left = only(&sb, &w);
-    let two = "queries/.env and queries/customers.csv";
-    assert!(left.to_string().contains(&sends(two)), "{left}");
-    for n in 1..4 {
-        write(&w, &format!("queries/{n}.txt"), "mine\n");
-    }
-    let left = only(&sb, &w);
-    let many = "queries/.env, queries/1.txt, queries/2.txt and 2 more";
-    assert!(left.to_string().contains(&sends(many)), "{left}");
+    assert_eq!(only(&sb, &w).paths, [NEW]);
 
     sb.git(&w, &["add", "-f", NEW]);
     synced(&sb, &w);
@@ -173,7 +162,7 @@ fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone
 }
 
 #[test]
-fn files_that_come_and_go_beside_an_open_one_are_not_among_the_others() {
+fn files_that_come_and_go_beside_an_open_one_change_nothing() {
     let sb = Sandbox::new();
     let (w, _) = with_rules(&sb, RULES, "queries/\n");
     write(&w, NEW, "mine\n");
@@ -190,13 +179,6 @@ fn files_that_come_and_go_beside_an_open_one_are_not_among_the_others() {
         write(&w, &format!("queries/{name}"), "x\n");
     }
     assert_eq!(only(&sb, &w), before);
-    let kept = [".env", ".swp.txt", "a.swp", "notes.tmp"];
-    for name in kept {
-        write(&w, &format!("queries/{name}"), "x\n");
-    }
-    let said = only(&sb, &w).to_string();
-    let named = "send queries/.env, queries/.swp.txt, queries/a.swp and 1 more from here";
-    assert!(said.contains(named), "{said}");
 }
 
 /// Follows what a note of `left` advises for whoever wants no note.
@@ -258,17 +240,35 @@ fn the_printed_line_silences_every_reason_whatever_the_team_lets_through() {
 }
 
 #[test]
+fn a_kept_file_is_in_no_note_even_if_a_rule_hides_it_again() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\n");
+    write(&w, NEW, "mine\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.tmp\n");
+    synced(&sb, &w);
+    assert_eq!(crate::private::held(&sb, &w), [NEW]);
+    assert_eq!(told(&sb, &w), [], "the question tells of it");
+    let paths = crate::private::bind(&sb, &w, "write");
+    let kept = dbento_core::team_keep_here(&paths, &w, &sb.options());
+    assert!(kept.unwrap().is_some());
+    assert_eq!(told(&sb, &w), []);
+    write(&w, RULES, "queries/\n");
+    write(&w, "queries/later.sql", "mine\n");
+    synced(&sb, &w);
+    assert_eq!(only(&sb, &w).paths, ["queries/later.sql"]);
+}
+
+#[test]
 fn a_silent_file_leaves_the_others_told() {
     let sb = Sandbox::new();
     let (w, _) = with_rules(&sb, RULES, "queries/\n");
-    for path in ["a.sql", "b.sql", "c.txt", "d.txt"] {
+    for path in ["a.sql", "b.sql"] {
         write(&w, &format!("queries/{path}"), "x\n");
     }
-    write(&w, EXCLUDE, "queries/a.sql\nqueries/c.txt\n");
+    write(&w, EXCLUDE, "queries/a.sql\n");
     let left = only(&sb, &w);
     assert_eq!(left.paths, ["queries/b.sql"]);
-    let only_d = "can also send queries/d.txt from here, and files";
-    assert!(left.to_string().contains(only_d), "{left}");
 }
 
 #[test]
@@ -1112,17 +1112,25 @@ fn the_status_has_the_files_in_every_later_state_and_after_a_restart() {
 
 #[cfg(feature = "watch")]
 #[test]
-fn a_rule_that_goes_ends_the_note_and_the_file_is_sent_by_itself() {
+fn a_rule_that_goes_ends_the_note_and_the_file_is_asked_about_by_itself() {
     let l = live("write");
     let sync = std::sync::Arc::new(running(&l, "*.tmp\nqueries/\n", l.sb.options()));
     let watching = crate::live::watched(&l.ws, &sync);
     let from = l.seen.mark();
     write(&l.ws, RULES, "*.tmp\n");
-    assert!(eventually(|| l.origin_show(NEW).as_deref() == Some("new\n")));
-    assert_eq!(l.origin_show(RULES).as_deref(), Some("*.tmp\n"));
-    l.seen.wait(from, |s| {
-        s.left_out.is_empty() && s.state == SyncState::Synced && !s.waiting
+    assert!(eventually(
+        || l.origin_show(RULES).as_deref() == Some("*.tmp\n")
+    ));
+    let end = l.seen.wait(from, |s| {
+        s.held_back.is_some() && s.state == SyncState::Synced && !s.waiting
     });
+    assert!(end.left_out.is_empty(), "{end:?}");
+    assert_eq!(end.held_back.unwrap().paths(), [NEW]);
+    for status in l.seen.since(from) {
+        let both = status.held_back.is_some() && !status.left_out.is_empty();
+        assert!(!both, "told twice: {status:?}");
+    }
+    assert_eq!(l.origin_show(NEW), None);
     drop(watching);
 }
 

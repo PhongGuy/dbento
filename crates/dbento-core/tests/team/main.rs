@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod advice;
+mod answers;
 mod api;
 mod both_changed;
 mod clone;
@@ -22,6 +23,7 @@ mod merge;
 #[cfg(unix)]
 mod pinned;
 mod potluck;
+mod private;
 mod pull;
 mod push;
 mod refusal;

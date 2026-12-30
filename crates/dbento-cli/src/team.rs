@@ -77,6 +77,9 @@ pub(crate) enum TeamCommand {
     /// folder or empty there, the sync asks before it takes them from the whole team. Without a
     /// terminal, and with `--watch`, it stops there with exit code 6 and prints the two commands
     /// that answer.
+    ///
+    /// A file that a rule in `.gitignore` kept on this machine stays here once the rule is gone, and
+    /// everything else syncs. The sync names such files and prints the two commands that answer.
     #[command(after_long_help = "\
 Exit codes:
   0  the folder is in sync, or Ctrl-C ended --watch
@@ -86,19 +89,29 @@ Exit codes:
   3  the command line is wrong
   4  a conflict is open
   5  signed out of the server
-  6  files are missing or empty and the question about them has no answer yet")]
+  6  files are missing or empty and the question about them has no answer yet, or --share had
+     the code of other files")]
     Sync {
         /// Keep syncing on every save and server change until Ctrl-C.
-        #[arg(long, conflicts_with_all = ["delete", "bring_back"])]
+        #[arg(long, conflicts_with_all = ["delete", "bring_back", "share", "keep_here"])]
         watch: bool,
         /// Sync anyway: delete the missing files and empty the empty ones for the whole team. The
         /// code comes from the question, and counts only for the files that one named.
-        #[arg(long, value_name = "CODE", conflicts_with = "bring_back")]
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["bring_back", "share", "keep_here"])]
         delete: Option<String>,
         /// Put every missing file of the team's back first, and the text of every empty one, a
         /// single one too.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["share", "keep_here"])]
         bring_back: bool,
+        /// Send the files that a rule kept on this machine until it went, or that you kept here. The
+        /// code comes from the question or the status, and counts only for the files that one named. To
+        /// share only some of them, add those with "git add", then sync.
+        #[arg(long, value_name = "CODE", conflicts_with = "keep_here")]
+        share: Option<String>,
+        /// Keep the files that wait for that answer on this machine for good, and those that were shared
+        /// but not sent yet, then sync.
+        #[arg(long)]
+        keep_here: bool,
     },
     /// Settle one conflict: put your saved version in the file's place, save it beside the file, or
     /// drop it.
@@ -178,11 +191,15 @@ pub(crate) async fn run(workspace: Option<&Path>, cmd: TeamCommand) -> Exit {
             watch,
             delete,
             bring_back,
+            share,
+            keep_here,
         } => {
-            let answer = match delete {
-                Some(code) => Answer::Delete(code),
-                None if bring_back => Answer::BringBack,
-                None => Answer::Ask,
+            let answer = match (delete, share) {
+                (Some(code), _) => Answer::Delete(code),
+                (None, Some(code)) => Answer::Share(code),
+                (None, None) if bring_back => Answer::BringBack,
+                (None, None) if keep_here => Answer::KeepHere,
+                (None, None) => Answer::Ask,
             };
             match folder() {
                 Ok(dir) if watch => team_folder::watch(tokens, &paths, &dir),

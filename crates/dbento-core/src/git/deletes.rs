@@ -788,7 +788,7 @@ pub(super) fn before_save(
     }
 
     let rules = OldRules::lost(dir, head, &since.base, opts)?;
-    let disk = on_disk_now(dir, rules.as_ref(), opts)?;
+    let disk = on_disk_now(dir, head, rules.as_ref(), opts)?;
     let now = changes(dir, &since.base, &disk.tree, opts)?;
     let unsaved = since.unsaved(dir, head, &disk.tree, &now, opts)?;
     let theirs = since.theirs(dir, opts)?;
@@ -997,7 +997,7 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Brought
         unsent: Vec::new(),
     });
     let rules = OldRules::lost(dir, &head, &since.base, opts)?;
-    let disk = on_disk_now(dir, rules.as_ref(), opts)?;
+    let disk = on_disk_now(dir, &head, rules.as_ref(), opts)?;
     let tree = disk.tree;
     let now = changes(dir, &since.base, &tree, opts)?;
     let theirs = since.theirs(dir, opts)?;
