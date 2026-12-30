@@ -5,7 +5,8 @@ use std::time::Duration;
 use dbento_core::{Engine, ExecuteError, leading_keyword};
 
 use crate::keymap::plus_keys;
-use crate::results_pane::{displayed, format_rows};
+use crate::results::ResultStore;
+use crate::results_pane::{displayed, format_rows, loaded_rows, rest_unsearched};
 use crate::run_target::body_start;
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::{Aftermath, HELD_WRITE, StatementResult};
@@ -134,7 +135,8 @@ pub enum Unloaded {
 /// " with ..." when unbound), or "Table not loaded" for a refused one; an ended result with
 /// columns and no rows "No rows", "No rows match <filter> and the column filters" with what is
 /// set of the two, or that it failed late, was stopped before any arrived or had
-/// its rows freed by a close; else None.
+/// its rows freed by a close. Loaded rows that all fail their column filters say so, ended or
+/// not, and whether more exist; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
@@ -156,6 +158,18 @@ pub fn empty_text(
         });
     }
     let r = &results[body_subject(results, selected)?];
+    if none_match(&r.store) {
+        let loaded = r.store.rows();
+        let verb = if loaded == 1 { "matches" } else { "match" };
+        let more = match rest_unsearched(r.store.end()) {
+            true => ". More rows are not loaded.",
+            false => "",
+        };
+        return Some(format!(
+            "None of the {} {verb} the column filters{more}",
+            loaded_rows(loaded)
+        ));
+    }
     let empty = r.store.end().is_some() && !r.store.columns().is_empty() && r.store.rows() == 0;
     let stopped = matches!(r.store.end(), Some(StatementEnd::Stopped { reason, .. })
         if cut_on_purpose(*reason));
@@ -172,6 +186,11 @@ pub fn empty_text(
         None if column_filters > 0 => "No rows match the column filters".to_owned(),
         None => "No rows".to_owned(),
     })
+}
+
+/// Whether loaded rows are there and the column filters over them hide every one.
+pub fn none_match(store: &ResultStore) -> bool {
+    store.is_filtered() && store.rows() > 0 && store.shown() == 0
 }
 
 /// A failed statement's error as the body shows it.

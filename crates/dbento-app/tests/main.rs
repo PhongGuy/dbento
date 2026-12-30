@@ -42,6 +42,7 @@ mod close_result;
 mod close_results_view;
 mod close_tab_ask;
 mod column_drift;
+mod column_filter_footer;
 mod column_filter_keys;
 mod column_filter_model;
 mod column_filter_races;

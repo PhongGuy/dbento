@@ -65,7 +65,7 @@ use crate::record::{record_at, record_position};
 use crate::record_form::{OpenField, RecordForm};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
-    error_copy_text, error_view_timed, jump_target, result_body,
+    error_copy_text, error_view_timed, jump_target, none_match, result_body,
 };
 use crate::results::{OwnLimit, ResultStore};
 use crate::runner::{PARK_AT_CAP, StatementEnd, StopReason};
@@ -233,6 +233,45 @@ pub fn row_count(n: u64, more: bool) -> String {
         true => format!("{}+ rows", group_digits(n)),
         false => format_rows(n),
     }
+}
+
+/// Whether rows may exist that are not loaded: no end yet, truncated or stopped.
+pub fn rest_unsearched(end: Option<&StatementEnd>) -> bool {
+    match end {
+        None
+        | Some(
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. } | StatementEnd::Failed(_),
+        ) => true,
+        Some(StatementEnd::Complete(_) | StatementEnd::Skipped | StatementEnd::Planned) => false,
+    }
+}
+
+/// "1,000 loaded rows".
+pub(crate) fn loaded_rows(n: u64) -> String {
+    let noun = if n == 1 { "row" } else { "rows" };
+    format!("{} loaded {noun}", group_digits(n))
+}
+
+/// What the column filters left of the loaded rows: "12 of 1,000 loaded rows match", with
+/// ", the rest is not searched" when `rest`.
+pub fn match_text(shown: u64, loaded: u64, rest: bool) -> String {
+    let verb = if loaded == 1 { "matches" } else { "match" };
+    let rest = if rest {
+        ", the rest is not searched"
+    } else {
+        ""
+    };
+    format!("{} {verb}{rest}", match_short(shown, loaded))
+}
+
+/// [`match_text`] from the first footer level: "12 of 1,000 loaded rows".
+pub fn match_short(shown: u64, loaded: u64) -> String {
+    format!("{} of {}", group_digits(shown), loaded_rows(loaded))
+}
+
+/// [`match_text`] once the footer is compact, in place of the row count: "12 of 1,000 loaded".
+pub fn match_compact(shown: u64, loaded: u64) -> String {
+    format!("{} of {} loaded", group_digits(shown), group_digits(loaded))
 }
 
 /// The one phrase for rows past those loaded.
@@ -3263,21 +3302,31 @@ impl ResultsPane {
 
 impl ResultsPane {
     /// Why the grid is empty, over its body: just below a header of height `header` when the
-    /// result has columns, else centred; a filtered browse adds Clear filter.
+    /// result has columns, else centred, with the button that clears what hides the rows. Read
+    /// out as it changes unless the text counts rows that are still `streaming`.
     fn empty_overlay(
         &self,
         text: String,
         header: Option<Pixels>,
-        clearable: bool,
+        clears: Option<Clears>,
+        streaming: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let clear = clearable.then(|| {
+        let clear = clears.map(|clears| {
+            let label = match clears {
+                Clears::Browse => "Clear filter",
+                Clears::Loaded(_) => "Clear column filters",
+            };
             Button::new("result-clear-filter")
                 .ghost()
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
-                .label("Clear filter")
-                .on_click(cx.listener(|this, e, window, cx| this.clear_all_filters(e, window, cx)))
+                .label(label)
+                .accessibility_label(label)
+                .on_click(cx.listener(move |this, e, window, cx| match clears {
+                    Clears::Browse => this.clear_all_filters(e, window, cx),
+                    Clears::Loaded(stmt) => this.clear_loaded(stmt, e, window, cx),
+                }))
         });
         div()
             .absolute()
@@ -3297,7 +3346,10 @@ impl ResultsPane {
             .child(
                 message_text(text.clone())
                     .id("result-empty")
-                    .role(Role::Status)
+                    .map(|d| match streaming {
+                        true => d.role(Role::Label).aria_value(text.clone()),
+                        false => d.role(Role::Status),
+                    })
                     .aria_label(text)
                     .test_support(),
             )
@@ -4291,8 +4343,18 @@ impl Render for ResultsPane {
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable =
-            m.any_open() && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty()));
+        // Loaded rows that are all hidden come back by clearing what hides them, not the browse.
+        let hidden = current.filter(|&ix| none_match(&results[ix].store));
+        let clears = match hidden {
+            Some(ix) => Some(Clears::Loaded(ix)),
+            None if m.any_open()
+                && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty())) =>
+            {
+                Some(Clears::Browse)
+            }
+            None => None,
+        };
+        let streaming = hidden.is_some() && m.running();
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4412,6 +4474,11 @@ impl Render for ResultsPane {
                 }
                 _ => None,
             };
+            // A failure, a write or a statement that never ran has no rows to count.
+            let counts_rows = !failed && status.is_none() && plan_shown.is_none();
+            let (shown_rows, loaded) = (r.store.shown(), r.store.rows());
+            let matching = (counts_rows && r.store.is_filtered())
+                .then(|| match_text(shown_rows, loaded, rest_unsearched(r.store.end())));
             // The footer's level holds while its shape does; a new shape measures from the top.
             let mut h = DefaultHasher::new();
             (
@@ -4434,6 +4501,15 @@ impl Render for ResultsPane {
             m.ledger().is_full().hash(&mut h);
             r.after.hash(&mut h);
             stage.hash(&mut h);
+            // The counts matter only by their digits, or every batch would start the level over.
+            matching
+                .is_some()
+                .then(|| {
+                    let digits = (shown_rows.checked_ilog10(), loaded.checked_ilog10());
+                    let filters = r.store.column_filters().count();
+                    (digits, filters, rest_unsearched(r.store.end()))
+                })
+                .hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
             (
                 self.view == ResultView::Record,
@@ -4705,8 +4781,6 @@ impl Render for ResultsPane {
                         .into_any_element(),
                 )
             });
-            // A failure, a write or a statement that never ran has no rows to count.
-            let counts_rows = !failed && status.is_none() && plan_shown.is_none();
             // A compact footer moves the time and capacity to the row count's tooltip; without a
             // row count to carry them they stay until the last level.
             let off_line = last || (compact && counts_rows);
@@ -4723,6 +4797,53 @@ impl Render for ResultsPane {
                     (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
                 })
                 .flatten();
+            // Beside "12 of 1,000 loaded" a compact footer has no room for the row count, so it
+            // moves to that text's tooltip with the time.
+            let row_count_shown = counts_rows && !(compact && matching.is_some());
+            let clear_loaded = matching
+                .is_some()
+                .then(|| self.loaded_filters_chip(ix, compact, cx))
+                .flatten();
+            let settled = !m.running();
+            let matches = matching.map(|text| {
+                let words = match level {
+                    0 => text.clone(),
+                    1 => match_short(shown_rows, loaded),
+                    _ => match_compact(shown_rows, loaded),
+                };
+                let mut tip = text.clone();
+                if compact {
+                    for line in [Some(rows.as_str()), moved.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        tip = format!("{tip}\n{line}");
+                    }
+                }
+                div()
+                    .id("column-filter-matches")
+                    // A status is read out as it changes, which a stream would do for every batch.
+                    .role(if settled { Role::Status } else { Role::Label })
+                    .accessibility_id("column-filter-matches")
+                    .aria_value(text.clone())
+                    .aria_label(text)
+                    .test_support()
+                    // On a line of its own it wraps under a large font rather than being cut.
+                    .map(|d| match last {
+                        true => d.min_w_0().flex_initial(),
+                        false => d.flex_none().whitespace_nowrap(),
+                    })
+                    .text_color(fg)
+                    .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                    .child(words)
+            });
+            // The last level has no room for both between its buttons, and a cut count would hide
+            // how little was searched, so there they get a line of their own.
+            let (matches, clear_loaded, own_line) = if last {
+                (None, None, matches.map(|count| (count, clear_loaded)))
+            } else {
+                (matches, clear_loaded, None)
+            };
             let capacity = capacity_words.filter(|_| !off_line).map(|t| {
                 div()
                     .id("footer-capacity")
@@ -4780,7 +4901,7 @@ impl Render for ResultsPane {
                                     false => d.gap_3().flex_none(),
                                     true => d.gap_1().flex_initial().min_w_0().overflow_hidden(),
                                 })
-                                .when(counts_rows, |d| {
+                                .when(row_count_shown, |d| {
                                     d.child(
                                         div()
                                             .flex()
@@ -4812,6 +4933,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(count)
                                 .children(local_sort)
+                                .children(matches)
                                 // At the last level the edit strip's own count has to do.
                                 .children(pending.filter(|_| !last).map(|text| {
                                     div()
@@ -4852,6 +4974,7 @@ impl Render for ResultsPane {
                                 .children(auto_paused),
                         )
                         // Buttons sit outside the clipped group so they stay whole; only text clips.
+                        .children(clear_loaded)
                         .children(fill)
                         .children(fetch)
                         .children(resume)
@@ -4872,13 +4995,24 @@ impl Render for ResultsPane {
                 .id("result-footer")
                 .test_support()
                 .flex()
+                .flex_col()
                 .flex_none()
-                .h(px(32.))
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(border)
                 .text_xs()
-                .child(row)
+                .children(own_line.map(|(count, clear)| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .min_h(px(28.))
+                        .px_1()
+                        .child(count)
+                        .children(clear)
+                }))
+                .child(div().flex().flex_none().h(px(31.)).child(row))
                 // The row prepaints first, so its width is known when the footer's is.
                 .on_prepaint(move |bounds, _, cx| {
                     let Some(row) = fits.get() else { return };
@@ -5104,7 +5238,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(empty.map(|text| {
                                     let header = header_shown.then_some(header_height);
-                                    self.empty_overlay(text, header, clearable, cx)
+                                    self.empty_overlay(text, header, clears, streaming, cx)
                                 })),
                         })
                         .children(self.grid_popup.as_ref().map(|(menu, at, ..)| {
@@ -5158,6 +5292,15 @@ fn status_body(id: &'static str, text: String) -> impl IntoElement {
         .px_3()
         .text_sm()
         .child(message_text(text).id("result-message-text").test_support())
+}
+
+/// What the button under an empty grid's text takes away.
+#[derive(Clone, Copy)]
+enum Clears {
+    /// Every filter of the browse, the WHERE text included.
+    Browse,
+    /// The column filters over the loaded rows of this result.
+    Loaded(usize),
 }
 
 /// What the plan view was built from; any change rebuilds it.

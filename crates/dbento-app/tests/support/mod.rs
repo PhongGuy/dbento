@@ -842,6 +842,23 @@ pub fn hover(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<Elemen
     cx.update_window(win, |_, w, cx| w.hover(id, cx)).unwrap();
     cx.run_until_parked();
 }
+/// Makes the window `w` px wide and lets its bars settle on a level.
+pub fn resize(cx: &mut TestAppContext, o: &Opened, w: f32) {
+    cx.simulate_window_resize(o.win, size(px(w), px(800.)));
+    for _ in 0..3 {
+        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+/// Whether hovering `id` raises a tooltip.
+pub fn has_tip(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> bool {
+    hover(cx, o.win, id);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    present(cx, o.win, "tooltip")
+}
 /// Hovers connection `name`'s row, then clicks its gear.
 pub fn gear(cx: &mut TestAppContext, win: AnyWindowHandle, name: &str) {
     hover(cx, win, connection_id(name));
