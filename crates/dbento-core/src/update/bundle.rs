@@ -1,18 +1,34 @@
-//! Installing a `.app` update: a guarded tarball extraction beside the bundle and a directory swap.
+//! Installing a `.app` update: a guarded tarball extraction beside the bundle, then the swap.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::InstallError;
+#[cfg(unix)]
+use super::swap::swap;
+
+/// The folder in the work folder where the old app stands if the disk needs two renames.
+pub(super) const PREVIOUS: &str = "previous";
 
 /// Extracts the `.app` tarball at `archive` beside `bundle` and swaps it in under the bundle's
 /// own name. The archive must be a regular file in `bundle`'s directory. Any failure leaves
-/// `bundle` as it was; the work directory and the archive are always removed.
+/// `bundle` as it was. The archive is always removed, and so is the work directory, unless it
+/// holds the only copy of the app.
 pub(crate) fn install_bundle(
     archive: &Path,
     version: &str,
     bundle: &Path,
+) -> Result<(), InstallError> {
+    install_with(archive, version, bundle, swap)
+}
+
+/// [`install_bundle`] with the swap passed in.
+fn install_with(
+    archive: &Path,
+    version: &str,
+    bundle: &Path,
+    swap: impl FnOnce(&Path, &Path) -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
     let parent = bundle.parent().filter(|d| !d.as_os_str().is_empty());
     let beside = parent.is_some() && archive.parent() == parent && archive != bundle;
@@ -28,22 +44,32 @@ pub(crate) fn install_bundle(
         });
     };
     let work = parent.join(format!(".dbento-update-{version}"));
-    let aside = parent.join(format!(".dbento-old-{version}.app"));
-    // The aside copy is spare only while a bundle is in place; if an earlier swap failed in
-    // both directions it is the only original left, so it is never removed then.
-    let in_place = || std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir());
-    let result = extract_bundle(archive, &work, bundle).and_then(|new| {
-        if in_place() {
-            remove_tree(&aside);
-        }
-        swap_dirs(&new, bundle, &aside)
-    });
-    if in_place() {
-        remove_tree(&aside);
+    // With no app in place, the work directory of a cut-off swap may hold the only copy.
+    if !std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(archive);
+        return Err(InstallError::Io {
+            path: bundle.to_path_buf(),
+            message: "there is no app here to update".into(),
+        });
     }
-    remove_tree(&work);
+    let result = extract_bundle(archive, &work, bundle).and_then(|new| swap(&new, bundle));
+    // Only a clear "not found" says that a failed swap left no original behind.
+    let original = work
+        .join(PREVIOUS)
+        .join(bundle.file_name().unwrap_or_default());
+    let gone = std::fs::symlink_metadata(original).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    if result.is_ok() || gone {
+        remove_tree(&work);
+    }
     let _ = std::fs::remove_file(archive);
     result
+}
+
+/// App bundles are installed on macOS only; Linux compiles the same code to test it.
+#[cfg(not(unix))]
+fn swap(_new: &Path, bundle: &Path) -> Result<(), InstallError> {
+    let unsupported = std::io::Error::from(ErrorKind::Unsupported);
+    Err(failed(bundle, bundle, unsupported))
 }
 
 /// Unpacks the gzip tarball at `archive` into a fresh `work` directory and returns the bundle
@@ -147,16 +173,6 @@ fn check_entry<R: std::io::Read>(
     }
 }
 
-/// Moves `target` to `aside` and `new` into its place. If `new` cannot take the place, the
-/// original goes back, so `target` is never left missing; the error names `target`.
-fn swap_dirs(new: &Path, target: &Path, aside: &Path) -> Result<(), InstallError> {
-    std::fs::rename(target, aside).map_err(|e| failed(target, target, e))?;
-    std::fs::rename(new, target).map_err(|e| {
-        let _ = std::fs::rename(aside, target);
-        failed(target, target, e)
-    })
-}
-
 /// Best-effort removal of `path` without following a link at it.
 fn remove_tree(path: &Path) {
     match std::fs::symlink_metadata(path) {
@@ -209,7 +225,7 @@ pub(crate) fn failed(path: &Path, target: &Path, e: std::io::Error) -> InstallEr
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use super::{install_bundle, swap_dirs};
+    use super::{failed, install_bundle, install_with};
     use crate::update::InstallError;
     use std::fs::Permissions;
     use std::io::Write as _;
@@ -506,15 +522,63 @@ mod tests {
         assert_eq!(mode(&bundle.join("ro")) & 0o777, 0o555);
     }
 
+    // The new app must be in place at every look, however often the bundle is replaced.
     #[test]
-    fn a_failed_swap_restores_the_original() {
+    fn the_app_is_never_missing_while_it_is_replaced() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
-        let (bundle, aside) = (dir.path().join("Dbento.app"), dir.path().join("old.app"));
-        std::fs::create_dir(&bundle).unwrap();
-        std::fs::write(bundle.join("marker"), b"original").unwrap();
-        let missing = dir.path().join("work/Dbento.app");
-        assert!(swap_dirs(&missing, &bundle, &aside).is_err());
-        assert_eq!(std::fs::read(bundle.join("marker")).unwrap(), b"original");
-        assert!(!aside.exists());
+        let bundle = bundle_in(dir.path());
+        let done = AtomicBool::new(false);
+        let missing = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut missing = 0_u32;
+                while !done.load(Ordering::Relaxed) {
+                    missing += u32::from(std::fs::symlink_metadata(&bundle).is_err());
+                }
+                missing
+            });
+            let results: Vec<_> = (0..500)
+                .map(|_| install_bundle(&archive_in(dir.path(), &good("Dbento.app")), V, &bundle))
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            let missing = reader.join().unwrap();
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            missing
+        });
+        assert_eq!(missing, 0, "looks that found no app");
+    }
+
+    // What a kill between the fallback's renames leaves: the only app is in the work folder.
+    #[test]
+    fn an_app_left_in_the_work_folder_is_kept_when_none_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Dbento.app");
+        let kept = dir
+            .path()
+            .join(format!(".dbento-update-{V}/previous/Dbento.app"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("marker"), b"original").unwrap();
+        let archive = archive_in(dir.path(), &good("Dbento.app"));
+        let got = install_bundle(&archive, V, &bundle);
+        assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+        assert_eq!(std::fs::read(kept.join("marker")).unwrap(), b"original");
+        assert!(!archive.exists(), "the refused archive is removed");
+    }
+
+    #[test]
+    fn an_original_that_could_not_go_back_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = bundle_in(dir.path());
+        let archive = archive_in(dir.path(), &good("Dbento.app"));
+        let mut kept = PathBuf::new();
+        let got = install_with(&archive, V, &bundle, |new, bundle| {
+            let previous = new.with_file_name("previous");
+            kept = previous.join("Dbento.app");
+            std::fs::create_dir(&previous).unwrap();
+            std::fs::rename(bundle, &kept).unwrap();
+            Err(failed(bundle, bundle, std::io::Error::other("cut")))
+        });
+        assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+        assert_eq!(old_exe(&kept), b"old exe");
     }
 }

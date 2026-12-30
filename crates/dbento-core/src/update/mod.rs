@@ -9,6 +9,8 @@ mod install;
 mod manifest;
 mod notes;
 mod sign;
+#[cfg(unix)]
+mod swap;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
