@@ -71,7 +71,7 @@ impl Arrange {
     }
 
     /// `run` that calls `look` right before each look at the stop flag, which comes at least
-    /// every 256 rows read.
+    /// every 256 rows whose cells it reads.
     pub fn run_watched(mut self, mut look: impl FnMut()) -> Option<Arranged> {
         let stop = &self.stop;
         let mut stopped = || {

@@ -11,6 +11,9 @@ use super::{Loaded, LocalSort, ResultStore};
 /// Words of 64 rows a search tests between two looks at its stop flag.
 const WORDS_PER_LOOK: usize = ROWS_PER_LOOK / 64;
 
+/// Rows of a sort's order a search goes through between two looks; it reads their bits, no cell.
+const ORDER_PER_LOOK: usize = 4_096;
+
 /// Every filtering column's index and test, in column order; a row must pass them all.
 pub(super) type Tests = Arc<[(usize, CellTest)]>;
 
@@ -104,7 +107,16 @@ impl Search {
             self.bits.push(bits.into());
         }
         self.order = Arc::new(match sort {
-            Some(sort) => passing_sorted(&self.bits, loaded, &sort.order),
+            Some(sort) => {
+                let mut order = Vec::with_capacity(count(&self.bits));
+                for rows in sort.order.chunks(ORDER_PER_LOOK) {
+                    if stopped() {
+                        return None;
+                    }
+                    passing_sorted(&self.bits, loaded, rows, &mut order);
+                }
+                order
+            }
             None => passing(&self.bits, loaded, from, &self.order),
         });
         Some(())
@@ -164,17 +176,15 @@ fn passing(bits: &[Bits], loaded: &Loaded, from: usize, before: &[u32]) -> Vec<u
     order
 }
 
-/// The rows of `sorted` that pass, in its order. It may hold rows of batches without bits, which
-/// no search has seen yet.
-fn passing_sorted(bits: &[Bits], loaded: &Loaded, sorted: &[u32]) -> Vec<u32> {
+/// Adds the rows of `sorted` that pass to `order`, as they come. It may hold rows of batches
+/// without bits, which no search has seen yet.
+fn passing_sorted(bits: &[Bits], loaded: &Loaded, sorted: &[u32], order: &mut Vec<u32>) {
     let passes = |row: u32| {
         loaded.batch_of(row.into()).is_some_and(|(ix, at)| {
             (bits.get(ix)).is_some_and(|bits| bits[at / 64] >> (at % 64) & 1 == 1)
         })
     };
-    let mut order = Vec::with_capacity(count(bits));
     order.extend(sorted.iter().copied().filter(|&row| passes(row)));
-    order
 }
 
 impl ResultStore {
@@ -215,6 +225,17 @@ impl ResultStore {
     /// either.
     pub fn unsearched(&self) -> u64 {
         self.loaded.rows - self.searched()
+    }
+
+    /// The waiting rows a filter has not tested, which placing them would not show; 0 without one.
+    pub fn untested(&self) -> u64 {
+        self.passed.as_ref().map_or(0, |_| self.unsearched())
+    }
+
+    /// The waiting rows that show once the local sort has placed them; 0 under a filter, which
+    /// has to test them first.
+    pub fn unplaced(&self) -> u64 {
+        self.unsearched() - self.untested()
     }
 
     /// Whether a search is on its way that will put another filter in force.
@@ -337,7 +358,11 @@ impl ResultStore {
             return 0;
         };
         passed.order = Arc::new(match &self.local {
-            Some(local) => passing_sorted(&passed.bits, &self.loaded, &local.order),
+            Some(local) => {
+                let mut order = Vec::with_capacity(count(&passed.bits));
+                passing_sorted(&passed.bits, &self.loaded, &local.order, &mut order);
+                order
+            }
             None => passing(&passed.bits, &self.loaded, 0, &[]),
         });
         self.passed = Some(passed);

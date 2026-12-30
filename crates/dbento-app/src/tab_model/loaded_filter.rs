@@ -12,6 +12,18 @@ use crate::results::Arrange;
 /// How long typing rests before it filters the loaded rows.
 pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// How long rows wait for their place in a local sort before the footer says so.
+pub const SORTING_IN_DELAY: Duration = Duration::from_millis(300);
+
+/// A sorted result of which rows have waited for their place without a break.
+pub(super) struct SortingIn {
+    run: u64,
+    stmt: usize,
+    /// They have for [`SORTING_IN_DELAY`].
+    long: bool,
+    _timer: Task<()>,
+}
+
 /// Typed text of one result that waits for its rest to end, and then for a table on its way;
 /// dropping it calls that off.
 pub(super) struct Resting {
@@ -229,6 +241,48 @@ impl TabModel {
         for job in jobs {
             self.arrange_loaded(job, cx);
         }
+        self.time_waiting(cx);
+    }
+
+    /// Times how long rows of sorted results wait for their place; [`Self::search_new`] calls it,
+    /// so a landing that leaves none waiting ends the wait.
+    pub fn time_waiting(&mut self, cx: &mut Context<Self>) {
+        let run = self.run_id;
+        let waits =
+            |m: &Self, stmt: usize| (m.results.get(stmt)).is_some_and(|r| r.store.unplaced() > 0);
+        let mut known = std::mem::take(&mut self.sorting_in);
+        known.retain(|w| w.run == run && waits(self, w.stmt));
+        for stmt in 0..self.results.len() {
+            if !waits(self, stmt) || known.iter().any(|w| w.stmt == stmt) {
+                continue;
+            }
+            let timer = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SORTING_IN_DELAY).await;
+                // Dropping the wait drops this timer, so the one it finds is its own.
+                let _ = this.update(cx, |m, cx| {
+                    if let Some(wait) = m.sorting_in.iter_mut().find(|w| w.stmt == stmt) {
+                        wait.long = true;
+                        cx.notify();
+                    }
+                });
+            });
+            known.push(SortingIn {
+                run,
+                stmt,
+                long: false,
+                _timer: timer,
+            });
+        }
+        self.sorting_in = known;
+    }
+
+    /// How many rows of result `stmt` wait for their place in its local sort, once some have for
+    /// [`SORTING_IN_DELAY`] without a break; None before, so that quick jobs show nothing.
+    pub fn sorting_in(&self, stmt: usize) -> Option<u64> {
+        let mut waits = self.sorting_in.iter();
+        let long = waits.any(|w| w.long && w.run == self.run_id && w.stmt == stmt);
+        let waiting = self.results.get(stmt)?.store.unplaced();
+        (long && waiting > 0).then_some(waiting)
     }
 
     // Runs the job off the main thread and lands its answer on the store that waits for it,

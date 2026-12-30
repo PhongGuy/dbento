@@ -2,7 +2,7 @@
 use crate::support;
 use crate::support::arrange::catch_up;
 use crate::support::{fixture, opened, ready, wait_real};
-use dbento_app::results::ResultStore;
+use dbento_app::results::{Arrange, ResultStore};
 use dbento_app::tab_model::Discard;
 use dbento_core::{CellRef, Sort};
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -115,6 +115,50 @@ fn placed_rows_stand_where_one_sort_puts_them() {
         }
         assert_eq!(s.shown_row(5_000), None);
     }
+}
+
+/// Runs the job `asks` gives over 5,000 rows and releases them at look `end`: the look at which it
+/// stopped, or how many it took.
+fn looks(asks: fn(&mut ResultStore) -> Arrange, end: usize) -> (usize, bool) {
+    let (columns, batches) = support::batches_of(TIES, "SELECT v, w FROM t");
+    let mut s = ResultStore::new(columns);
+    batches.into_iter().for_each(|b| s.push(b));
+    let job = asks(&mut s);
+    let mut looks = 0;
+    let found = job.run_watched(|| {
+        looks += 1;
+        if looks == end {
+            s.release_rows();
+        }
+    });
+    (looks, found.is_some())
+}
+
+#[test]
+fn a_job_stops_midway_in_each_of_its_passes() {
+    // Every row's key is read, then every row is placed: 20 looks each at 256 rows a look.
+    let places: fn(&mut ResultStore) -> Arrange = |s| {
+        let mut waiting = ResultStore::new(s.columns().into());
+        waiting.sort_local(0, true);
+        for b in support::batches_of(TIES, "SELECT v, w FROM t").1 {
+            waiting.push(b);
+        }
+        *s = waiting;
+        s.arrange().unwrap()
+    };
+    assert_eq!(looks(places, usize::MAX), (40, true));
+    for end in [3, 25] {
+        assert_eq!(looks(places, end), (end, false), "it went on");
+    }
+    // Every row is tested, then the sort's order is read for those that pass.
+    let filters: fn(&mut ResultStore) -> Arrange = |s| {
+        s.sort_local(0, true);
+        s.set_column_text(1, "=w3", None);
+        s.filter_scan().unwrap()
+    };
+    let (all, whole) = looks(filters, usize::MAX);
+    assert!(whole && all > 20, "{all} looks");
+    assert_eq!(looks(filters, all), (all, false), "it went on");
 }
 
 #[test]

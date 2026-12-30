@@ -174,6 +174,10 @@ impl Run {
             );
         }
         self.filter = asked.filter;
+        if asked.filter.is_some() {
+            let searched = self.s.searched();
+            assert_eq!(searched, asked.rows, "{what}: it searched all it saw");
+        }
         if asked.sort == self.sort {
             self.placed = self.placed.max(asked.rows);
         }
