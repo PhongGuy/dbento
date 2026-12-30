@@ -197,11 +197,16 @@ impl QueriesPanel {
     fn regroup(&mut self, cx: &mut Context<Self>) {
         if let (Some(ws), Some(queries)) = (&self.workspace, &self.queries) {
             let filter = self.filter.read(cx).value();
+            let marked = |this: &Self| this.highlighted().map(|(n, q)| (n, q.path().to_owned()));
+            let before = marked(self);
             self.lines = lines(ws, queries, &filter);
             // A highlight whose file is gone moves to the first match, or goes without a filter.
             if self.highlighted().is_none() {
                 let first = self.files().next().map(|(_, q)| q.path().to_owned());
                 self.highlight = first.filter(|_| !filter.trim().is_empty());
+            }
+            // Files that come or go above it move the row, maybe out of view.
+            if marked(self) != before {
                 self.show_highlight();
             }
         }
@@ -209,6 +214,10 @@ impl QueriesPanel {
     }
 
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        // The mark belongs to what was typed: without it, Enter would open a file nobody chose.
+        if self.filter.read(cx).value().trim().is_empty() {
+            self.highlight = None;
+        }
         self.regroup(cx);
         self.show_highlight();
     }
@@ -325,7 +334,7 @@ impl QueriesPanel {
                             .test_support()
                             .cursor_pointer()
                             .when(on, |row| row.bg(active))
-                            .hover(|s| s.bg(hover))
+                            .when(!on, |row| row.hover(|s| s.bg(hover)))
                             .tooltip(move |window, cx| theme::tooltip(path.clone(), window, cx))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
                             // The space of a group's mark, so files line up with its name.

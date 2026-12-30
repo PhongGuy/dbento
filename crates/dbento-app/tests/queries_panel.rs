@@ -431,9 +431,7 @@ fn typing_highlights_the_first_match_and_escape_clears_then_closes(cx: &mut Test
 
 #[gpui_kit::test]
 fn the_filter_highlight_and_scroll_survive_a_read(cx: &mut TestAppContext) {
-    let files: Vec<String> = (0..200)
-        .map(|n| format!("queries/lite/q{n:03}.sql"))
-        .collect();
+    let files = many();
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let p = shown(cx, &files);
     p.type_in(cx, "q");
@@ -505,21 +503,99 @@ fn a_list_hidden_by_an_error_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(p.lines(cx), ["[lite]", "> a.sql"]);
 }
 
-#[gpui_kit::test]
-fn clearing_the_filter_keeps_the_highlight_in_view(cx: &mut TestAppContext) {
-    let files: Vec<String> = (0..200)
+// 200 files under lite, named so that they sort by number.
+fn many() -> Vec<String> {
+    (0..200)
         .map(|n| format!("queries/lite/q{n:03}.sql"))
-        .collect();
+        .collect()
+}
+
+#[gpui_kit::test]
+fn emptying_the_filter_clears_the_highlight(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/top.sql", "queries/lite/a.sql"]);
+    for key in ["escape", "backspace"] {
+        p.type_in(cx, "a");
+        assert_eq!(p.lines(cx), ["[lite]", "> a.sql"]);
+        press(cx, p.win, key);
+        assert_eq!(p.filter(cx), "", "{key}");
+        let all = ["[No connection]", "top.sql", "[lite]", "a.sql"];
+        assert_eq!(p.lines(cx), all, "{key}");
+        press(cx, p.win, "enter");
+        assert!(
+            p.asked().is_empty(),
+            "{key}: nothing marked, nothing opened"
+        );
+    }
+    press(cx, p.win, "down");
+    assert_eq!(p.lines(cx)[1], "> top.sql", "the arrows start it again");
+}
+
+#[gpui_kit::test]
+fn a_read_that_moves_the_highlighted_row_keeps_it_in_view(cx: &mut TestAppContext) {
+    let files = many();
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let p = shown(cx, &files);
-    p.type_in(cx, "q150");
-    assert_eq!(p.lines(cx), ["[lite]", "> q150.sql"]);
-    press(cx, p.win, "escape");
+    p.focus_filter(cx);
+    // Down leaves the highlight on the lowest row in view.
+    for _ in 0..60 {
+        press(cx, p.win, "down");
+    }
+    for n in 0..3 {
+        write(p.dir.path(), &format!("queries/lite/a{n}.sql"));
+    }
+    p.refresh(cx);
+    cx.run_until_parked();
     cx.update_window(p.win, |_, w, cx| {
         w.render_frame(cx);
-        let row = w.find(("queries-row", 151usize));
+        let row = w.find(("queries-row", 63usize));
         assert_eq!(row.selected(), Some(true));
         assert!(row.visible());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_highlighted_match_that_goes_gives_the_highlight_to_the_first(cx: &mut TestAppContext) {
+    let files = ["queries/lite/a.sql", "queries/lite/b.sql"];
+    let p = shown(cx, &[files[0], files[1], "queries/top.sql"]);
+    let path = |rel: &str| p.dir.path().join(rel);
+    p.type_in(cx, "lite");
+    press(cx, p.win, "down");
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql", "> b.sql"]);
+    std::fs::rename(path(files[1]), path("queries/lite/c.sql")).unwrap();
+    p.refresh(cx);
+    assert_eq!(p.lines(cx), ["[lite]", "> a.sql", "c.sql"], "renamed");
+    std::fs::remove_file(path(files[0])).unwrap();
+    p.refresh(cx);
+    assert_eq!(p.lines(cx), ["[lite]", "> c.sql"], "removed");
+    press(cx, p.win, "enter");
+    let c = Path::new("queries/lite/c.sql").display().to_string();
+    assert_eq!(p.asked(), [c]);
+}
+
+#[gpui_kit::test]
+fn the_pointer_leaves_the_highlight_as_it_is(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql", "queries/lite/b.sql"]);
+    p.focus_filter(cx);
+    press(cx, p.win, "down");
+    // The fills painted over the whole of row `n`.
+    let fills = |cx: &mut TestAppContext, n: usize| {
+        cx.run_until_parked();
+        cx.update_window(p.win, |_, w, cx| {
+            w.render_frame(cx);
+            let row = w.find(("queries-row", n)).bounds().scale(w.scale_factor());
+            let quads = w.painted_quads().into_iter();
+            quads
+                .filter(|q| q.bounds == row)
+                .map(|q| q.background)
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    let (marked, plain) = (fills(cx, 1), fills(cx, 2));
+    assert_eq!(marked.len(), 1);
+    hover(cx, p.win, ("queries-row", 2usize));
+    assert_ne!(fills(cx, 2), plain, "a plain row answers the pointer");
+    hover(cx, p.win, ("queries-row", 1usize));
+    assert_eq!(fills(cx, 1), marked);
 }
