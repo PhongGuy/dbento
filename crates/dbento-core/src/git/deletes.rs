@@ -17,6 +17,7 @@ use super::land::{
     Change, Entry, begin, changes, forget, nobody, recorded, steady, take_back, undo_landing,
 };
 use super::lock::repo_lock;
+use super::private::{Stuck, read};
 use super::push::Tips;
 use super::rules::{GITIGNORE, OldRules, is_rules};
 use super::shape::{
@@ -52,6 +53,8 @@ pub struct TeamDeletes {
     emptied: BTreeSet<Vec<u8>>,
     /// In a box, as every error of a sync has room for this.
     sends: Box<Sends>,
+    /// Those of `deletes` that moved with their connection to where a rule keeps them here.
+    stuck: Box<[Stuck]>,
 }
 
 /// The new files a sync would send for want of a `.gitignore`.
@@ -68,6 +71,17 @@ impl TeamDeletes {
     /// `/`-separated and sorted; none when the team changed or deleted all that are missing here.
     pub fn paths(&self) -> Vec<String> {
         self.deletes.iter().map(|(path, _)| lossy(path)).collect()
+    }
+
+    /// The same without those that are at a new name in the folder `dir`, where a rule kept them when
+    /// this was asked. Only the question asked anew tells whether that still holds.
+    pub(crate) fn not_moved(&self, dir: &Path) -> Vec<String> {
+        let is_there = |path: &[u8]| {
+            let mut stuck = self.stuck.iter();
+            stuck.any(|s| s.from == path && is_plain_file(dir, &s.to))
+        };
+        let paths = self.deletes.iter().filter(|(path, _)| !is_there(path));
+        paths.map(|(path, _)| lossy(path)).collect()
     }
 
     /// Those of [`paths`](TeamDeletes::paths) that the sync would empty rather than delete.
@@ -201,7 +215,19 @@ impl TeamDeletes {
             others: others.iter().map(|p| p.as_bytes().to_vec()).collect(),
             emptied: BTreeSet::new(),
             sends: Box::default(),
+            stuck: Box::default(),
         }
+    }
+
+    /// The same with files that moved, each from where to where.
+    #[cfg(test)]
+    fn moved(mut self, stuck: &[(&str, &str)]) -> TeamDeletes {
+        let stuck = stuck.iter().map(|(from, to)| Stuck {
+            from: from.as_bytes().to_vec(),
+            to: to.as_bytes().to_vec(),
+        });
+        self.stuck = stuck.collect();
+        self
     }
 
     /// The same with `emptied` of its files empty rather than gone, and `follows` sent as well for
@@ -340,6 +366,7 @@ impl fmt::Display for TeamDeletes {
                 few(&follows)
             )?,
         }
+        self.fmt_stuck(f)?;
         // The yes may be about fewer files than there are to bring back.
         let lost = if paths.len() == 1 { "it" } else { "them" };
         let yes = if self.only_deletes() {
@@ -391,6 +418,34 @@ impl TeamDeletes {
             (gone, n) => write!(f, "Syncing would delete {gone} files and empty {n}")?,
         }
         write!(f, " for the whole team: {named}. ")
+    }
+
+    /// Says where the files are that a rule keeps here under a new name, and how to share them there.
+    fn fmt_stuck(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.stuck[..] {
+            [] => Ok(()),
+            [Stuck { from, to }] => {
+                // Beside other files the word would not say which.
+                let it = if self.missing() == 1 {
+                    "It".to_owned()
+                } else {
+                    few(&[lossy(from)])
+                };
+                write!(
+                    f,
+                    "{it} is now {}, where a rule keeps it on this machine. To share it there, run \
+                     git add -f on it, then sync. ",
+                    few(&[lossy(to)])
+                )
+            }
+            [first, ..] => write!(
+                f,
+                "{} of them moved to where a rule keeps them on this machine, such as {}. To share \
+                 those there, run git add -f on each, then sync. ",
+                self.stuck.len(),
+                few(&[lossy(&first.to)])
+            ),
+        }
     }
 
     /// How a sentence on life without the file at `path` begins.
@@ -455,11 +510,18 @@ fn counts(path: &[u8], empty: bool) -> bool {
 /// Those of `gone`, sorted by path, that did not just move. Each file of `added` stands for one
 /// with its content, which goes by git's own rule for renames, or a pull could take it for another:
 /// one of the same name, else the first. Those that stand for none are left in `added`. Nothing
-/// stands in for `dbento.toml` and `.gitignore`, which work under that name only.
-fn unmoved<'a>(mut gone: Vec<&'a Change>, added: &mut Vec<&Change>) -> Vec<&'a Change> {
+/// stands in for `dbento.toml` and `.gitignore`, which work under that name only, nor for one that is
+/// `stuck`: it is known to be elsewhere.
+fn unmoved<'a>(
+    mut gone: Vec<&'a Change>,
+    added: &mut Vec<&Change>,
+    stuck: &[Stuck],
+) -> Vec<&'a Change> {
     gone.sort_unstable_by_key(|c| c.path.as_slice());
     let mut same: HashMap<&str, Vec<&Change>> = HashMap::new();
-    let may_move = |c: &&Change| c.path != TOML && c.path != GITIGNORE.as_bytes();
+    let may_move = |c: &&Change| {
+        c.path != TOML && c.path != GITIGNORE.as_bytes() && !stuck.iter().any(|s| s.from == c.path)
+    };
     for c in gone.iter().copied().filter(may_move) {
         if let Some(old) = &c.old {
             same.entry(&old.id).or_default().push(c);
@@ -584,6 +646,7 @@ fn missing<'a>(
     now: &'a [Change],
     theirs: &Theirs,
     follows: &[Vec<u8>],
+    stuck: &[Stuck],
 ) -> (Vec<&'a Change>, Vec<&'a Change>) {
     let sent: HashSet<&[u8]> = since.unsent.iter().map(|c| c.path.as_slice()).collect();
     // A file the team has at that path as well is none the push would add.
@@ -597,7 +660,16 @@ fn missing<'a>(
     let by_hand = since.unsent.iter().filter(|c| !is_synced(&c.path));
     let same = |c: &Change| c.is_emptied() && theirs.get(&c.path) == Some(&c.new);
     let gone = synced.chain(by_hand).filter(|c| is_gone(c) && !same(c));
-    (unmoved(gone.collect(), &mut added), added)
+    (unmoved(gone.collect(), &mut added, stuck), added)
+}
+
+/// What the look before a save found.
+#[derive(Default)]
+pub(super) struct Looked {
+    pub(super) agreed: Option<Agreed>,
+    /// The files that a rule keeps here under a new name and that need no other question; `None`
+    /// where there was no telling what the team has.
+    pub(super) stuck: Option<Vec<Stuck>>,
 }
 
 /// What a save may send though the folder has lost rules.
@@ -743,19 +815,20 @@ fn unflag(flag: &str, path: &str) -> Option<String> {
 }
 
 /// Fails with `Unconfirmed` when a save, together with the unsent commits, would leave many of the
-/// team's files deleted or empty, or its `.gitignore`, or would send a file that a lost `.gitignore`
+/// team's files deleted or empty, or its `.gitignore`, or one that a rule keeps here under the new
+/// name of its connection, or would send a file that a lost `.gitignore`
 /// kept here, unless the options carry the yes, and with `FlaggedRules` where no answer could settle
 /// that. `head` is the branch's tip and holds `held`. Touches neither the index nor the folder, and
-/// stores nothing of a new file that lost rules hide. Returns those with what may go without them.
+/// stores nothing of a new file that rules hide. Returns the lost rules with what may go without them.
 pub(super) fn before_save(
     binding: &Binding,
     head: &str,
     held: &[Held],
     opts: &GitOptions,
-) -> Result<Option<Agreed>, SyncError> {
+) -> Result<Looked, SyncError> {
     let dir = binding.dir.as_path();
     let Some(since) = Since::new(binding, head, opts)? else {
-        return Ok(None);
+        return Ok(Looked::default());
     };
     // Counting a file too many is fine here: an ordinary sync has to get by without more calls.
     let files = || held.iter().filter(|h| !h.is_repository());
@@ -784,7 +857,17 @@ pub(super) fn before_save(
     }
     let away: Vec<&[u8]> = away.into_iter().collect();
     if !is_much(&away, holds) && !away.iter().any(|path| is_rules(path)) {
-        return Ok(None);
+        let note = if away.is_empty() {
+            None
+        } else {
+            Some(read(dir, opts)?)
+        };
+        if !note.is_some_and(|note| away.iter().any(|path| note.has_left(path))) {
+            return Ok(Looked {
+                agreed: None,
+                stuck: Some(Vec::new()),
+            });
+        }
     }
 
     let rules = OldRules::lost(dir, head, &since.base, opts)?;
@@ -802,16 +885,24 @@ pub(super) fn before_save(
         Some(rules) => sends(dir, &since, &now, &theirs, (rules, disk.freed), opts)?,
         None => Sends::default(),
     };
-    let (gone, _) = missing(dir, &since, &now, &theirs, &sends.follows);
+    let stuck = disk.stuck;
+    let (gone, _) = missing(dir, &since, &now, &theirs, &sends.follows, &stuck);
     let loses = is_much(&counted(gone.iter().copied()), holds)
         && !gone.iter().all(|c| team_deleted(&theirs, &c.path));
-    if loses || !sends.follows.is_empty() {
+    // However few they are: the file is still here, so its delete is no choice of the user's.
+    let hides = gone
+        .iter()
+        .any(|c| !theirs.contains_key(&c.path) && stuck.iter().any(|stuck| stuck.from == c.path));
+    if loses || hides || !sends.follows.is_empty() {
         let (others, deletes): (Vec<&Change>, Vec<&Change>) =
             gone.into_iter().partition(|c| theirs.contains_key(&c.path));
-        confirm(&deletes, &others, rules.as_ref(), &sends, opts)?;
+        confirm(&deletes, &others, rules.as_ref(), &sends, &stuck, opts)?;
     }
     let follows = sends.follows;
-    Ok(rules.map(|rules| Agreed { rules, follows }))
+    Ok(Looked {
+        agreed: rules.map(|rules| Agreed { rules, follows }),
+        stuck: Some(stuck),
+    })
 }
 
 /// The question the next save would ask, without the repository lock: `None` when it would ask
@@ -882,7 +973,9 @@ pub(crate) fn before_push(
     let agreed = opts.delete.as_ref().map(|yes| &yes.sends.follows[..]);
     let private = |path: &[u8]| has(&sends.follows, path) || has(agreed.unwrap_or_default(), path);
     let gone = all.iter().filter(|c| is_gone(c)).collect();
-    let gone = unmoved(gone, &mut added(&all, |path| !private(path)));
+    let stuck = opts.delete.as_ref().map(|yes| &yes.stuck[..]);
+    let added = &mut added(&all, |path| !private(path));
+    let gone = unmoved(gone, added, stuck.unwrap_or_default());
     let files = counted(gone.iter().copied());
     // An empty folder is the easiest to delete much of.
     let mut loses = is_much(&files, [0; 2]);
@@ -894,7 +987,7 @@ pub(crate) fn before_push(
     if !loses && sends.follows.is_empty() {
         return Ok(());
     }
-    confirm(&gone, &[], rules.as_ref(), &sends, opts)
+    confirm(&gone, &[], rules.as_ref(), &sends, &[], opts)
 }
 
 /// Fails with the question unless the options answer it with yes. That covers the files it named, as
@@ -904,8 +997,11 @@ fn confirm(
     others: &[&Change],
     rules: Option<&OldRules>,
     sends: &Sends,
+    stuck: &[Stuck],
     opts: &GitOptions,
 ) -> Result<(), SyncError> {
+    let lost = |stuck: &&Stuck| deletes.iter().any(|c| c.path == stuck.from);
+    let stuck = stuck.iter().filter(lost).cloned().collect();
     let id = |c: &Change| {
         c.old
             .as_ref()
@@ -922,6 +1018,7 @@ fn confirm(
         others: others.iter().map(|c| c.path.clone()).collect(),
         emptied,
         sends: Box::new(sends.clone()),
+        stuck,
     };
     if let Some(yes) = &opts.delete
         && yes.deletes == deletes.deletes
@@ -1011,7 +1108,7 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Brought
         private = rules.kept(dir, &unsent, |lost| lost.committed, opts)?;
         follows = sends(dir, &since, &now, &theirs, (rules, disk.freed), opts)?.follows;
     }
-    let (gone, added) = missing(dir, &since, &now, &theirs, &follows);
+    let (gone, added) = missing(dir, &since, &now, &theirs, &follows, &disk.stuck);
     // Those the branch lacks as well come from the base.
     let lacks = since.unsent.iter().filter(|c| is_gone(c));
     let lacks: HashSet<&[u8]> = lacks.map(|c| c.path.as_slice()).collect();
@@ -1143,7 +1240,7 @@ fn only_mine<'a>(
         let moved = now.get(path).is_some_and(|b| b.old == c.old);
         is_synced(path) && is_gone(c) && !gone.contains(path) && !moved
     });
-    let mine = unmoved(mine.collect(), &mut added);
+    let mine = unmoved(mine.collect(), &mut added, &[]);
     mine.into_iter().map(|c| c.path.as_slice()).collect()
 }
 
@@ -1548,6 +1645,55 @@ mod tests {
             assert_eq!(asked.to_string(), says);
             assert_eq!(asked.missing(), missing, "{says}");
             assert!(!asked.only_deletes(), "{says}");
+        }
+    }
+
+    #[test]
+    fn the_question_says_where_files_are_that_a_rule_keeps_here_and_its_code_does_not() {
+        let to = ["queries/scratch/a.sql", "queries/scratch/b.sql"];
+        for (deletes, others, moved, says) in [
+            (
+                &["q/a"][..],
+                &[][..],
+                &[("q/a", to[0])][..],
+                "Syncing would delete q/a for the whole team. It is now queries/scratch/a.sql, where \
+                 a rule keeps it on this machine. To share it there, run git add -f on it, then \
+                 sync. Nothing was sent. Delete it for everyone, or bring it back?",
+            ),
+            (
+                &["q/a", "q/b"],
+                &[],
+                &[("q/a", to[0]), ("q/b", to[1])],
+                "Syncing would delete 2 files for the whole team: q/a, q/b. 2 of them moved to where \
+                 a rule keeps them on this machine, such as queries/scratch/a.sql. To share those \
+                 there, run git add -f on each, then sync. Nothing was sent. Delete them for \
+                 everyone, or bring them back?",
+            ),
+            (
+                &["q/a", "q/b"],
+                &[],
+                &[("q/b", to[1])],
+                "Syncing would delete 2 files for the whole team: q/a, q/b. q/b is now \
+                 queries/scratch/b.sql, where a rule keeps it on this machine. To share it there, \
+                 run git add -f on it, then sync. Nothing was sent. Delete them for everyone, or \
+                 bring them back?",
+            ),
+            (
+                &["q/a"],
+                &["q/c"],
+                &[("q/a", to[0])],
+                "2 files are missing here. Syncing would delete q/a for the whole team. The other \
+                 one was changed or deleted by the team and stays as the team has it. q/a is now \
+                 queries/scratch/a.sql, where a rule keeps it on this machine. To share it there, \
+                 run git add -f on it, then sync. Nothing was sent. Delete it for everyone, or bring \
+                 the files back?",
+            ),
+        ] {
+            let plain = TeamDeletes::for_tests(deletes, others);
+            let asked = plain.clone().moved(moved);
+            assert_eq!(asked.to_string(), says);
+            assert_eq!(asked.code(), plain.code());
+            assert!(asked.only_deletes());
         }
     }
 

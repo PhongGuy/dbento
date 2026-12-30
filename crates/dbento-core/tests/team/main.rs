@@ -20,6 +20,7 @@ mod landing;
 mod left_out;
 mod live;
 mod merge;
+mod moved;
 #[cfg(unix)]
 mod pinned;
 mod potluck;

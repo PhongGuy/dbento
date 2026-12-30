@@ -139,33 +139,13 @@ impl OldRules {
         }
         let scratch = tempfile::tempdir()?;
         let tree = scratch.path().join("tree");
-        let mut seen = HashSet::new();
-        for path in files {
-            let folders = folders_of(path).map(|(_, folder)| folder);
-            for folder in [&b""[..]].into_iter().chain(folders) {
-                if !seen.insert(folder) {
-                    continue;
-                }
-                fs::create_dir_all(on_disk(&tree, folder))?;
-                let mut rules = folder.to_vec();
-                if !folder.is_empty() {
-                    rules.push(b'/');
-                }
-                rules.extend(GITIGNORE.as_bytes());
-                let to = on_disk(&tree, &rules);
-                match self.lost.iter().find(|lost| lost.path == rules) {
-                    Some(lost) if there(lost) => fs::write(to, &lost.text)?,
-                    None if !self.alone && has_rules(dir, &rules) => {
-                        fs::write(to, fs::read(on_disk(dir, &rules))?)?;
-                    }
-                    _ => {}
-                }
-            }
-            match fs::File::create_new(on_disk(&tree, path)) {
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-                _ => {}
-            }
-        }
+        plant(&tree, files, |path| {
+            Ok(match self.lost.iter().find(|lost| lost.path == path) {
+                Some(lost) if there(lost) => Some(lost.text.clone()),
+                None if !self.alone && has_rules(dir, path) => Some(fs::read(on_disk(dir, path))?),
+                _ => None,
+            })
+        })?;
         // By an index that holds nothing, every file is a new one.
         let aside = &opts.aside(scratch.path().join("index"));
         let mut at = OsString::from("--work-tree=");
@@ -176,6 +156,38 @@ impl OldRules {
         let out = local(&list, dir, aside)?;
         Ok(paths(&out).map(<[u8]>::to_vec).collect())
     }
+}
+
+/// Makes an empty file in the folder `tree` for each of `files`, and on the way to them each
+/// `.gitignore` for which `rules` has a text.
+pub(super) fn plant(
+    tree: &Path,
+    files: &[&[u8]],
+    rules: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, SyncError>,
+) -> Result<(), SyncError> {
+    let mut seen = HashSet::new();
+    for path in files {
+        let folders = folders_of(path).map(|(_, folder)| folder);
+        for folder in [&b""[..]].into_iter().chain(folders) {
+            if !seen.insert(folder) {
+                continue;
+            }
+            fs::create_dir_all(on_disk(tree, folder))?;
+            let mut at = folder.to_vec();
+            if !folder.is_empty() {
+                at.push(b'/');
+            }
+            at.extend(GITIGNORE.as_bytes());
+            if let Some(text) = rules(&at)? {
+                fs::write(on_disk(tree, &at), text)?;
+            }
+        }
+        match fs::File::create_new(on_disk(tree, path)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Those of `files` that the rules of any of `commits` hide, where each goes by all rules of that
@@ -209,7 +221,7 @@ pub(super) fn hid_by(
 }
 
 /// Every `.gitignore` with rules that `commit` has where a sync looks, and the id of its text.
-fn in_commit(
+pub(super) fn in_commit(
     dir: &Path,
     commit: &str,
     opts: &GitOptions,
@@ -228,6 +240,6 @@ fn in_commit(
 }
 
 /// The text in blob `id`.
-fn text(dir: &Path, id: &str, opts: &GitOptions) -> Result<Vec<u8>, SyncError> {
+pub(super) fn text(dir: &Path, id: &str, opts: &GitOptions) -> Result<Vec<u8>, SyncError> {
     local(&["cat-file", "blob", id], dir, opts)
 }

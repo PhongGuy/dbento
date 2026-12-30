@@ -720,10 +720,11 @@ impl Driver {
     /// Whether the question asked last still stands; `None` without one, or when that cannot be told
     /// now. It does until no file it named is missing: with only some of them back the rest can be
     /// too few to ask about, and no timer may delete those unasked. For the same reason it only stops
-    /// naming those of the user's own files that were moved away.
+    /// naming those of the user's own files that were moved away. Whether a rule still keeps a moved
+    /// file here takes a whole look.
     fn question_stands(&mut self) -> Option<bool> {
         let asked = self.asked.as_ref()?;
-        if self.lacks(asked.paths()) {
+        if self.lacks(asked.not_moved(&self.binding.dir)) {
             self.asked = Some(asked.without_moved(&self.binding.dir));
             return Some(true);
         }

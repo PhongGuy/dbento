@@ -15,7 +15,7 @@ use super::commit::{
 };
 use super::land::undo_landing;
 use super::left_out::{
-    by_name, has_own_rules, hidden, is_no_other, named_folder, our_name, retain_not_private,
+    by_name, has_own_rules, hidden, is_no_other, is_our_name, named_folder, our_name, own_rules,
 };
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
@@ -97,6 +97,22 @@ struct Moved {
     is_gone: bool,
 }
 
+/// A file of the team's that moved with its connection to where a rule keeps it here, unlike before:
+/// a save would take it from the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stuck {
+    pub(super) from: Vec<u8>,
+    pub(super) to: Vec<u8>,
+}
+
+/// The files of the team's that moved to a name under which git does not take them as new.
+#[derive(Debug, Default)]
+pub(super) struct Arrived {
+    /// Those that go along for the team, by their new names.
+    pub(super) follow: Vec<Vec<u8>>,
+    pub(super) stuck: Vec<Stuck>,
+}
+
 /// How the user sent a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
@@ -173,16 +189,22 @@ impl Note {
         }
     }
 
+    /// Whether `path` is where a file of the team's was that has moved with its connection.
+    pub(super) fn has_left(&self, path: &[u8]) -> bool {
+        self.moved.values().any(|m| m.is_gone && m.from == path)
+    }
+
     /// The files of the team's that have moved with their connection to a name under which git does not
     /// take them as new, unlike those of `new`. They count while commit `head` has them under the old
-    /// name and the index not yet under the new one, and where no rule of the user's own hides them.
+    /// name and the index not yet under the new one. One follows where only its new name keeps it here,
+    /// or the same rule of the user's own that hid it before; it is stuck below any other.
     pub(super) fn arrived(
         &self,
         dir: &Path,
         head: &str,
         new: &[Vec<u8>],
         opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
+    ) -> Result<Arrived, SyncError> {
         let new: BTreeSet<&Vec<u8>> = new.iter().collect();
         let came = self
             .moved
@@ -190,16 +212,37 @@ impl Note {
             .filter(|(to, moved)| moved.is_gone && !new.contains(to) && is_plain_file(dir, to));
         let came: Vec<(&Vec<u8>, &Moved)> = came.collect();
         if came.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Arrived::default());
         }
         let team = files_of(dir, head, opts)?;
         let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
         let held: BTreeSet<&[u8]> = paths(&held).collect();
         let is_due = |to: &[u8], moved: &Moved| team.contains(&moved.from) && !held.contains(to);
         let due = came.into_iter().filter(|(to, moved)| is_due(to, moved));
-        let mut due: Vec<&[u8]> = due.map(|(to, _)| to.as_slice()).collect();
-        retain_not_private(dir, &mut due, opts)?;
-        Ok(due.into_iter().map(<[u8]>::to_vec).collect())
+        let due: Vec<(&[u8], &[u8])> = due.map(|(to, m)| (&to[..], &m.from[..])).collect();
+        let to: Vec<&[u8]> = due.iter().map(|(to, _)| *to).collect();
+        let now = own_rules(dir, None, &to, opts)?;
+        let hidden = due.iter().filter(|(to, _)| now.contains_key(*to));
+        let from: Vec<&[u8]> = hidden.map(|(_, from)| *from).collect();
+        // The rules in the old folder have moved away with it, but the commit still has them.
+        let before = own_rules(dir, Some(head), &from, opts)?;
+        let folder = |path| folders_of(path).nth(1).map_or(path, |(_, folder)| folder);
+        let mut arrived = Arrived::default();
+        for (to, from) in due {
+            let follows = match (now.get(to), before.get(from)) {
+                (Some(rule), Some(old)) => rule.is_after_move(old, folder(from), folder(to)),
+                (Some(_), None) => false,
+                // Without a name of Dbento's there is no telling why git leaves it out.
+                (None, _) => is_our_name(to),
+            };
+            if follows {
+                arrived.follow.push(to.to_vec());
+            } else {
+                let (from, to) = (from.to_vec(), to.to_vec());
+                arrived.stuck.push(Stuck { from, to });
+            }
+        }
+        Ok(arrived)
     }
 
     /// Goes by the disk as it is: which common folders there are now, and which files have moved. A
@@ -1309,7 +1352,7 @@ impl Notebook {
         head: &str,
         new: &[Vec<u8>],
         opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
+    ) -> Result<Arrived, SyncError> {
         self.note.arrived(dir, head, new, opts)
     }
 
