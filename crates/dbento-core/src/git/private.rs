@@ -179,8 +179,9 @@ impl Note {
     }
 
     /// The user keeps `files` here, which open entries cover. A folder of their own is kept whole, with
-    /// what will ever be in it. Of a common one only the files are, and its entry goes.
-    fn keep(&mut self, files: &[Vec<u8>], common: &Common) -> KeptHere {
+    /// what will ever be in it. Of a common one only the files are, and its entry goes, which the
+    /// second value tells.
+    fn keep(&mut self, files: &[Vec<u8>], common: &Common) -> (KeptHere, bool) {
         let mut kept = KeptHere::default();
         let mut gone = BTreeSet::new();
         for file in files {
@@ -193,14 +194,13 @@ impl Note {
                 // The answer about a file says nothing of a folder that took its place.
                 let is_open = name.is_none() || entry.answer == Answer::Open;
                 let name = [name.unwrap_or(&entry.path), b"/"].concat();
-                let shown = String::from_utf8_lossy(&name).into_owned();
                 if common.has(folder) {
                     if is_open {
-                        kept.common.insert(shown);
                         gone.insert(folder.to_vec());
                     }
                     continue;
                 }
+                let shown = String::from_utf8_lossy(&name).into_owned();
                 if is_open {
                     *entry = Entry {
                         path: name,
@@ -212,13 +212,13 @@ impl Note {
             }
             if !whole {
                 self.put(file.clone(), Answer::Kept);
-                kept.files += 1;
+                kept.files = true;
             } else if let Some(entry) = self.entries.get_mut(&key) {
                 entry.answer = Answer::Kept;
             }
         }
         self.entries.retain(|key, _| !gone.contains(key));
-        kept
+        (kept, !gone.is_empty())
     }
 
     /// Asks again about each folder that was kept whole and is a common one by now.
@@ -403,39 +403,22 @@ impl Common {
 pub struct KeptHere {
     /// The folders kept whole, each with a `/` at its end.
     own: BTreeSet<String>,
-    /// How many files are kept by themselves.
-    files: usize,
-    /// The folders of some of those that stood for all in them until now.
-    common: BTreeSet<String>,
+    /// Whether there are files that are kept by themselves.
+    files: bool,
 }
 
 impl fmt::Display for KeptHere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let named = |folders: &BTreeSet<String>| {
-            let folders: Vec<String> = folders.iter().cloned().collect();
-            few(&folders)
-        };
-        if !self.own.is_empty() {
-            let own = named(&self.own);
-            write!(f, "Kept here. New files in {own} stay here too.")?;
-            if self.files > 0 {
-                f.write_str(" ")?;
-            }
-        }
-        if self.files > 0 {
-            let files = if self.files == 1 { "file" } else { "files" };
-            let common = if self.common.is_empty() {
-                String::new()
-            } else {
-                format!(" in {}", named(&self.common))
-            };
-            let count = self.files;
-            write!(
+        let own: Vec<String> = self.own.iter().cloned().collect();
+        let own = few(&own);
+        match (self.own.is_empty(), self.files) {
+            (true, _) => f.write_str("Kept here. New files go to the team."),
+            (false, false) => write!(f, "Kept here. New files in {own} stay here too."),
+            (false, true) => write!(
                 f,
-                "Kept here: {count} {files}. New files{common} go to the team."
-            )?;
+                "Kept here. New files in {own} stay here too; other new files go to the team."
+            ),
         }
-        Ok(())
     }
 }
 
@@ -712,8 +695,8 @@ pub(crate) fn keep_here(
         book.save()?;
         return Ok(None);
     }
-    let kept = book.note.keep(&asked, &Common::of(dir));
-    if !kept.common.is_empty() {
+    let (kept, any_gone) = book.note.keep(&asked, &Common::of(dir));
+    if any_gone {
         // What a rule still hides there gets an entry of its own.
         book.look(dir, opts)?;
     }

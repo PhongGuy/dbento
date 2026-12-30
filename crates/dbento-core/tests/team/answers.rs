@@ -93,7 +93,7 @@ fn where_dbento_puts_queries_only_the_files_that_are_there_are_kept() {
         synced(&sb, &w);
         write(&w, RULES, "*.local.sql\n");
         stays(&sb, &w, &[&own]);
-        let said = format!("Kept here: 1 file. New files in {folder}/ go to the team.");
+        let said = "Kept here. New files go to the team.";
         assert_eq!(kept(&sb, &w), said);
         write(&w, &next, "next month's\n");
         stays(&sb, &w, &[]);
@@ -103,7 +103,6 @@ fn where_dbento_puts_queries_only_the_files_that_are_there_are_kept() {
         // What the other rule still hid has an entry of its own.
         write(&w, RULES, "*.tmp\n");
         stays(&sb, &w, &[&other]);
-        let said = "Kept here: 1 file. New files go to the team.";
         assert_eq!(kept(&sb, &w), said);
         stays(&sb, &w, &[]);
     }
@@ -125,8 +124,7 @@ fn both_kinds_at_once_say_both() {
     );
     assert_eq!(
         kept(&sb, &w),
-        "Kept here. New files in queries/private/ stay here too. Kept here: 2 files. New files go \
-         to the team."
+        "Kept here. New files in queries/private/ stay here too; other new files go to the team."
     );
 }
 
@@ -139,7 +137,7 @@ fn a_kept_folder_that_a_connection_gets_later_is_asked_about_once_more() {
     let private = CONNECTIONS.replace("[connections.pg]", "[connections.Private]");
     write(&w, "dbento.toml", &private);
     stays(&sb, &w, &[OWN, TWO]);
-    let said = "Kept here: 2 files. New files in queries/private/ go to the team.";
+    let said = "Kept here. New files go to the team.";
     assert_eq!(kept(&sb, &w), said);
     write(&w, "queries/private/next.sql", "next\n");
     stays(&sb, &w, &[]);
@@ -159,8 +157,7 @@ fn without_a_readable_dbento_toml_only_the_roots_are_common() {
     write(&w, "dbento.toml", "not [ toml\n");
     assert_eq!(
         kept(&sb, &w),
-        "Kept here. New files in queries/pg/ stay here too. Kept here: 1 file. New files in \
-         snippets/ go to the team."
+        "Kept here. New files in queries/pg/ stay here too; other new files go to the team."
     );
     write(&w, "queries/pg/next.sql", "mine too\n");
     write(&w, "snippets/next.sql", "next\n");

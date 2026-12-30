@@ -123,7 +123,7 @@ async fn one_file_and_a_common_folder() {
     assert!(stdout.ends_with(" to keep it here.\n"), "{stdout}");
     let (code, stdout, stderr) = e.sync_with(&["--keep-here"]).await;
     assert_eq!(code, 0, "{stderr}");
-    let kept = "Kept here: 1 file. New files in queries/ go to the team.\n";
+    let kept = "Kept here. New files go to the team.\n";
     assert!(stdout.starts_with(kept), "{stdout}");
     let status = e.status().await;
     assert!(status.contains("kept here by you: 1 file; "), "{status}");
