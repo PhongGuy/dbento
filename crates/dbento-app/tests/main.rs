@@ -390,6 +390,7 @@ mod user_keymap;
 mod value_panel;
 mod value_view;
 mod version;
+mod waiting_open;
 mod whole_export_model;
 mod whole_export_view;
 mod widths;

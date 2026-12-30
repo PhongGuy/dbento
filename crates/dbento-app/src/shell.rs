@@ -821,11 +821,12 @@ pub struct Shell {
     txn_quit_rollback: bool,
     // The next close request skips the transaction question; closing rolls back instead.
     txn_waived: bool,
-    // The transaction question is about the file in `os_open_pending`.
-    txn_os_open: bool,
-    // The file the operating system asked to open, waiting on a question that says `os_open` or
-    // on the transaction question; a later request while either is up replaces the path.
-    os_open_pending: Option<PathBuf>,
+    // The transaction question is about opening a file, so a newer file shares its answer.
+    txn_about_file: bool,
+    // The newest request to open something that came while a question was up.
+    waiting: Option<Open>,
+    // Errors on screen that a waiting request must not open over.
+    telling: usize,
     close_confirmed: bool,
     // A close waits for imports whose Commit was sent, so a second request does nothing.
     commit_waiting: bool,
@@ -1146,8 +1147,9 @@ impl Shell {
             txn_asking: false,
             txn_quit_rollback: false,
             txn_waived: false,
-            txn_os_open: false,
-            os_open_pending: None,
+            txn_about_file: false,
+            waiting: None,
+            telling: 0,
             close_confirmed: false,
             commit_waiting: false,
             commits_waived: HashSet::new(),
@@ -1239,7 +1241,12 @@ impl Shell {
                 self.asking = Some(q);
                 return false;
             }
-            Some(q) => q.dialog.dialog.close(window, cx),
+            Some(q) => {
+                if q.about_file {
+                    self.decline_file();
+                }
+                q.dialog.dialog.close(window, cx);
+            }
             None => {}
         }
         let agreed = self.close_agreed.take();
@@ -1369,21 +1376,22 @@ impl Shell {
         self.asking = Some(Question {
             serial,
             window_close: false,
-            os_open: false,
+            about_file: false,
             dialog,
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = reply.recv().await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell.asking.as_ref().map(|q| q.serial) != Some(serial) {
+                let Some(q) = shell.asking.take_if(|q| q.serial == serial) else {
                     return;
-                }
-                shell.asking = None;
+                };
                 match answer {
                     Ok(1) => close(shell, false, window, cx),
                     Ok(2) => close(shell, true, window, cx),
+                    _ if q.about_file => shell.decline_file(),
                     _ => {}
                 }
+                shell.open_waiting(window, cx);
             });
         })
         .detach();
@@ -1417,6 +1425,7 @@ impl Shell {
     /// The title bar's close button: `request_close`, removing the window when it answers true.
     pub fn title_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request_close(window, cx) {
+            self.waiting = None;
             window.remove_window();
         }
     }
@@ -4073,8 +4082,8 @@ impl Shell {
 
     /// `open_workspace(dir)` once every tab's draft is written, so the tabs come back when
     /// this workspace reopens; first asking, in one question, when a draft cannot be written,
-    /// edits are staged or a statement runs. Does nothing while the window is closing, so the
-    /// saved session stays as it was.
+    /// edits are staged or a statement runs. Under another question, or while the window closes,
+    /// it waits; a window that closes only leaves `dir` in the recent list.
     pub fn switch_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_to(Some(dir), window, cx);
     }
@@ -4091,7 +4100,7 @@ impl Shell {
     // to the welcome view, both behind the same keep or discard question.
     fn switch_to(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
-            return;
+            return self.wait_to_open(target.map_or(Open::Welcome, Open::Workspace), cx);
         }
         // From an open workspace, the same folder (by any path) is a no-op and one that cannot
         // open is refused before anything closes; the welcome view shows its own error instead.
@@ -4109,6 +4118,8 @@ impl Shell {
         } else {
             "Switching workspaces"
         };
+        // The newest request replaces one that still waits.
+        self.waiting = None;
         let exit = Exit {
             verb,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
@@ -4120,10 +4131,11 @@ impl Shell {
     /// Opens `path`, handed over by the operating system, without dropping work silently:
     /// a file that cannot open is refused before anything closes, the file already open only
     /// stays, and anything else goes behind the keep-or-discard question a workspace switch
-    /// asks. A request while its own question is up replaces the target.
+    /// asks. A request while its own question is up replaces the target; one under any other
+    /// question waits for that answer.
     pub fn open_requested(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
-            return;
+            return self.wait_to_open(Open::File(path), cx);
         }
         // With a workspace open a bad file is refused in a dialog; the welcome view instead
         // goes the `open_file` way, which shows its own error.
@@ -4138,22 +4150,10 @@ impl Shell {
         if open.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == canonical)) {
             return;
         }
-        // Only a question this method asked takes a newer path; any other question on screen
-        // keeps the user's attention and the request is dropped.
-        let asking = self.asking.as_ref().map(|q| q.os_open);
-        if let Some(ours) = asking.or(self.txn_asking.then_some(self.txn_os_open)) {
-            if ours {
-                self.os_open_pending = Some(canonical);
-            } else {
-                eprintln!(
-                    "dbento: skipped opening {}: another question is open",
-                    canonical.display()
-                );
-            }
-            return;
+        if self.question_up() {
+            return self.wait_to_open(Open::File(canonical), cx);
         }
-        // No question is up, so whatever an earlier one left behind (its Keep) is stale.
-        self.os_open_pending = None;
+        self.waiting = None;
         let exit = Exit {
             verb: OPENING,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
@@ -4408,7 +4408,7 @@ impl Shell {
             };
             let _ = this.update_in(cx, |shell, window, cx| match target {
                 Some(target) => {
-                    shell.open_script_target(target, script, text, agreed, window, cx);
+                    shell.open_script_target(target, script, text, Some(agreed), window, cx);
                 }
                 None if announce_cancel && shell.workspace.is_none() => {
                     shell.error = Some(crate::labels::sentence(&not_opened(&name)));
@@ -4866,7 +4866,7 @@ impl Shell {
             cx,
         );
         self.txn_asking = true;
-        self.txn_os_open = false;
+        self.txn_about_file = false;
         for tab in &tabs {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.hold_txn(true, cx));
@@ -4939,15 +4939,22 @@ impl Shell {
                 shell.txn_asking = false;
                 shell.txn_quit_rollback = false;
                 // A second close request already closed the window without this answer.
-                if commit.is_none() || shell.closing {
+                if shell.closing {
                     return;
+                }
+                if commit.is_none() {
+                    if shell.txn_about_file {
+                        shell.decline_file();
+                    }
+                    return shell.open_waiting(window, cx);
                 }
                 // A quit's Roll back closes past a failed or slow end, never past a Commit
                 // already under way, whose outcome the user has not seen.
                 let ended = failed.is_empty() && slow.is_empty() && crossed.is_empty();
                 if ended || (quit && commit == Some(false) && crossed.is_empty()) {
                     shell.txn_waived = !ended;
-                    return then(shell, window, cx);
+                    then(shell, window, cx);
+                    return shell.open_waiting(window, cx);
                 }
                 let mut parts = vec![format!("{action} did not go ahead.")];
                 if !failed.is_empty() {
@@ -4976,7 +4983,7 @@ impl Shell {
                         .push("Close again to quit; that Commit's outcome will be unknown.".into());
                     shell.txn_waived = true;
                 }
-                show_error("Transaction not ended", parts.join(" "), window, cx);
+                shell.tell_error("Transaction not ended", parts.join(" "), window, cx);
             });
         })
         .detach();
@@ -10049,8 +10056,8 @@ fn draft_detail(verb: &str, n: usize) -> Option<String> {
 struct Question {
     serial: u64,
     window_close: bool,
-    // The file in `os_open_pending` waits on it.
-    os_open: bool,
+    // It is about opening a file, so a newer file shares its answer.
+    about_file: bool,
     dialog: confirm::Asked,
 }
 
@@ -10230,12 +10237,22 @@ fn open_problem(e: OpenError) -> String {
 
 // A one-button error dialog, `save-error-ok`, for a saved query that cannot be read or written.
 fn show_error(title: &'static str, detail: String, window: &mut Window, cx: &mut gpui_kit::App) {
+    let _ = ask_error(title, detail, window, cx);
+}
+
+// `show_error`, whose receiver yields once it was read.
+fn ask_error(
+    title: &'static str,
+    detail: String,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> async_channel::Receiver<usize> {
     let ok = Choice {
         id: "save-error-ok",
         label: "OK".into(),
         danger: false,
     };
-    let _ = ask(
+    ask(
         Ask {
             title: title.into(),
             detail: Some(detail.into()),
@@ -10247,7 +10264,7 @@ fn show_error(title: &'static str, detail: String, window: &mut Window, cx: &mut
         },
         window,
         cx,
-    );
+    )
 }
 
 // A tab handle being dragged: its strip index and title.

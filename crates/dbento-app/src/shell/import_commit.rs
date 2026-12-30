@@ -96,7 +96,7 @@ impl Shell {
                 let detail = left.detail();
                 (shell.commits_waived).extend(left.silent.into_iter().map(|(id, _)| id));
                 match detail {
-                    Some(detail) => show_error("Commit not confirmed", detail, window, cx),
+                    Some(detail) => shell.tell_error("Commit not confirmed", detail, window, cx),
                     None => {
                         shell.txn_waived = waived;
                         shell.close_agreed = agreed;

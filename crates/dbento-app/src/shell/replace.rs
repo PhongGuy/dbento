@@ -12,8 +12,7 @@ pub(super) const OPENING: &str = "Opening a file";
 pub(super) enum Open {
     Welcome,
     Workspace(PathBuf),
-    /// A database file or a script. While its question is up, a newer path in `os_open_pending`
-    /// takes its place.
+    /// A database file or a script. A newer one that waits on its question takes its place.
     File(PathBuf),
     Script(ScriptOpen),
 }
@@ -116,13 +115,10 @@ impl Shell {
         target: ScriptTarget,
         script: PathBuf,
         text: String,
-        agreed: Stakes,
+        agreed: Option<Stakes>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing {
-            return;
-        }
         // On what is open already the script opens beside the other tabs.
         if let Some(ws) = &self.workspace {
             match &target {
@@ -147,53 +143,58 @@ impl Shell {
         if self.cannot_open(&into, window, cx) {
             return;
         }
-        if self.asking.is_some() {
-            eprintln!("dbento: skipped opening a script: another question is open");
-            return;
+        if self.closing || self.question_up() {
+            return self.wait_to_open(into, cx);
         }
+        self.waiting = None;
         let exit = Exit {
             verb: OPENING,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
             into,
         };
-        self.leave_workspace_for(exit, Some(agreed), window, cx);
+        self.leave_workspace_for(exit, agreed, window, cx);
     }
 
     /// Closes the workspace and opens `exit.into` once every open transaction has ended and work
     /// not in `agreed` was asked about. Every answer comes back here, so it ends only what was
     /// named, and a target that went away meanwhile is refused with the workspace left as it is.
-    /// Nothing happens once the window closes, another workspace is open or another question is
-    /// on screen.
+    /// While another question is on screen or the window closes, what was to open waits; nothing
+    /// happens once another workspace is open.
     pub(super) fn leave_workspace_for(
         &mut self,
-        exit: Exit,
+        mut exit: Exit,
         agreed: Option<Stakes>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let about_file = matches!(exit.into, Open::File(_));
+        // A newer file took the place of the one first asked about.
+        if about_file && let Some(newer) = self.waiting.take_if(|w| matches!(w, Open::File(_))) {
+            exit.into = newer;
+        }
         if self.closing {
-            return;
+            return self.wait_unless_newer(exit.into, cx);
         }
         let dir = exit.dir.as_deref();
         if !dir.is_none_or(|dir| self.still_in(dir, STALE_DIALOG, window, cx)) {
             return;
         }
-        let (verb, os_open) = (exit.verb, matches!(exit.into, Open::File(_)));
+        let verb = exit.verb;
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
-            if self.asking.is_some() || self.txn_asking {
-                return;
+            if self.question_up() {
+                return self.wait_unless_newer(exit.into, cx);
             }
             self.ask_txn(open, verb, window, cx, move |shell, window, cx| {
                 shell.leave_workspace_for(exit, agreed, window, cx)
             });
-            self.txn_os_open = os_open;
+            self.txn_about_file = about_file;
             return;
         }
         let now = self.stakes(Leaving::Workspace, window, cx);
         if !now.is_nothing() && !agreed.is_some_and(|a| now.within(&a)) {
-            if self.asking.is_some() {
-                return;
+            if self.question_up() {
+                return self.wait_unless_newer(exit.into, cx);
             }
             let (title, go, detail) = now.question(verb);
             let answers = Answers { keep: "Keep", go };
@@ -201,17 +202,11 @@ impl Shell {
                 s.leave_workspace_for(exit, Some(now), w, cx);
             });
             if let Some(q) = &mut self.asking {
-                q.os_open = os_open;
+                q.about_file = about_file;
             }
             return;
         }
-        // A newer file took the place of the one first asked about.
-        let mut into = exit.into;
-        if let Open::File(path) = &mut into
-            && let Some(newer) = self.os_open_pending.take()
-        {
-            *path = newer;
-        }
+        let into = exit.into;
         if self.cannot_open(&into, window, cx) {
             return;
         }
@@ -251,7 +246,74 @@ impl Shell {
         };
         self.refresh_recents();
         cx.notify();
-        show_error(title, why, window, cx);
+        self.tell_error(title, why, window, cx);
         true
+    }
+
+    /// Whether a question that decides about open work is on screen or still being carried out.
+    pub(super) fn question_up(&self) -> bool {
+        self.asking.is_some() || self.txn_asking
+    }
+
+    /// Keeps `open`, the newest request, until the question on screen is answered; it goes with
+    /// the window if that closes. A folder joins the recent list now, so it can be found then.
+    pub(super) fn wait_to_open(&mut self, open: Open, cx: &mut Context<Self>) {
+        if let Open::Workspace(dir) = &open
+            && let Ok(real) = std::fs::canonicalize(dir)
+        {
+            self.update_saved(move |s| s.remember_workspace(&real), cx);
+            self.refresh_recents();
+        }
+        if !matches!(open, Open::Welcome) {
+            self.waiting = Some(open);
+        }
+    }
+
+    // `wait_to_open` for a request that may be older than the one waiting already.
+    fn wait_unless_newer(&mut self, open: Open, cx: &mut Context<Self>) {
+        if self.waiting.is_none() {
+            self.wait_to_open(open, cx);
+        }
+    }
+
+    /// Lets the waiting request go its normal way, once no question, wait or error is left that
+    /// it could open over.
+    pub(super) fn open_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing || self.question_up() || self.commit_waiting || self.telling > 0 {
+            return;
+        }
+        match self.waiting.take() {
+            None | Some(Open::Welcome) => {}
+            Some(Open::Workspace(dir)) => self.switch_workspace(dir, window, cx),
+            Some(Open::File(path)) => self.open_requested(path, window, cx),
+            Some(Open::Script(s)) => {
+                self.open_script_target(s.target, s.script, s.text, None, window, cx);
+            }
+        }
+    }
+
+    /// Drops the file waiting on a question about a file, once that was declined.
+    pub(super) fn decline_file(&mut self) {
+        self.waiting.take_if(|open| matches!(open, Open::File(_)));
+    }
+
+    /// `show_error`, after which a waiting request goes on once the error was read.
+    pub(super) fn tell_error(
+        &mut self,
+        title: &'static str,
+        detail: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.telling += 1;
+        let read = ask_error(title, detail, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = read.recv().await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.telling -= 1;
+                shell.open_waiting(window, cx);
+            });
+        })
+        .detach();
     }
 }
