@@ -288,7 +288,9 @@ fn a_filter_that_lands_unasked_drops_the_text_with_a_notice(cx: &mut TestAppCont
         let o = left_open(cx, what);
         let view = match what {
             Open::Cell => pane(cx, &o).entity_id(),
-            _ => inspector_form(cx, &o).entity_id(),
+            Open::Inspector | Open::InspectorValid | Open::Record => {
+                inspector_form(cx, &o).entity_id()
+            }
         };
         let m = o.model(cx);
         m.update(cx, |m, _| m.note_editor(view, false));
