@@ -41,7 +41,7 @@ use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls
 use crate::rowedit::{EditValue, Param};
 use crate::session::withheld::{because, first_flagged};
 use crate::session::{
-    CancelHandle, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
+    CancelHandle, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver, ExecuteError,
     ExtendError, Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo,
     StreamItem, TlsSetting, TruncatedBy, dial_cause,
 };
@@ -1536,7 +1536,7 @@ impl Driver for MysqlDriver {
                         conn.display_target(),
                         CONNECT_TIMEOUT.as_secs()
                     ),
-                    cause: ConnectCause::TimedOut {
+                    cause: ConnectReason::TimedOut {
                         after: CONNECT_TIMEOUT,
                     },
                 })??;
@@ -3490,12 +3490,12 @@ fn tls_failure(conn: &ConnectionConfig, e: &mysql_async::Error) -> Option<Connec
 }
 
 /// The cause a server error's number names, the same in MySQL and MariaDB.
-fn server_cause(code: u16) -> ConnectCause {
+fn server_cause(code: u16) -> ConnectReason {
     match code {
-        1045 | 1698 => ConnectCause::LoginRefused,
-        1049 => ConnectCause::NoDatabase,
-        1040 | 1203 => ConnectCause::TooManyConnections,
-        _ => ConnectCause::Other,
+        1045 | 1698 => ConnectReason::LoginRefused,
+        1049 => ConnectReason::NoDatabase,
+        1040 | 1203 => ConnectReason::TooManyConnections,
+        _ => ConnectReason::Other,
     }
 }
 
@@ -3518,7 +3518,7 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
         | mysql_async::Error::Other(_)
         | mysql_async::Error::Url(_)) => (format!("{target}: {other}"), dial_cause(e)),
     };
-    if cause == ConnectCause::NothingListens {
+    if cause == ConnectReason::NothingListens {
         let address = format!(
             "{}:{}",
             conn.host().unwrap_or_default(),
@@ -3749,12 +3749,12 @@ mod tests {
         .unwrap();
         let ws = crate::Workspace::open(dir.path()).unwrap();
         for (code, cause) in [
-            (1045, ConnectCause::LoginRefused),
-            (1698, ConnectCause::LoginRefused),
-            (1049, ConnectCause::NoDatabase),
-            (1040, ConnectCause::TooManyConnections),
-            (1203, ConnectCause::TooManyConnections),
-            (1317, ConnectCause::Other),
+            (1045, ConnectReason::LoginRefused),
+            (1698, ConnectReason::LoginRefused),
+            (1049, ConnectReason::NoDatabase),
+            (1040, ConnectReason::TooManyConnections),
+            (1203, ConnectReason::TooManyConnections),
+            (1317, ConnectReason::Other),
         ] {
             let e = connect_error(ws.declared("m").unwrap(), &server_error(code));
             assert_eq!(e.cause(), cause, "{code}");

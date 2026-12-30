@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::proxy_route::ProxyRoute;
-use crate::session::{ConnectCause, ConnectError};
+use crate::session::ConnectError;
 use crate::ssh::stream::DbStream;
 use crate::ssh::{Dialer, SshLink};
 use crate::workspace::ConnectionConfig;
@@ -133,14 +133,10 @@ impl MyDial {
                 let Some(link) = link.upgrade() else {
                     return Err(Dialed::Route(ConnectError::SshTunnel {
                         message: "the session's SSH connection is closed".to_owned(),
-                        cause: ConnectCause::Other,
                     }));
                 };
                 let channel = link.channel(host, *port).await.map_err(Dialed::Route)?;
-                let wrap: Wrap = |message| ConnectError::SshTunnel {
-                    message,
-                    cause: ConnectCause::Other,
-                };
+                let wrap: Wrap = |message| ConnectError::SshTunnel { message };
                 (DbStream::Ssh(channel), host, wrap)
             }
             Via::Proxy { route, host, port } => {

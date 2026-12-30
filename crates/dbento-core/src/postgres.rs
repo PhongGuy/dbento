@@ -53,7 +53,7 @@ use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
-    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver,
     ExecuteError, ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting,
     TruncatedBy, Writes, dial_cause, earlier_failed, io_cause,
 };
@@ -137,12 +137,12 @@ fn pg_config(
 }
 
 /// The cause a server error's SQLSTATE names.
-fn server_cause(code: &tokio_postgres::error::SqlState) -> ConnectCause {
+fn server_cause(code: &tokio_postgres::error::SqlState) -> ConnectReason {
     match code.code() {
-        "28P01" | "28000" => ConnectCause::LoginRefused,
-        "3D000" => ConnectCause::NoDatabase,
-        "53300" => ConnectCause::TooManyConnections,
-        _ => ConnectCause::Other,
+        "28P01" | "28000" => ConnectReason::LoginRefused,
+        "3D000" => ConnectReason::NoDatabase,
+        "53300" => ConnectReason::TooManyConnections,
+        _ => ConnectReason::Other,
     }
 }
 
@@ -185,7 +185,7 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         message.push_str(&chain);
     }
     let cause = dial_cause(&e);
-    if cause == ConnectCause::NothingListens {
+    if cause == ConnectReason::NothingListens {
         let address = format!(
             "{}:{}",
             conn.host().unwrap_or_default(),
@@ -206,7 +206,7 @@ fn timed_out(conn: &ConnectionConfig) -> ConnectError {
             conn.display_target(),
             CONNECT_TIMEOUT.as_secs()
         ),
-        cause: ConnectCause::TimedOut {
+        cause: ConnectReason::TimedOut {
             after: CONNECT_TIMEOUT,
         },
     }
@@ -2085,7 +2085,7 @@ impl Driver for PgDriver {
                     message:
                         "the connection has no database host for the proxy to reach; set `host`"
                             .to_owned(),
-                    cause: ConnectCause::Other,
+                    cause: ConnectReason::Other,
                 })?;
                 let port = conn.port().unwrap_or(5432);
                 let target = CancelTarget::Proxy {
@@ -3810,11 +3810,11 @@ mod tests {
     #[test]
     fn each_code_names_its_cause() {
         for (code, cause) in [
-            ("28P01", ConnectCause::LoginRefused),
-            ("28000", ConnectCause::LoginRefused),
-            ("3D000", ConnectCause::NoDatabase),
-            ("53300", ConnectCause::TooManyConnections),
-            ("57P03", ConnectCause::Other),
+            ("28P01", ConnectReason::LoginRefused),
+            ("28000", ConnectReason::LoginRefused),
+            ("3D000", ConnectReason::NoDatabase),
+            ("53300", ConnectReason::TooManyConnections),
+            ("57P03", ConnectReason::Other),
         ] {
             assert_eq!(
                 server_cause(&tokio_postgres::error::SqlState::from_code(code)),

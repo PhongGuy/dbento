@@ -245,7 +245,7 @@ async fn a_set_left_with_only_a_socket_member_says_it_cannot_cross_ssh() {
     assert_eq!(accepts.load(Ordering::SeqCst), 0, "the socket was dialled");
     let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e.clone());
     assert!(
-        matches!(&mapped, ConnectError::SshTunnel { message, .. }
+        matches!(&mapped, ConnectError::SshTunnel { message }
             if message.contains("advertised a local socket")
                 && message.contains("cannot be reached over SSH")
                 && !message.contains("dbento-p4")),

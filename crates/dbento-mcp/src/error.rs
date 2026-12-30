@@ -558,7 +558,7 @@ impl IntoCallToolResult for ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbento_core::{ConnectCause, WriteFate};
+    use dbento_core::{ConnectReason, WriteFate};
     use std::time::Duration;
 
     #[test]
@@ -639,7 +639,7 @@ mod tests {
         let ssh = ConnectError::SshConnect {
             address: "jump:22".into(),
             message: "refused".into(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         };
         let v = ToolError::from_connect(&ssh)
             .with_hint(Some("save it".to_owned()))
@@ -662,7 +662,7 @@ mod tests {
             (
                 ToolError::from_connect(&ConnectError::Open {
                     message: "refused".into(),
-                    cause: ConnectCause::Other,
+                    cause: ConnectReason::Other,
                 }),
                 "connect",
             ),
@@ -790,7 +790,7 @@ mod tests {
                 ConnectError::SshConnect {
                     address: "h:22".into(),
                     message: "m".into(),
-                    cause: ConnectCause::Other,
+                    cause: ConnectReason::Other,
                 },
                 "ssh",
             ),
@@ -811,7 +811,6 @@ mod tests {
             (
                 ConnectError::SshTunnel {
                     message: "m".into(),
-                    cause: ConnectCause::Other,
                 },
                 "ssh",
             ),
@@ -850,7 +849,7 @@ mod tests {
         let connect = ToolError::from_connect(&ConnectError::SshConnect {
             address: "bastion:22".into(),
             message: "cannot read /home/u/.ssh/config: denied".into(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         });
         assert!(
             connect.message().contains("bastion:22"),
@@ -1303,7 +1302,7 @@ mod tests {
         let failed = ConnectError::SshConnect {
             address: "10.0.0.5:22".into(),
             message: format!("ProxyCommand `{command}` exited with exit status: 255: SSO expired"),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         };
         let key = dbento_core::HostKey::from_openssh(
             "10.0.0.5",
@@ -1331,7 +1330,7 @@ mod tests {
         let connect = ToolError::from_connect(&ConnectError::ProxyConnect {
             address: "proxy.corp:3128".into(),
             message: "the proxy refused the target with HTTP status 403".into(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         });
         assert_eq!(
             (connect.code(), connect.message()),

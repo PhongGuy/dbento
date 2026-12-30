@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 use crate::session::io_cause;
-use crate::{ConnectCause, ConnectError, ProxyConfig, ProxyKind, Secret};
+use crate::{ConnectError, ConnectReason, ProxyConfig, ProxyKind, Secret};
 
 /// How long reaching the proxy and the whole handshake may take together.
 pub(crate) const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,7 +50,7 @@ pub(crate) struct ProxyRoute {
 /// Why a handshake failed, before the proxy's address is attached.
 enum Failure {
     /// The `ProxyConnect` message and cause.
-    Connect(String, ConnectCause),
+    Connect(String, ConnectReason),
     /// The proxy refused the login or wants one we cannot give.
     Auth,
 }
@@ -62,7 +62,7 @@ impl From<io::Error> for Failure {
 }
 
 fn unexpected() -> Failure {
-    Failure::Connect("unexpected reply".to_owned(), ConnectCause::Other)
+    Failure::Connect("unexpected reply".to_owned(), ConnectReason::Other)
 }
 
 impl ProxyRoute {
@@ -113,7 +113,7 @@ impl ProxyRoute {
             Ok(()) => tokio::time::timeout(limit, self.open(host, port))
                 .await
                 .unwrap_or_else(|_| {
-                    let late = ConnectCause::TimedOut { after: limit };
+                    let late = ConnectReason::TimedOut { after: limit };
                     Err(Failure::Connect("timed out".to_owned(), late))
                 }),
             Err(failure) => Err(failure),
@@ -138,7 +138,7 @@ impl ProxyRoute {
     /// Refuses, before anything is dialled, a host or password that could break out of its
     /// field, and anything SOCKS5 cannot send: a length over its one-byte limit or an empty password.
     fn check(&self, host: &str) -> Result<(), Failure> {
-        let refuse = |m: &str| Err(Failure::Connect(m.to_owned(), ConnectCause::Other));
+        let refuse = |m: &str| Err(Failure::Connect(m.to_owned(), ConnectReason::Other));
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return refuse("the host holds whitespace or a control character");
         }
@@ -198,7 +198,7 @@ impl ProxyRoute {
             407 => Err(Failure::Auth),
             code => Err(Failure::Connect(
                 format!("the proxy refused the target with HTTP status {code}"),
-                ConnectCause::Other,
+                ConnectReason::Other,
             )),
         }
     }
@@ -272,7 +272,7 @@ impl ProxyRoute {
                     "the proxy refused the target: {} (SOCKS reply {rep})",
                     socks_meaning(rep)
                 ),
-                ConnectCause::Other,
+                ConnectReason::Other,
             ));
         }
         // The bound address is read whole and dropped, so the next byte is the database's.

@@ -19,7 +19,7 @@ use crate::aws::https_client;
 use crate::aws::identity::{AwsFiles, identify};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
-    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, Driver, ExecuteError,
     ExtendError, Limits, Prepared, ReadOnlyEnforcement, StreamItem, Writes,
 };
 use crate::value::ColumnInfo;
@@ -79,7 +79,7 @@ impl S3Session {
                         "the endpoint did not answer within {} s",
                         PING_BOUND.as_secs()
                     ),
-                    cause: ConnectCause::TimedOut { after: PING_BOUND },
+                    cause: ConnectReason::TimedOut { after: PING_BOUND },
                 })?;
         if let Some(refusal) = failure.and_then(|f| connect_refusal(f, client.auth_hint())) {
             return Err(refusal);

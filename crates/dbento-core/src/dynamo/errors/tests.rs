@@ -5,13 +5,13 @@ use std::time::Duration;
 use super::*;
 use crate::Engine;
 use crate::aws::identity::{STATIC_SOURCE, auth_hint};
-use crate::aws::tunnel::fake_server::{Dials, FakeServer, REFUSAL_CAUSE, alive, up};
+use crate::aws::tunnel::fake_server::{Dials, FakeServer, alive, up};
 use crate::aws::tunnel::{AliveFn, tunnelled_client_with};
 use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
 use crate::dynamo::statement::Kind;
-use crate::session::{ConnectCause, ConnectError, ExecuteError, WriteFate};
+use crate::session::{ConnectError, ConnectReason, ExecuteError, WriteFate};
 
 fn insert() -> StatementRequest<'static> {
     StatementRequest {
@@ -274,8 +274,8 @@ async fn an_auth_failure_names_its_code_and_never_the_secret() {
 
 #[tokio::test]
 async fn each_code_names_its_cause() {
-    let auth = AUTH.map(|code| (code, ConnectCause::LoginRefused));
-    let other = [("ValidationException", ConnectCause::Other)];
+    let auth = AUTH.map(|code| (code, ConnectReason::LoginRefused));
+    let other = [("ValidationException", ConnectReason::Other)];
     for (code, cause) in auth.into_iter().chain(other) {
         let e = ping(vec![Reply::error(400, aws_error(code, "no"))]).await;
         assert_eq!(e.map(|e| e.cause()), Some(cause), "{code}");
@@ -462,13 +462,10 @@ async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_re
     let client = tunnelled(&dials, server.port, up());
     let e = client.list_tables(None, Some(1)).await.unwrap_err();
     match connect_error(e, TARGET, "hint") {
-        Some(ConnectError::SshTunnel { message, cause }) => {
-            assert!(
-                message.contains("would not open a channel to dynamodb.test.invalid:8000"),
-                "{message}"
-            );
-            assert_eq!(cause, REFUSAL_CAUSE);
-        }
+        Some(ConnectError::SshTunnel { message }) => assert!(
+            message.contains("would not open a channel to dynamodb.test.invalid:8000"),
+            "{message}"
+        ),
         other => panic!("{other:?}"),
     }
     assert!(dials.dialled().len() >= 2, "the ping is a read and retried");
@@ -503,7 +500,7 @@ async fn with_the_link_down_connect_names_the_tunnel_and_a_statement_ends_the_se
     let client = tunnelled(&dials, 1, alive(&flag));
     let e = client.list_tables(None, Some(1)).await.unwrap_err();
     match connect_error(e, TARGET, "hint") {
-        Some(ConnectError::SshTunnel { message, .. }) => assert_eq!(
+        Some(ConnectError::SshTunnel { message }) => assert_eq!(
             message,
             "the SSH tunnel closed (the SSH server ended the connection)"
         ),

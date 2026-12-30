@@ -10,7 +10,7 @@ use dbento_app::ssh::{
 use dbento_app::ssh::{SshFollow, TypedHop, apply_follow, jump_logins, ssh_follow};
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
 use dbento_core::{
-    ConnectCause, ConnectError, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError,
+    ConnectError, ConnectReason, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError,
     SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshLinks, SshSecrets, StatePaths,
     Workspace, ssh_password_env_var,
 };
@@ -265,7 +265,7 @@ fn connect_auth_and_tunnel_failures_have_their_fixes() {
     let connect = ConnectError::SshConnect {
         address: "127.0.0.1:9".into(),
         message: "refused".into(),
-        cause: ConnectCause::Other,
+        cause: ConnectReason::Other,
     };
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
@@ -274,7 +274,6 @@ fn connect_auth_and_tunnel_failures_have_their_fixes() {
     };
     let tunnel = ConnectError::SshTunnel {
         message: "forwarding off".into(),
-        cause: ConnectCause::Other,
     };
     let unsupported = ConnectError::SshUnsupported {
         message: "Match".into(),
@@ -447,7 +446,7 @@ fn every_ssh_variant_is_an_ssh_failure() {
         ConnectError::SshConnect {
             address: "jump:22".into(),
             message: "refused".into(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         },
         ConnectError::SshAuth {
             message: "no method left".into(),
@@ -465,7 +464,6 @@ fn every_ssh_variant_is_an_ssh_failure() {
         changed(PathBuf::from("/k"), 22, HostKeyProblem::Changed),
         ConnectError::SshTunnel {
             message: "no forward".into(),
-            cause: ConnectCause::Other,
         },
     ];
     for e in &ssh {

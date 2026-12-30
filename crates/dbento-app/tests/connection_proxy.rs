@@ -140,7 +140,7 @@ fn an_in_app_rename_moves_the_proxy_password(cx: &mut TestAppContext) {
 #[test]
 fn the_proxy_hint_names_the_owner() {
     use dbento_app::link::proxy_hint;
-    use dbento_core::{ConnectCause, ConnectError};
+    use dbento_core::{ConnectError, ConnectReason};
     let auth = ConnectError::ProxyAuth {
         address: "p:1".into(),
     };
@@ -153,7 +153,7 @@ fn the_proxy_hint_names_the_owner() {
     let down = ConnectError::ProxyConnect {
         address: "p:1".into(),
         message: "timed out".into(),
-        cause: ConnectCause::Other,
+        cause: ConnectReason::Other,
     };
     assert_eq!(
         proxy_hint("my-pg", &down),

@@ -35,7 +35,7 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, 
 use crate::mysql::key_pem;
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::session::{
-    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, Driver, ExecuteError,
     ExtendError, Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
     TlsSetting, Writes, io_cause,
 };
@@ -1107,7 +1107,7 @@ async fn within<T>(target: &str, f: impl Future<Output = T>) -> Result<T, Connec
                 "{target}: the server did not answer within {} s",
                 CONNECT_TIMEOUT.as_secs()
             ),
-            cause: ConnectCause::TimedOut {
+            cause: ConnectReason::TimedOut {
                 after: CONNECT_TIMEOUT,
             },
         })
@@ -1136,17 +1136,17 @@ async fn handshake(
 }
 
 /// The cause an error reply's code names.
-fn server_cause(code: Option<&str>) -> ConnectCause {
+fn server_cause(code: Option<&str>) -> ConnectReason {
     match code {
-        Some("WRONGPASS" | "NOAUTH") => ConnectCause::LoginRefused,
-        _ => ConnectCause::Other,
+        Some("WRONGPASS" | "NOAUTH") => ConnectReason::LoginRefused,
+        _ => ConnectReason::Other,
     }
 }
 
 // The server's own words never hold the password, so `detail` is safe to show.
 fn open_error(target: &str, e: RedisError) -> ConnectError {
     let cause = server_cause(e.code());
-    if cause == ConnectCause::LoginRefused {
+    if cause == ConnectReason::LoginRefused {
         return ConnectError::Open {
             message: format!(
                 "{target}: the server refused the login ({}): {}",
@@ -1163,11 +1163,11 @@ fn open_error(target: &str, e: RedisError) -> ConnectError {
     }
     // redis-rs bounds its own connect too, by the same limit.
     let cause = if e.is_timeout() {
-        ConnectCause::TimedOut {
+        ConnectReason::TimedOut {
             after: CONNECT_TIMEOUT,
         }
     } else {
-        stored::<std::io::Error>(&e).map_or(ConnectCause::Other, io_cause)
+        stored::<std::io::Error>(&e).map_or(ConnectReason::Other, io_cause)
     };
     ConnectError::Open {
         message: format!("{target}: {e}"),

@@ -29,7 +29,7 @@ use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
 use crate::session::{
-    Classification, ConnectCause, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits,
+    Classification, ConnectError, ConnectReason, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits,
     OnTruncate, Outcome, Prepared, ServerInfo, TruncatedBy, Writes, io_cause,
 };
 use crate::ssh::Dialer;
@@ -251,7 +251,7 @@ fn unanswered(target: &str) -> ConnectError {
             "{target}: the server did not answer within {} s",
             CONNECT_TIMEOUT.as_secs()
         ),
-        cause: ConnectCause::TimedOut {
+        cause: ConnectReason::TimedOut {
             after: CONNECT_TIMEOUT,
         },
     }

@@ -20,7 +20,7 @@ use crate::objects::{
     finish,
 };
 use crate::session::{
-    CancelHandle, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
+    CancelHandle, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver, ExecuteError,
     ExtendError, Flavor, Handed, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo,
     StreamItem,
 };
@@ -260,7 +260,7 @@ impl Driver for SurrealDriver {
                 conn.display_target(),
                 CONNECT_TIMEOUT.as_secs()
             ),
-            cause: ConnectCause::TimedOut {
+            cause: ConnectReason::TimedOut {
                 after: CONNECT_TIMEOUT,
             },
         })?;

@@ -11,7 +11,7 @@ use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
 use crate::reached::SshRoute;
 use crate::secrets::SshSecrets;
-use crate::session::{ConnectCause, ConnectError, io_cause, refuse_login_proxy};
+use crate::session::{ConnectError, ConnectReason, io_cause, refuse_login_proxy};
 use crate::workspace::{ConnectionConfig, Workspace};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
@@ -200,7 +200,6 @@ pub(crate) fn tunnel_target(conn: &ConnectionConfig) -> Result<(&str, u16), Conn
     let host = conn.host().ok_or_else(|| ConnectError::SshTunnel {
         message: "the connection has no database host for the SSH server to reach; set `host`"
             .to_owned(),
-        cause: ConnectCause::Other,
     })?;
     Ok((host, conn.port().unwrap_or(5432)))
 }
@@ -359,7 +358,6 @@ impl SshLink {
             message: format!(
                 "the SSH server would not open a channel to {host}:{port} (resolved on the SSH server): {why}"
             ),
-            cause: ConnectCause::Other,
         };
         let Some(handle) = &self.target else {
             return Err(refused("the SSH link is closed".to_owned()));
@@ -525,7 +523,6 @@ impl SshChainCheck {
     ) -> Result<Vec<u8>, ConnectError> {
         let broken = |why: String| ConnectError::SshTunnel {
             message: format!("the channel to {host}:{port} failed: {why}"),
-            cause: ConnectCause::Other,
         };
         let mut stream = self.0.channel(host, port).await?;
         stream
@@ -686,7 +683,7 @@ impl<'a> Endpoint<'a> {
     }
 
     /// A failure to reach this server, marked with its place on the route for a jump host.
-    fn unreachable(&self, why: String, cause: ConnectCause) -> ConnectError {
+    fn unreachable(&self, why: String, cause: ConnectReason) -> ConnectError {
         let message = match self.hop {
             Some((n, m)) => format!("{why} (jump host {n} of {m})"),
             None => why,
@@ -699,7 +696,7 @@ impl<'a> Endpoint<'a> {
     }
 
     /// A failure of the proxy at `proxy` to reach this server, named with its place on the route.
-    fn proxy_unreachable(&self, proxy: String, why: &str, cause: ConnectCause) -> ConnectError {
+    fn proxy_unreachable(&self, proxy: String, why: &str, cause: ConnectReason) -> ConnectError {
         let place = match self.hop {
             Some((n, m)) => format!(" (jump host {n} of {m})"),
             None => String::new(),
@@ -752,7 +749,7 @@ async fn within_budget<T>(
         tokio::select! {
             done = &mut work => return done,
             () = tokio::time::sleep(left) => {
-                let late = ConnectCause::TimedOut {
+                let late = ConnectReason::TimedOut {
                     after: end.connect_timeout,
                 };
                 // Until the proxy has opened the tunnel, the silence is the proxy's.
@@ -799,7 +796,7 @@ pub(crate) fn resolved(
         | SshResolveError::BadHost { .. } => ConnectError::SshConnect {
             address: conn.ssh().map(|s| s.host().to_owned()).unwrap_or_default(),
             message: e.to_string(),
-            cause: ConnectCause::SshSettings,
+            cause: ConnectReason::SshSettings,
         },
     })
 }
@@ -874,7 +871,7 @@ async fn key_exchange(
     advertise: bool,
 ) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>, Option<Guard>), ConnectError> {
     let address = end.address();
-    let files = known_files(env).map_err(|e| end.unreachable(e, ConnectCause::Other))?;
+    let files = known_files(env).map_err(|e| end.unreachable(e, ConnectReason::Other))?;
     let id = Identity {
         host: end.host_name,
         port: end.port,
@@ -944,7 +941,7 @@ async fn key_exchange(
                         channel_refusal(e)
                     ),
                     address: address.clone(),
-                    cause: ConnectCause::Other,
+                    cause: ConnectReason::Other,
                 })?;
             client::connect_stream(config, channel.into_stream(), checker).await
         }
@@ -973,7 +970,7 @@ async fn key_exchange(
             // there is never a guard to fire.
             #[cfg(unix)]
             drop(guard);
-            Err(end.unreachable(why, ConnectCause::Other))
+            Err(end.unreachable(why, ConnectReason::Other))
         }
     }
 }
@@ -990,7 +987,7 @@ async fn proxy_exchange(
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
     use super::proxy;
     let (stream, report) = proxy::spawn(env.shell(), command, env.home().dir())
-        .map_err(|e| end.unreachable(e, ConnectCause::Other))?;
+        .map_err(|e| end.unreachable(e, ConnectReason::Other))?;
     let _ = end.proxy.set(report);
     let guard = stream.guard();
     Ok((client::connect_stream(config, stream, checker).await, guard))
@@ -1007,7 +1004,7 @@ async fn proxy_exchange(
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
     Err(end.unreachable(
         "ProxyCommand is not supported on Windows".to_owned(),
-        ConnectCause::Other,
+        ConnectReason::Other,
     ))
 }
 
@@ -1712,7 +1709,9 @@ mod tests {
         let stuck = std::future::pending::<Result<(), ConnectError>>();
         match within_budget(&end, &Budget::default(), stuck).await {
             Err(ConnectError::ProxyConnect {
-                address, message, ..
+                address,
+                message,
+                cause,
             }) => {
                 assert_eq!(address, "127.0.0.1:3128");
                 assert_eq!(
@@ -1721,6 +1720,8 @@ mod tests {
                         "while dialling the SSH server {BASTION}:22 (jump host 1 of 2): timed out"
                     )
                 );
+                let after = Duration::from_secs(2);
+                assert_eq!(cause, ConnectReason::TimedOut { after });
             }
             other => panic!("{other:?}"),
         }

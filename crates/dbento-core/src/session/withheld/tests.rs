@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::because;
 use crate::session::{
-    AiAccessError, ConnectCause, ConnectError, HostKeyProblem, TlsSetting, io_cause,
+    AiAccessError, ConnectError, ConnectReason, HostKeyProblem, TlsSetting, io_cause,
 };
 use crate::{ConnectionConfig, HostKey, Workspace};
 
@@ -97,7 +97,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::SshConnect {
             address: login(),
             message: c(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         },
         auth(None, Vec::new()),
         ConnectError::SshUnsupported { message: c() },
@@ -114,10 +114,7 @@ fn every_variant() -> Vec<ConnectError> {
             line: 1,
             problem: HostKeyProblem::Changed,
         },
-        ConnectError::SshTunnel {
-            message: c(),
-            cause: ConnectCause::Other,
-        },
+        ConnectError::SshTunnel { message: c() },
         ConnectError::SshPromptUnavailable {
             login: login(),
             hop: None,
@@ -126,7 +123,7 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::ProxyConnect {
             address: format!("{}:1", host()),
             message: c(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         },
         ConnectError::ProxyAuth {
             address: format!("{}:1", host()),
@@ -308,7 +305,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "b:22".into(),
                 message: c(),
-                cause: ConnectCause::Other,
+                cause: ConnectReason::Other,
             },
             "cannot reach the SSH server b:22: could not connect. W",
         ),
@@ -316,7 +313,7 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::SshConnect {
                 address: "o:hunter2@b:22".into(),
                 message: c(),
-                cause: ConnectCause::Other,
+                cause: ConnectReason::Other,
             },
             "cannot reach the SSH server (withheld):22: could not connect. W",
         ),
@@ -324,15 +321,12 @@ fn each_withheld_text_reads_as_planned() {
             ConnectError::ProxyConnect {
                 address: "[::1]:1".into(),
                 message: c(),
-                cause: ConnectCause::Other,
+                cause: ConnectReason::Other,
             },
             "cannot reach the database through the proxy [::1]:1: could not connect. W",
         ),
         (
-            ConnectError::SshTunnel {
-                message: c(),
-                cause: ConnectCause::Other,
-            },
+            ConnectError::SshTunnel { message: c() },
             "the SSH server would not open the way to the database. W",
         ),
         (
@@ -432,7 +426,7 @@ fn a_reason_is_as_sure_as_its_field() {
 }
 
 /// Each error that carries a cause, with `cause` in it and a password in its text.
-fn with_cause(cause: ConnectCause) -> [ConnectError; 4] {
+fn with_cause(cause: ConnectReason) -> [ConnectError; 3] {
     let message = || format!("said {CANARY}");
     [
         ConnectError::Open {
@@ -441,10 +435,6 @@ fn with_cause(cause: ConnectCause) -> [ConnectError; 4] {
         },
         ConnectError::SshConnect {
             address: "b:22".into(),
-            message: message(),
-            cause,
-        },
-        ConnectError::SshTunnel {
             message: message(),
             cause,
         },
@@ -458,56 +448,83 @@ fn with_cause(cause: ConnectCause) -> [ConnectError; 4] {
 
 #[test]
 fn an_error_without_a_cause_is_other() {
-    assert_eq!(ConnectCause::default(), ConnectCause::Other);
+    assert_eq!(ConnectReason::default(), ConnectReason::Other);
     let e = ConnectError::open("words");
     assert!(
-        matches!(&e, ConnectError::Open { message, cause: ConnectCause::Other } if message == "words"),
+        matches!(&e, ConnectError::Open { message, cause: ConnectReason::Other } if message == "words"),
         "{e:?}"
     );
+}
+
+/// Each cause with what an error says for it, and what one about a proxy says.
+fn every_cause() -> [(ConnectReason, &'static str, &'static str); 9] {
+    const UNKNOWN: &str = "could not connect.";
+    let after = Duration::from_secs(10);
+    [
+        (ConnectReason::Other, UNKNOWN, UNKNOWN),
+        (
+            ConnectReason::TimedOut { after },
+            "the server did not answer within 10 s.",
+            "the proxy did not answer within 10 s.",
+        ),
+        (
+            ConnectReason::HostNotFound,
+            "the host name could not be looked up.",
+            "the proxy's host name could not be looked up.",
+        ),
+        (
+            ConnectReason::NothingListens,
+            "nothing accepts connections there.",
+            "nothing accepts connections at the proxy.",
+        ),
+        (
+            ConnectReason::LoginRefused,
+            "the server refused the login.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::NoDatabase,
+            "the database does not exist.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::DatabaseNotOpened,
+            "the database could not be opened: it does not exist, or this login may not open it.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::TooManyConnections,
+            "too many connections are open.",
+            UNKNOWN,
+        ),
+        (
+            ConnectReason::SshSettings,
+            "the SSH settings could not be read.",
+            UNKNOWN,
+        ),
+    ]
 }
 
 #[test]
 fn each_cause_has_its_sentence() {
     const W: &str = "The error message is withheld, because `user` may hold a password.";
-    const HEADS: [&str; 4] = [
-        "cannot open the database: ",
-        "cannot reach the SSH server b:22: ",
-        "",
-        "cannot reach the database through the proxy p:1: ",
-    ];
-    let after = Duration::from_secs(10);
-    for (cause, sentence) in [
-        (
-            ConnectCause::TimedOut { after },
-            "the server did not answer within 10 s.",
-        ),
-        (ConnectCause::HostNotFound, "the host was not found."),
-        (
-            ConnectCause::NothingListens,
-            "nothing accepts connections there.",
-        ),
-        (ConnectCause::LoginRefused, "the server refused the login."),
-        (ConnectCause::NoDatabase, "the database does not exist."),
-        (
-            ConnectCause::TooManyConnections,
-            "the server has too many connections.",
-        ),
-        (
-            ConnectCause::SshSettings,
-            "the SSH settings could not be read.",
-        ),
-    ] {
-        for (e, head) in with_cause(cause).into_iter().zip(HEADS) {
-            let shown = e.withheld(&unsure());
-            assert_eq!(shown.to_string(), format!("{head}{sentence} {W}"));
-        }
+    for (cause, sentence, of_proxy) in every_cause() {
+        let shown = with_cause(cause).map(|e| e.withheld(&unsure()).to_string());
+        assert_eq!(
+            shown,
+            [
+                format!("cannot open the database: {sentence} {W}"),
+                format!("cannot reach the SSH server b:22: {sentence} {W}"),
+                format!("cannot reach the database through the proxy p:1: {of_proxy} {W}"),
+            ]
+        );
     }
 }
 
 #[test]
 fn an_unflagged_error_never_shows_its_cause() {
-    let other = with_cause(ConnectCause::Other);
-    for (e, other) in with_cause(ConnectCause::LoginRefused)
+    let other = with_cause(ConnectReason::Other);
+    for (e, other) in with_cause(ConnectReason::LoginRefused)
         .into_iter()
         .zip(other)
     {
@@ -520,7 +537,7 @@ async fn a_lookup_of_an_invalid_name_is_host_not_found() {
     let e = tokio::net::TcpStream::connect(("dbento.invalid", 1))
         .await
         .expect_err("the name is reserved");
-    assert_eq!(io_cause(&e), ConnectCause::HostNotFound, "{e:?}");
+    assert_eq!(io_cause(&e), ConnectReason::HostNotFound, "{e:?}");
 }
 
 #[cfg(windows)]
@@ -528,16 +545,16 @@ async fn a_lookup_of_an_invalid_name_is_host_not_found() {
 fn the_windows_lookup_codes_are_host_not_found() {
     for code in 11001..=11004 {
         let e = std::io::Error::from_raw_os_error(code);
-        assert_eq!(io_cause(&e), ConnectCause::HostNotFound, "{code}");
+        assert_eq!(io_cause(&e), ConnectReason::HostNotFound, "{code}");
     }
     let e = std::io::Error::from_raw_os_error(11005);
-    assert_eq!(io_cause(&e), ConnectCause::Other);
+    assert_eq!(io_cause(&e), ConnectReason::Other);
 }
 
 #[test]
 fn a_custom_io_error_is_other() {
     let e = std::io::Error::other("failed to lookup address information: connection refused");
-    assert_eq!(io_cause(&e), ConnectCause::Other);
+    assert_eq!(io_cause(&e), ConnectReason::Other);
     let e = std::io::Error::from_raw_os_error(i32::MAX);
-    assert_eq!(io_cause(&e), ConnectCause::Other, "an unknown OS code");
+    assert_eq!(io_cause(&e), ConnectReason::Other, "an unknown OS code");
 }

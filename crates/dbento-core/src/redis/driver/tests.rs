@@ -9,7 +9,7 @@ use super::{
     client, native_roots_reason, open_error, rustls_cause, server_cause, server_info, tls_wrap,
 };
 use crate::Secret;
-use crate::session::{ConnectCause, ConnectError, Flavor};
+use crate::session::{ConnectError, ConnectReason, Flavor};
 use crate::workspace::Workspace;
 
 fn hello(server: &str, version: &str) -> Value {
@@ -42,13 +42,13 @@ fn each_code_names_its_cause() {
     for (reply, cause) in [
         (
             "WRONGPASS invalid username-password pair",
-            ConnectCause::LoginRefused,
+            ConnectReason::LoginRefused,
         ),
         (
             "NOAUTH Authentication required.",
-            ConnectCause::LoginRefused,
+            ConnectReason::LoginRefused,
         ),
-        ("ERR unknown command", ConnectCause::Other),
+        ("ERR unknown command", ConnectReason::Other),
     ] {
         let Value::ServerError(e) = parse_redis_value(format!("-{reply}\r\n").as_bytes()).unwrap()
         else {

@@ -170,7 +170,7 @@ async fn a_flagged_host_behind_ssh_is_not_refused() {
     assert_eq!(
         e.to_string(),
         format!(
-            "cannot reach the database through the proxy 127.0.0.1:{port}: nothing accepts connections there. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
+            "cannot reach the database through the proxy 127.0.0.1:{port}: nothing accepts connections at the proxy. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
         )
     );
 }
@@ -378,4 +378,32 @@ async fn a_timeout_and_a_closed_port_are_named() {
             "{engine}"
         );
     }
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_mongodb_login_is_refused_only_by_the_server() {
+    use dbento_core::{HintAudience, MemoryStore, secret_hint_for};
+    const W: &str = "The error message is withheld, because `uri` may hold a password.";
+    let db = dbento_testkit::mongo_db().await;
+    let uri = db.uri(dbento_testkit::MgUser::Anonymous);
+    let uri = uri.replacen("mongodb://", "mongodb://app%3Ahunter2@", 1);
+    let ws = workspace(&format!("engine = \"mongodb\"\nuri = \"{uri}\""));
+    let conn = ws.declared("c").unwrap();
+    let at = |secret| connect(&ws, conn, secret, SessionOptions::default());
+    // Without a password the driver gives up by itself, and no login is sent.
+    assert_eq!(
+        failed(at(None).await).to_string(),
+        format!("cannot open the database: could not connect. {W}")
+    );
+    assert_eq!(
+        secret_hint_for(&ws, conn, &MemoryStore::new(), HintAudience::App).as_deref(),
+        Some(
+            "no password is saved for 'c': edit the connection to enter it, or set DBENTO_SECRET_C"
+        )
+    );
+    assert_eq!(
+        failed(at(Some(Secret::new("wrong"))).await).to_string(),
+        format!("cannot open the database: the server refused the login. {W}")
+    );
 }

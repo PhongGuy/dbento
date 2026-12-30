@@ -406,7 +406,7 @@ impl std::fmt::Display for TlsSetting {
 /// where a server's or a driver's words are withheld.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ConnectCause {
+pub enum ConnectReason {
     /// Nothing more is known.
     #[default]
     Other,
@@ -415,7 +415,7 @@ pub enum ConnectCause {
         /// How long Dbento waited.
         after: Duration,
     },
-    /// The host name was not found.
+    /// The host name could not be looked up: it is unknown, or no name server answered.
     HostNotFound,
     /// Nothing accepts connections at the address.
     NothingListens,
@@ -423,7 +423,9 @@ pub enum ConnectCause {
     LoginRefused,
     /// The server has no such database.
     NoDatabase,
-    /// The server takes no more connections.
+    /// The server could not open the database, and does not say whether it exists.
+    DatabaseNotOpened,
+    /// The server, the database or the login has all the connections it may have.
     TooManyConnections,
     /// The SSH settings could not be read.
     SshSettings,
@@ -445,7 +447,7 @@ pub enum ConnectError {
         /// The engine's message.
         message: String,
         /// Why, as far as a code or a type told.
-        cause: ConnectCause,
+        cause: ConnectReason,
     },
     /// Nothing accepted the connection at the server's address: the server is down or
     /// listens elsewhere. It reads as `Open` does, so only the variant tells them apart.
@@ -508,7 +510,7 @@ pub enum ConnectError {
         /// What failed.
         message: String,
         /// Why, as far as a code or a type told.
-        cause: ConnectCause,
+        cause: ConnectReason,
     },
     /// The SSH server refused the login, or nothing was there to log in with.
     #[error("SSH login failed: {message}")]
@@ -561,8 +563,6 @@ pub enum ConnectError {
     SshTunnel {
         /// The target as the SSH server resolves it, and why it refused.
         message: String,
-        /// Why, as far as a code or a type told.
-        cause: ConnectCause,
     },
     /// The SSH server asked keyboard-interactive questions that only a person can answer,
     /// and this session has no way to ask one.
@@ -586,7 +586,7 @@ pub enum ConnectError {
         /// What failed, in Dbento's words; nothing the proxy sent is quoted.
         message: String,
         /// Why, as far as a code or a type told.
-        cause: ConnectCause,
+        cause: ConnectReason,
     },
     /// The proxy refused the login, or wants one and none is configured.
     #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
@@ -623,7 +623,7 @@ impl ConnectError {
     pub(crate) fn open(message: impl Into<String>) -> ConnectError {
         ConnectError::Open {
             message: message.into(),
-            cause: ConnectCause::Other,
+            cause: ConnectReason::Other,
         }
     }
 }
@@ -687,13 +687,13 @@ fn host_key_refusal(
 }
 
 /// The cause that the kind or the OS code of `e` names. Its text is never read.
-pub(crate) fn io_cause(e: &std::io::Error) -> ConnectCause {
+pub(crate) fn io_cause(e: &std::io::Error) -> ConnectReason {
     if e.kind() == std::io::ErrorKind::ConnectionRefused {
-        ConnectCause::NothingListens
+        ConnectReason::NothingListens
     } else if lookup_failed(e) {
-        ConnectCause::HostNotFound
+        ConnectReason::HostNotFound
     } else {
-        ConnectCause::Other
+        ConnectReason::Other
     }
 }
 
@@ -713,11 +713,11 @@ fn lookup_failed(e: &std::io::Error) -> bool {
 }
 
 /// The first cause an I/O error in `e`'s chain of sources names.
-pub(crate) fn dial_cause(e: &(dyn std::error::Error + 'static)) -> ConnectCause {
+pub(crate) fn dial_cause(e: &(dyn std::error::Error + 'static)) -> ConnectReason {
     std::iter::successors(Some(e), |e| e.source())
         .filter_map(|e| e.downcast_ref::<std::io::Error>())
         .map(io_cause)
-        .find(|cause| *cause != ConnectCause::Other)
+        .find(|cause| *cause != ConnectReason::Other)
         .unwrap_or_default()
 }
 

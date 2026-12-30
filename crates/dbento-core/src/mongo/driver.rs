@@ -30,7 +30,7 @@ use super::stream::{MongoStream, counted, is_cursor, with_batch_size};
 use super::uri::driver_syntax;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
-    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver,
     ExecuteError, ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo,
     StreamItem, TlsSetting, Writes,
 };
@@ -356,7 +356,6 @@ impl Driver for MongoDriver {
             Dialer::Ssh(_) => Some(SocksEndpoint::start(params.dialer.clone()).await.map_err(
                 |e| ConnectError::SshTunnel {
                     message: format!("cannot open the local SOCKS endpoint for MongoDB: {e}"),
-                    cause: ConnectCause::Other,
                 },
             )?),
             Dialer::Proxy(_) => Some(SocksEndpoint::start(params.dialer.clone()).await.map_err(
@@ -831,7 +830,7 @@ async fn within<T>(
                 "{target}: the server did not answer within {} s",
                 limit.as_secs()
             ),
-            cause: ConnectCause::TimedOut { after: limit },
+            cause: ConnectReason::TimedOut { after: limit },
         })?
 }
 
@@ -873,7 +872,6 @@ impl Route {
 /// What the SOCKS endpoint recorded of its last refused CONNECT.
 struct Refusal {
     message: String,
-    cause: ConnectCause,
     route: Option<ConnectError>,
 }
 
@@ -881,7 +879,6 @@ impl Refusal {
     fn of(ep: &SocksEndpoint) -> Option<Refusal> {
         Some(Refusal {
             message: ep.last_refusal()?,
-            cause: ep.last_cause()?,
             route: ep.last_route_error(),
         })
     }
@@ -892,7 +889,6 @@ impl Refusal {
             Some(e @ (ConnectError::ProxyConnect { .. } | ConnectError::ProxyAuth { .. })) => e,
             Some(_) | None => ConnectError::SshTunnel {
                 message: self.message,
-                cause: self.cause,
             },
         }
     }
@@ -930,13 +926,12 @@ fn connect_error(
                     message: format!(
                         "{advertised} through the proxy; the proxy reaches TCP members only"
                     ),
-                    cause: ConnectCause::Other,
+                    cause: ConnectReason::Other,
                 },
                 Route::Ssh | Route::Direct => ConnectError::SshTunnel {
                     message: format!(
                         "{advertised} over SSH; the SSH server reaches TCP members only"
                     ),
-                    cause: ConnectCause::Other,
                 },
             }
         }
@@ -967,6 +962,17 @@ fn srv_error(conn: &ConnectionConfig, route: &Route, kind: &ErrorKind) -> Connec
     ))
 }
 
+/// The cause of a failed sign-in: a refused login only when the server said so, with its code 18
+/// (AuthenticationFailed). Without a password the driver fails by itself and sends no login.
+fn auth_cause(e: &Error) -> ConnectReason {
+    let said = std::error::Error::source(e).and_then(|e| e.downcast_ref::<Box<Error>>());
+    if said.is_some_and(|e| matches!(&*e.kind, ErrorKind::Command(c) if c.code == 18)) {
+        ConnectReason::LoginRefused
+    } else {
+        ConnectReason::Other
+    }
+}
+
 // Reads `e.kind`, not `e`, because `Error`'s `Display` dumps the server's reply as hex.
 fn open_error(conn: &ConnectionConfig, e: Error) -> ConnectError {
     let target = conn.display_target();
@@ -984,7 +990,7 @@ fn open_error(conn: &ConnectionConfig, e: Error) -> ConnectError {
                 "{target}: {}; check the user and `authSource` in `uri`",
                 e.kind
             ),
-            cause: ConnectCause::LoginRefused,
+            cause: auth_cause(&e),
         },
         _ => ConnectError::open(format!("{target}: {}", e.kind)),
     }

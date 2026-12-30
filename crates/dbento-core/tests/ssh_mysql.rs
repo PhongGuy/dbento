@@ -93,7 +93,7 @@ async fn a_database_host_the_bastion_cannot_reach_is_a_tunnel_error() {
     let (db, _on) = mysql_on(net.network(), false).await;
     let t = my_tunnel(&net, &db, "no-such-host.invalid", "tls = \"off\"", &[]);
     match t.session("my", None).await {
-        Err(ConnectError::SshTunnel { message, .. }) => {
+        Err(ConnectError::SshTunnel { message }) => {
             assert!(message.contains("no-such-host.invalid:3306"), "{message}");
         }
         other => panic!("{:?}", other.err()),

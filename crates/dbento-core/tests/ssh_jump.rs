@@ -699,7 +699,7 @@ async fn a_stalled_jump_host_fails_a_channel_open_within_the_connect_timeout() {
         .unwrap();
     let (out, took) = exchange_while_paused(&c, &link).await;
     match out {
-        Some(Err(ConnectError::SshTunnel { message, .. })) => {
+        Some(Err(ConnectError::SshTunnel { message })) => {
             assert!(message.contains("no answer within 4 s"), "{message}");
             let hop = c.hop_login(SSH_KEY_USER);
             assert!(
@@ -727,7 +727,7 @@ async fn a_stalled_direct_ssh_server_fails_a_channel_open_within_the_connect_tim
         .unwrap();
     let (out, took) = exchange_while_paused(&c, &link).await;
     match out {
-        Some(Err(ConnectError::SshTunnel { message, .. })) => {
+        Some(Err(ConnectError::SshTunnel { message })) => {
             assert!(message.contains("no answer within 4 s"), "{message}");
             assert!(
                 !message.contains("via "),

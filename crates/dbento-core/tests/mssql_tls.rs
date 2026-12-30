@@ -101,13 +101,17 @@ async fn a_server_that_never_answers_times_out_naming_the_target() {
     let conn = ws.declared("dead").unwrap();
     let started = std::time::Instant::now();
     match connect(&ws, conn, Some(Secret::new("x")), SessionOptions::default()).await {
-        Err(ConnectError::Open { message, .. }) => assert_eq!(
-            message,
-            format!(
-                "{}: the server did not answer within 10 s",
-                conn.display_target()
-            )
-        ),
+        Err(ConnectError::Open { message, cause }) => {
+            assert_eq!(
+                message,
+                format!(
+                    "{}: the server did not answer within 10 s",
+                    conn.display_target()
+                )
+            );
+            let after = std::time::Duration::from_secs(10);
+            assert_eq!(cause, dbento_core::ConnectReason::TimedOut { after });
+        }
         other => panic!("{:?}", other.err()),
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
