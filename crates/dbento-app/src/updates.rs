@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::shell::Shell;
-use crate::{persist, settings_store, ui};
+use crate::{exit, persist, settings_store, ui};
 
 /// When updates were last checked and which release the user chose to skip.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -123,7 +123,7 @@ pub struct Prepared {
 #[derive(Debug)]
 enum Install {
     Staged(InstallKind, Staged),
-    Only(Relaunch),
+    Only(Relaunch, fn()),
 }
 
 impl Prepared {
@@ -139,8 +139,17 @@ impl Prepared {
     pub fn relaunch_only(version: impl Into<String>, relaunch: Relaunch) -> Self {
         Prepared {
             version: version.into(),
-            how: Install::Only(relaunch),
+            how: Install::Only(relaunch, || {}),
         }
+    }
+
+    /// Runs `step` as the install of a [`Self::relaunch_only`] release; for tests.
+    #[must_use]
+    pub fn with_install_step(mut self, step: fn()) -> Self {
+        if let Install::Only(_, during) = &mut self.how {
+            *during = step;
+        }
+        self
     }
 
     /// The release version.
@@ -152,8 +161,20 @@ impl Prepared {
     pub fn install(self) -> Result<Relaunch, InstallError> {
         match self.how {
             Install::Staged(kind, staged) => update::install(&kind, staged),
-            Install::Only(relaunch) => Ok(relaunch),
+            Install::Only(relaunch, step) => {
+                step();
+                Ok(relaunch)
+            }
         }
+    }
+
+    // A separate program does the install after this process, so the session must go on.
+    fn runs_installer(&self) -> bool {
+        matches!(
+            &self.how,
+            Install::Staged(InstallKind::WindowsNsis, _)
+                | Install::Only(Relaunch::Installer { .. }, _)
+        )
     }
 
     // The release holds `version` throughout, including the staged file inside it.
@@ -161,7 +182,7 @@ impl Prepared {
         self.version == version
             && match &self.how {
                 Install::Staged(_, staged) => staged.version() == version,
-                Install::Only(_) => true,
+                Install::Only(..) => true,
             }
     }
 
@@ -478,6 +499,8 @@ pub struct Updates {
     phase: InstallPhase,
     prepared: Option<Prepared>,
     armed: bool,
+    /// The close that Download and restart began is still the one going on.
+    restart: bool,
     preparing: Option<Task<()>>,
     progress: Option<Task<()>>,
     notes: Option<Notes>,
@@ -507,6 +530,7 @@ impl Updates {
             phase: InstallPhase::Idle,
             prepared: None,
             armed: false,
+            restart: false,
             preparing: None,
             progress: None,
             notes: hooks.notes,
@@ -651,9 +675,11 @@ impl Updates {
         }));
     }
 
-    /// Marks the prepared release for install at the next quit; ignored without one.
+    /// Marks the prepared release for install at the next quit, with a restart unless
+    /// [`closing_by_hand`] is called first; ignored without one.
     pub fn arm(&mut self, cx: &mut Context<Self>) {
         self.armed = self.prepared.is_some();
+        self.restart = self.armed;
         cx.notify();
     }
 
@@ -919,21 +945,37 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Installs the armed release and starts what it hands over to; nothing when none is armed.
-/// It runs while the app quits, so it touches no window and does its work synchronously.
+/// Installs the armed release; nothing when none is armed. Dbento starts again only after the
+/// close that [`download_and_restart`] began. A signal, or a quit around an open window such as
+/// a logout's, installs without a restart, but discards a release that needs the Windows
+/// installer. It runs while the app quits, so it touches no window and works synchronously.
 pub fn quit_install(cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
     };
-    let Some((prepared, launcher)) = updates.update(cx, |u, _| {
-        u.take_armed().map(|p| (p, Rc::clone(&u.launcher)))
+    let Some((prepared, launcher, restart)) = updates.update(cx, |u, _| {
+        u.take_armed()
+            .map(|p| (p, Rc::clone(&u.launcher), u.restart))
     }) else {
         return;
     };
+    let closed = cx.windows().is_empty() && exit::signalled().is_none();
+    // Windows ends an installer that is still running when the user signs out, which leaves a
+    // broken app.
+    if !closed && prepared.runs_installer() {
+        prepared.discard();
+        return;
+    }
     let launched = prepared
         .install()
         .map_err(|e| e.to_string())
         .and_then(|relaunch| {
+            // Asked again: a signal during the install ends the session the app would start in.
+            let relaunch = if restart && closed && exit::signalled().is_none() {
+                relaunch
+            } else {
+                relaunch.without_restart()
+            };
             match relaunch {
                 Relaunch::Restart(path) => launcher.restart(&path),
                 Relaunch::Installer { program, args } => launcher.start_installer(&program, &args),
@@ -947,8 +989,17 @@ pub fn quit_install(cx: &mut App) {
     }
 }
 
+/// Notes that the user, or the system for them, closes the window: an armed release then
+/// installs without starting Dbento again.
+pub fn closing_by_hand(cx: &mut App) {
+    if let Some(updates) = global(cx) {
+        updates.update(cx, |u, _| u.restart = false);
+    }
+}
+
 /// Prepares the offered release and, once it is ready, arms it and closes the window the way
-/// the title bar does. A close the user keeps open leaves the release armed for a later quit.
+/// the title bar does. A close the user keeps open leaves the release armed for a later quit,
+/// which then installs without a restart.
 pub fn download_and_restart(shell: &Entity<Shell>, window: &mut Window, cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;

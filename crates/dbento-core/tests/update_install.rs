@@ -198,6 +198,21 @@ async fn kinds_left_alone_are_refused_and_cleaned_up() {
     }
 }
 
+#[test]
+fn a_relaunch_can_be_told_not_to_start_the_app() {
+    let installer = |args: &[&str]| Relaunch::Installer {
+        program: "/t/setup.exe".into(),
+        args: args.iter().map(OsString::from).collect(),
+    };
+    assert_eq!(
+        installer(&["/P", "/R"]).without_restart(),
+        installer(&["/P"])
+    );
+    let restart = Relaunch::Restart("/a/Dbento.AppImage".into());
+    assert_eq!(restart.without_restart(), Relaunch::Nothing);
+    assert_eq!(Relaunch::Nothing.without_restart(), Relaunch::Nothing);
+}
+
 #[cfg(unix)]
 #[test]
 fn stale_staged_files_are_swept_and_nothing_else() {

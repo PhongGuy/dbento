@@ -274,6 +274,23 @@ pub enum Relaunch {
     Nothing,
 }
 
+/// The NSIS installer's argument to start the app once it is done.
+const INSTALLER_RESTARTS: &str = "/R";
+
+impl Relaunch {
+    /// The same hand-over without the updated app starting afterwards.
+    #[must_use]
+    pub fn without_restart(self) -> Relaunch {
+        match self {
+            Relaunch::Restart(_) | Relaunch::Nothing => Relaunch::Nothing,
+            Relaunch::Installer { program, mut args } => {
+                args.retain(|arg| arg != INSTALLER_RESTARTS);
+                Relaunch::Installer { program, args }
+            }
+        }
+    }
+}
+
 /// The release notes page for `version`.
 pub fn release_notes_url(version: &str) -> String {
     format!("https://github.com/PhongGuy/dbento/releases/tag/v{version}")

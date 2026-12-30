@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::bundle::{check_bundle, failed, unpack_bundle};
-use super::{InstallError, InstallKind, Reason, Relaunch, Staged};
+use super::{INSTALLER_RESTARTS, InstallError, InstallKind, Reason, Relaunch, Staged};
 
 /// Where an update for `kind` is staged: the target's own directory, so the swap is one
 /// rename, or the system temp directory for the NSIS installer. A kind left alone is
@@ -254,6 +254,6 @@ fn hand_off_installer(staged: &Staged) -> Result<Relaunch, InstallError> {
         let _ = std::fs::remove_file(path);
         failed(&program, &program, e)
     })?;
-    let args = vec![OsString::from("/P"), OsString::from("/R")];
+    let args = vec![OsString::from("/P"), OsString::from(INSTALLER_RESTARTS)];
     Ok(Relaunch::Installer { program, args })
 }
