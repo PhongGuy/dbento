@@ -146,6 +146,7 @@ use crate::workspace_reload::{
 mod at_stake;
 mod end_tabs;
 mod focus;
+mod hop_ask;
 mod import_commit;
 mod left_tabs;
 mod quit;
@@ -153,6 +154,7 @@ mod replace;
 use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
+use hop_ask::HopRoom;
 use replace::{Exit, OPENING, script_text};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
@@ -2613,6 +2615,28 @@ impl Shell {
             }
             t => t,
         };
+        // Text staged here keeps its tab, as an edit staged before the click does.
+        let target = match target {
+            Some(t) => {
+                let tab = self.tabs[t].clone();
+                let (link, on) = (rel.clone(), connection.to_owned());
+                let again = {
+                    let filter = filter.clone();
+                    move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                        s.open_filtered(&on, &link, filter, w, cx);
+                    }
+                };
+                match self.free_for_hop(&tab, rel, window, cx, again) {
+                    HopRoom::Free => Some(t),
+                    HopRoom::Staged => {
+                        self.pin_tab(t, cx);
+                        None
+                    }
+                    HopRoom::Asked => return true,
+                }
+            }
+            None => None,
+        };
         let hop = Hop::new(rel.clone(), filter.clone());
         // The first follow also records where it started, so Back returns to that row.
         let start = origin.as_ref().and_then(|o| start_hop(o, cx));
@@ -2706,9 +2730,20 @@ impl Shell {
         if tab.read(cx).edited(cx) {
             return false;
         }
-        let Some(hop) = tab.update(cx, |t, _| step(t.nav_mut())) else {
+        // The step is tried on a copy, so a declined question leaves none.
+        let Some(hop) = step(&mut tab.read(cx).nav().clone()) else {
             return false;
         };
+        let again = move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            s.nav_step(step, w, cx);
+        };
+        match self.free_for_hop(&tab, &hop.relation, window, cx, again) {
+            HopRoom::Free => {}
+            // The edit clears the steps, so there is none left to take.
+            HopRoom::Staged => return false,
+            HopRoom::Asked => return true,
+        }
+        tab.update(cx, |t, _| step(t.nav_mut()));
         self.load_hop(t, hop, window, cx);
         cx.notify();
         true

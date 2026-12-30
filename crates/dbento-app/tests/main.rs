@@ -212,6 +212,7 @@ mod object_window;
 mod objects;
 mod open;
 mod open_editors;
+mod open_field_asks;
 mod open_file;
 mod original_value;
 mod os_open;

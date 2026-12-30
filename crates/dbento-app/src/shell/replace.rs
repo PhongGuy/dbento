@@ -35,18 +35,6 @@ pub(super) fn settle(
     pane.update(cx, |p, cx| p.settle_editors(window, cx))
 }
 
-/// The sentence naming the text of the `n` open fields that `verb` drops; None for none.
-pub(super) fn field_detail(verb: &str, n: usize) -> Option<String> {
-    let fields = match n {
-        0 => return None,
-        1 => "an open field".to_owned(),
-        n => format!("{n} open fields"),
-    };
-    Some(format!(
-        "{verb} drops text in {fields} that cannot be staged."
-    ))
-}
-
 /// The text of the script at `script`, or why it cannot be read.
 pub(super) fn script_text(script: &Path) -> Result<String, String> {
     match read_text_file(script) {

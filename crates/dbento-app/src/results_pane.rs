@@ -1750,6 +1750,7 @@ impl ResultsPane {
     /// Records the editor's place on the pane and in the delegate, which renders it.
     fn set_editing(&mut self, at: Option<(usize, usize)>, cx: &mut Context<Self>) {
         self.editing = at;
+        self.note_cell(at.is_some(), cx);
         let input = self.cell_editor.clone();
         self.table.update(cx, |t, cx| {
             t.delegate_mut().editing = at.map(|(r, c)| (r, c, input));
@@ -1962,7 +1963,7 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<OpenField> {
-        self.finish_edit(true, false, window, cx);
+        self.close_cell(true, window, cx);
         let forms: Vec<_> = self.forms().collect();
         (forms.iter())
             .filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)))
@@ -3034,7 +3035,11 @@ impl ResultsPane {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        if self.editing.take().is_some() && editor_focused {
+        if self.editing.take().is_none() {
+            return;
+        }
+        self.note_cell(false, cx);
+        if editor_focused {
             self.table.read(cx).focus_handle(cx).focus(window, cx);
         }
     }

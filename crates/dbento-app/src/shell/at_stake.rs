@@ -1,10 +1,11 @@
 //! What leaving the window or the workspace would lose, and the one question that names all of
 //! it. Open transactions have their own question, which comes first.
 
-use super::replace::{field_detail, settle};
+use super::replace::settle;
 use super::*;
 use crate::open_work::{self, Held, ImportStage, Work};
 use crate::record_form::OpenField;
+use crate::staged::field_detail;
 
 /// What is about to go: the window with everything in it, or only the open workspace, which
 /// leaves downloads, imports, exports of loaded rows and the team dialog as they are.

@@ -255,6 +255,7 @@ impl RecordForm {
             name: display_key(&field.name),
             opened: self.editor.read(cx).value(),
         });
+        self.note_open(true, cx);
         self.error = None;
         cx.notify();
         true
@@ -341,6 +342,18 @@ impl RecordForm {
         self.typed_value(&field, cx).is_ok()
     }
 
+    /// Whether a field is open on a row marked for deletion with text that is valid, so correcting
+    /// it helps nothing.
+    pub fn held_by_deletion(&self, cx: &App) -> bool {
+        let Some(field) = self.editing().and_then(|col| self.field_at(col, cx)) else {
+            return false;
+        };
+        let m = self.model.read(cx);
+        matches!(record_at(m, self.stmt, self.row),
+            GridRow::Loaded(r) if m.edits().is_deleted(r))
+            && self.parsed(&field, cx).is_ok()
+    }
+
     /// Whether a field's Revert takes clicks: no save is in flight.
     pub fn revert_live(&self, cx: &App) -> bool {
         self.model.read(cx).save_state() == SaveState::Idle
@@ -422,9 +435,16 @@ impl RecordForm {
             self.focus.focus(window, cx);
         }
         self.editing = None;
+        self.note_open(false, cx);
         self.error = None;
         cx.notify();
         true
+    }
+
+    // Tells the model whether new rows would take an open field with them.
+    fn note_open(&self, open: bool, cx: &mut Context<Self>) {
+        let form = cx.entity_id();
+        self.model.update(cx, |m, _| m.note_editor(form, open));
     }
 
     /// The dim "was" line under a staged field, with Revert and, for a capped original,

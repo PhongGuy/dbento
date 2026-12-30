@@ -2034,17 +2034,25 @@ impl QueryTab {
     /// went away unanswered. Keep after typing writes the browse SQL back; Keep after a
     /// filter puts the applied filter back into its input.
     fn sync_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What the open editors hold is staged first, so the question counts it as an edit, and
+        // with nothing at stake the action goes on unasked.
+        if let Some(id) = self.model.read(cx).unsettled_question() {
+            let left = (self.results).update(cx, |p, cx| p.settle_editors(window, cx).len());
+            if (self.model).update(cx, |m, cx| m.settle_question(id, left, cx)) {
+                self.answer_discard(id, true, window, cx);
+            }
+        }
         let pending = self
             .model
             .read(cx)
             .discard_question()
-            .map(|q| (q.id, q.title.clone()));
-        let current = pending.as_ref().map(|(id, _)| *id);
+            .map(|q| (q.id, q.title.clone(), q.detail.clone()));
+        let current = pending.as_ref().map(|(id, ..)| *id);
         if self.discarding.is_some() && self.discarding != current {
             self.discarding = None;
             self.discarding_dialog.close(window, cx);
         }
-        let Some((id, title)) = pending else {
+        let Some((id, title, detail)) = pending else {
             return;
         };
         if self.discarding == Some(id) {
@@ -2053,7 +2061,7 @@ impl QueryTab {
         self.discarding = Some(id);
         let spec = Ask {
             title: title.into(),
-            detail: Some("Not saved to the database yet.".into()),
+            detail: Some(detail.into()),
             sql: None,
             language: "sql",
             choices: vec![
@@ -2080,29 +2088,44 @@ impl QueryTab {
                 if this.discarding == Some(id) {
                     this.discarding = None;
                 }
-                let answered = this
-                    .model
-                    .update(cx, |m, cx| m.answer_discard(id, discard, cx));
-                match answered {
-                    Some(Discard::Edit) if !discard => {
-                        if let Some(sql) = this.browse_text(cx) {
-                            this.set_sql(&sql, window, cx);
-                            this.mark_saved(cx);
-                        }
-                    }
-                    Some(Discard::Filter(..)) => this.results.update(cx, |p, cx| {
-                        if discard {
-                            p.expect_field();
-                        } else {
-                            p.forget_field();
-                            p.reset_filter(window, cx);
-                        }
-                    }),
-                    _ => {}
-                }
+                this.answer_discard(id, discard, window, cx);
             });
         })
         .detach();
+    }
+
+    // Answers question `id` in the model and brings the editor, the WHERE bar and the open fields
+    // in line with the answer. The fields go before the new rows can say that they dropped them.
+    fn answer_discard(
+        &mut self,
+        id: u64,
+        discard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let question = self.model.read(cx).discard_question();
+        let named = question.is_some_and(|q| q.id == id && q.fields > 0);
+        let answered = (self.model).update(cx, |m, cx| m.answer_discard(id, discard, cx));
+        if discard && named && answered.is_some() {
+            (self.results).update(cx, |p, cx| p.discard_editors(window, cx));
+        }
+        match answered {
+            Some(Discard::Edit) if !discard => {
+                if let Some(sql) = self.browse_text(cx) {
+                    self.set_sql(&sql, window, cx);
+                    self.mark_saved(cx);
+                }
+            }
+            Some(Discard::Filter(..)) => self.results.update(cx, |p, cx| {
+                if discard {
+                    p.expect_field();
+                } else {
+                    p.forget_field();
+                    p.reset_filter(window, cx);
+                }
+            }),
+            _ => {}
+        }
     }
 }
 
