@@ -4,7 +4,7 @@ use crate::support::filter::{FIELD, open_field, pane};
 use crate::support::loaded_filter::{narrow, rest, shown};
 use crate::support::{Opened, batches, click_id, opened};
 use dbento_app::runner::Event;
-use dbento_app::tab_model::{FILTER_DEBOUNCE, TabModel};
+use dbento_app::tab_model::TabModel;
 use dbento_core::ResultBatch;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, TestAppContext};
@@ -208,7 +208,8 @@ fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
         })
         .unwrap();
         keys.push(at.elapsed());
-        cx.executor().advance_clock(FILTER_DEBOUNCE);
+        // The clock runs every task as it goes on, so the rest's end is called for by hand.
+        o.model(cx).update(cx, |m, cx| m.apply_loaded(0, cx));
         lands.extend(landing(cx, o));
         cx.run_until_parked();
     }
