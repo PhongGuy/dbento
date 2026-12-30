@@ -181,6 +181,16 @@ fn files_that_come_and_go_beside_an_open_one_change_nothing() {
     assert_eq!(only(&sb, &w), before);
 }
 
+/// Says yes to the question about `paths`.
+#[track_caller]
+fn share_all(sb: &Sandbox, w: &Path, paths: &[&str]) {
+    let at = crate::private::bind(sb, w, "write");
+    let asked = dbento_core::team_held_back(&at, w, &sb.options()).unwrap();
+    let asked = asked.expect("a question");
+    assert_eq!(asked.paths(), paths);
+    sync(sb, w, &sb.options().share(asked)).unwrap();
+}
+
 /// Follows what a note of `left` advises for whoever wants no note.
 fn silence(w: &Path, left: &LeftOut) {
     let said = left.to_string();
@@ -859,6 +869,8 @@ fn a_root_folder_that_is_a_repository_is_told_how_to_be_one_no_more() {
         synced(&sb, &w);
         if rules == "*.tmp\n" {
             assert_eq!(told(&sb, &w), []);
+            assert_eq!(sb.origin_show("snippets/s.sql"), None, "asked about first");
+            share_all(&sb, &w, &["snippets/s.sql"]);
             assert!(sb.origin_show("snippets/s.sql").is_some());
         } else {
             // Now the rule is all that is left to tell.
@@ -911,6 +923,10 @@ fn the_advice_for_a_staged_root_repository_shares_its_files_when_followed() {
         sb.git(&w, &reset);
         synced(&sb, &w);
         assert_eq!(told(&sb, &w), []);
+        // One that was never staged is asked about first.
+        if roots.len() > staged.len() {
+            share_all(&sb, &w, &["snippets/own.sql"]);
+        }
         pulled(&sb, &mate);
         for root in roots {
             let own = read(&mate, &format!("{root}/own.sql"));

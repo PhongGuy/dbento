@@ -807,6 +807,100 @@ fn a_rule_that_comes_back_does_not_undo_an_answer() {
     assert_eq!(keep(&sb, &w), None);
 }
 
+/// The files of a git repository inside the workspace, once that is one no more.
+mod former_repository {
+    use super::*;
+
+    const NEST: &str = "queries/private/nest";
+    const IN: &str = "queries/private/nest/in.sql";
+
+    /// Makes the folder `at` of `w` a repository, with a commit if it is to have one.
+    fn init(sb: &Sandbox, w: &Path, at: &str, committed: bool) {
+        fs::create_dir_all(w.join(at)).unwrap();
+        sb.git(&w.join(at), &["init", "-q"]);
+        if committed {
+            sb.git(&w.join(at), &["add", "-A"]);
+            sb.git(&w.join(at), &["commit", "-q", "--allow-empty", "-m", "own"]);
+        }
+    }
+
+    fn end(w: &Path, at: &str) {
+        fs::remove_dir_all(w.join(at).join(".git")).unwrap();
+    }
+
+    #[test]
+    fn in_a_private_folder_they_are_asked_about_after_a_yes_to_the_others() {
+        for no in [false, true] {
+            let sb = Sandbox::new();
+            let w = hidden(&sb);
+            write(&w, IN, "nested\n");
+            init(&sb, &w, NEST, true);
+            synced(&sb, &w);
+            write(&w, RULES, "*.tmp\n");
+            stays(&sb, &w, &[OWN]);
+            let yes = question(&sb, &w);
+            share(&sb, &w, yes).unwrap();
+            assert!(has(&sb, &[OWN]));
+            end(&w, NEST);
+            for _ in 0..2 {
+                stays(&sb, &w, &[IN]);
+            }
+            if no {
+                let said = "Kept here. New files in queries/private/nest/ stay here too.";
+                assert_eq!(kept(&sb, &w), said);
+            } else {
+                let yes = question(&sb, &w);
+                share(&sb, &w, yes).unwrap();
+            }
+            stays(&sb, &w, &[]);
+            assert_eq!(has(&sb, &[IN]), !no);
+        }
+    }
+
+    #[test]
+    fn without_any_rule_they_are_asked_about_too_and_no_file_beside_them() {
+        for (at, committed) in [
+            ("queries/nest", true),
+            ("queries/nest", false),
+            ("queries/pg/deep/nest", true),
+            ("snippets", false),
+        ] {
+            let sb = Sandbox::new();
+            let w = ruled(&sb, "*.tmp\n");
+            let (inside, beside) = (format!("{at}/in.sql"), "queries/pg/deep/new.sql");
+            write(&w, &inside, "nested\n");
+            init(&sb, &w, at, committed);
+            write(&w, beside, "new\n");
+            for _ in 0..2 {
+                // While it is a repository there is nothing to ask.
+                synced(&sb, &w);
+                assert_eq!(held(&sb, &w), [""; 0], "{at}");
+                assert!(has(&sb, &[beside]) && !has(&sb, &[&inside]), "{at}");
+            }
+            end(&w, at);
+            write(&w, "queries/later.sql", "later\n");
+            stays(&sb, &w, &[&inside]);
+            assert!(has(&sb, &["queries/later.sql"]), "{at}");
+            let yes = question(&sb, &w);
+            share(&sb, &w, yes).unwrap();
+            stays(&sb, &w, &[]);
+            assert!(has(&sb, &[&inside]), "{at}");
+        }
+    }
+
+    #[test]
+    fn an_empty_one_makes_what_comes_into_its_folder_later_wait() {
+        let sb = Sandbox::new();
+        let w = ruled(&sb, "*.tmp\n");
+        init(&sb, &w, "queries/nest", false);
+        stays(&sb, &w, &[]);
+        end(&w, "queries/nest");
+        stays(&sb, &w, &[]);
+        write(&w, "queries/nest/in.sql", "x\n");
+        stays(&sb, &w, &["queries/nest/in.sql"]);
+    }
+}
+
 /// Saved queries of a connection whose folder has a name that keeps databases' side files here.
 mod named {
     use std::fmt::Write as _;

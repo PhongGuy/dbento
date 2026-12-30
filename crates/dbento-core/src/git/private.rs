@@ -810,7 +810,7 @@ pub(crate) fn stage(dir: &Path, path: &[u8], opts: &GitOptions) -> Result<(), Sy
 }
 
 /// The team's branch as last fetched or pushed.
-fn team_ref(binding: &Binding) -> String {
+pub(super) fn team_ref(binding: &Binding) -> String {
     format!("refs/remotes/origin/{}", binding.branch)
 }
 
@@ -1280,7 +1280,8 @@ impl Notebook {
 
     /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
     /// folder counts as one where a rule hides the folder itself, but for one that has the name of
-    /// such a file, whose saved queries count one by one.
+    /// such a file, whose saved queries count one by one. A repository inside the workspace is noted
+    /// too.
     pub(super) fn look(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
         self.look_past(dir, b"", opts)
     }
@@ -1301,7 +1302,14 @@ impl Notebook {
         ];
         let status = local(&[&status, &WORKSPACE_PATHS[..]].concat(), dir, opts)?;
         let (mut files, mut folders) = (Vec::new(), BTreeSet::new());
-        for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
+        for record in paths(&status) {
+            // A repository of its own: once it is none any more, its files are as new as private ones.
+            if let Some(path) = record.strip_prefix(b"?? ").filter(|p| p.ends_with(b"/")) {
+                self.note.add(path);
+            }
+            let Some(path) = record.strip_prefix(b"!! ") else {
+                continue;
+            };
             match path.strip_suffix(b"/") {
                 Some(folder) if !is_ours(folder) => self.note.add(path),
                 None if !is_no_other(path) && self.note.answer(path).is_none() => {
