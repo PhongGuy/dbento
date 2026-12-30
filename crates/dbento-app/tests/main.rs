@@ -257,6 +257,7 @@ mod quit_save;
 #[cfg(target_os = "linux")]
 mod quit_signals;
 mod rail;
+mod rail_card;
 mod rail_state;
 mod readonly_note;
 mod recent_tabs;

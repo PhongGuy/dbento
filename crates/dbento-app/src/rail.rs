@@ -3,25 +3,36 @@
 
 pub mod card;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::base::{Align, Placement, Positioner};
 use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, Orientation, ParentElement as _, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Toggled, Window, div, px,
+    AnyElement, App, AvailableSpace, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
+    Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent,
+    MouseMoveEvent, Orientation, ParentElement as _, Pixels, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Toggled, Window, canvas, deferred, div, point, px, size,
 };
 
-use crate::keymap::{OpenQuery, OpenSettings, ToggleHistory, keys_for, plus_keys};
+use self::card::{Card, HOVER_DELAY};
+use crate::keymap::{OpenQuery, OpenSettings, ToggleHistory, chip_keys, keys_for, plus_keys};
 use crate::scroll::ScrollArea as _;
+use crate::shell::content_size;
 use crate::theme::{self, Appearance, CycleAppearance};
 use crate::ui::{self, Icons};
 
 /// How wide the bar is.
 pub const WIDTH: Pixels = px(44.);
 const PAD: Pixels = px(6.);
+// The widest the card may be, how far it stands off its icon and how far inside the window.
+const CARD_WIDTH: Pixels = px(280.);
+const CARD_OFFSET: Pixels = px(8.);
+const CARD_MARGIN: Pixels = px(4.);
 
 /// One icon of the side bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +169,9 @@ pub fn face(entry: Entry, shows: &Shows, cx: &App) -> Face {
 /// The user used an entry, by mouse or keyboard.
 pub struct Used(pub Entry);
 
+// Where each button is in the frame being drawn, filled at prepaint.
+type Spots = Rc<RefCell<Vec<(Entry, Hitbox)>>>;
+
 /// The side bar. One Tab stop, which remembers the last entry; the arrows, Home and End move
 /// within it, and a mouse press never moves the focus.
 pub struct Rail {
@@ -166,7 +180,11 @@ pub struct Rail {
     focus: [FocusHandle; 6],
     stop: usize,
     scroll: ScrollHandle,
-    _focused: [Subscription; 6],
+    card: Card,
+    // Ends the wait of the newest hover.
+    timer: Option<Task<()>>,
+    _focused: [[Subscription; 2]; 6],
+    _keys: Subscription,
 }
 
 impl EventEmitter<Used> for Rail {}
@@ -183,20 +201,39 @@ impl Rail {
         let focus = Entry::ALL.map(|_| cx.focus_handle());
         // However the focus arrives, its entry becomes the Tab stop and scrolls into view.
         let focused = std::array::from_fn(|ix| {
-            cx.on_focus(&focus[ix], window, move |this, _, cx| {
+            let entry = Entry::ALL[ix];
+            let on = cx.on_focus(&focus[ix], window, move |this, window, cx| {
                 this.stop = ix;
+                if window.last_input_was_keyboard() {
+                    this.card.focused(entry);
+                }
                 // The space between the groups is a child of the column too.
                 let below = ix >= Entry::Settings as usize;
                 this.scroll.scroll_to_item(ix + usize::from(below));
                 cx.notify();
-            })
+            });
+            let off = cx.on_blur(&focus[ix], window, move |this, _, cx| {
+                this.change_card(cx, |card| card.blurred(entry));
+            });
+            [on, off]
+        });
+        // Interceptors hear the keys of every window, and before any binding takes them.
+        let (view, home) = (cx.weak_entity(), window.window_handle());
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == home && !window.has_active_dialog(cx) {
+                view.update(cx, |this, cx| this.key_went_down(event, cx))
+                    .ok();
+            }
         });
         Self {
             shows: Shows::default(),
             focus,
             stop: 0,
             scroll: ScrollHandle::new(),
+            card: Card::default(),
+            timer: None,
             _focused: focused,
+            _keys: keys,
         }
     }
 
@@ -205,6 +242,53 @@ impl Rail {
         if self.shows != shows {
             self.shows = shows;
             cx.notify();
+        }
+    }
+
+    // Every event reaches the card through here, so the bar redraws only when the card changed.
+    fn change_card<R>(&mut self, cx: &mut Context<Self>, event: impl FnOnce(&mut Card) -> R) -> R {
+        let before = self.card.shown();
+        let answer = event(&mut self.card);
+        if self.card.shown() != before {
+            cx.notify();
+        }
+        answer
+    }
+
+    fn key_went_down(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key != "escape" || key.modifiers.modified() {
+            self.change_card(cx, Card::key);
+        } else if self.change_card(cx, Card::escape) {
+            cx.stop_propagation();
+        }
+    }
+
+    // Asks for the hitbox at the pointer's place: `is_hovered` answers false after a key press.
+    fn pointer_moved(
+        &mut self,
+        spots: &Spots,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button.is_some() {
+            return;
+        }
+        let over = spots
+            .borrow()
+            .iter()
+            .find(|(_, hitbox)| hitbox.is_hovered_at(event.position, window))
+            .map(|(entry, _)| *entry);
+        let now = cx.background_executor().now();
+        if let Some(ticket) = self.change_card(cx, |card| card.pointer(over, now)) {
+            self.timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HOVER_DELAY).await;
+                this.update(cx, |this, cx| {
+                    this.change_card(cx, |card| card.due(ticket));
+                })
+                .ok();
+            }));
         }
     }
 
@@ -230,6 +314,7 @@ impl Rail {
         &self,
         ix: usize,
         entry: Entry,
+        spots: &Spots,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -264,7 +349,14 @@ impl Rail {
             None => SharedString::from(face.line),
         };
         let id = entry.id();
-        let (tip, tip_keys) = (face.name.clone(), face.keys.clone());
+        let spots = Rc::clone(spots);
+        let spot = canvas(
+            move |bounds, window, _| {
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                spots.borrow_mut().push((entry, hitbox));
+            },
+            |_, (), _, _| {},
+        );
         div()
             .id(id)
             .role(Role::Button)
@@ -295,15 +387,35 @@ impl Rail {
             )
             .children(badge)
             .children(ring)
-            .tooltip(move |window, cx| {
-                theme::tooltip_keys(tip.clone(), tip_keys.clone(), window, cx)
-            })
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Used(entry))))
+            .child(spot.absolute().inset_0())
     }
 }
 
 impl Render for Rail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // An approval opens its dialog by itself, under a still pointer.
+        if window.has_active_dialog(cx) {
+            self.card.hide();
+            self.card.lose_pointer();
+        }
+        let spots = Spots::default();
+        let moved = cx.listener({
+            let spots = Rc::clone(&spots);
+            move |this, event: &MouseMoveEvent, window, cx| {
+                this.pointer_moved(&spots, event, window, cx);
+            }
+        });
+        let listen = canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        moved(event, window, cx);
+                    }
+                });
+            },
+        );
         let mut column = div()
             .id("rail-scroll")
             .size_full()
@@ -316,8 +428,12 @@ impl Render for Rail {
             if entry == Entry::Settings {
                 column = column.child(div().flex_1());
             }
-            column = column.child(self.button(ix, entry, window, cx));
+            column = column.child(self.button(ix, entry, &spots, window, cx));
         }
+        let card = self
+            .card
+            .shown()
+            .map(|(entry, _)| card_beside(entry, face(entry, &self.shows, cx), spots, cx));
         div()
             .id("rail")
             .role(Role::Toolbar)
@@ -330,8 +446,95 @@ impl Render for Rail {
             // Before any button's own focus listener, so a press leaves the caret where it was.
             .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_key_down(cx.listener(Self::walk))
+            // First, so its listeners run before those of the scrolled column.
+            .child(listen.absolute().size_0())
             .child(column.scrolls_with(ScrollbarAxis::Vertical, &self.scroll))
+            .children(card)
     }
+}
+
+// The card of `entry`, to the right of its icon. Deferred and laid out at prepaint, when `spots`
+// holds the places of this frame.
+fn card_beside(entry: Entry, face: Face, spots: Spots, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let keys = face.keys.map(|keys| {
+        let text = SharedString::from(chip_keys(&keys));
+        ui::key_chip(text.clone(), cx)
+            .id("rail-card-keys")
+            .aria_label(text)
+            .test_support()
+    });
+    let title = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::MEDIUM)
+                .child(face.name.clone()),
+        )
+        .children(keys);
+    let line = div()
+        .id("rail-card-line")
+        .aria_label(face.line)
+        .test_support()
+        .text_color(theme::dim(cx))
+        .child(face.line);
+    let waiting = face.waiting.map(|waiting| {
+        div()
+            .id("rail-card-waiting")
+            .aria_label(waiting.clone())
+            .test_support()
+            .child(waiting)
+    });
+    let body = div()
+        .id("rail-card")
+        .role(Role::Tooltip)
+        .aria_label(face.name)
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1p5()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .text_sm()
+        .shadow_md()
+        .child(title)
+        .child(line)
+        .children(waiting);
+    let place = move |_, window: &mut Window, cx: &mut App| {
+        let icon = spots
+            .borrow()
+            .iter()
+            .find(|(at, _)| *at == entry)
+            .map(|(_, hitbox)| hitbox.bounds.intersect(&hitbox.content_mask.bounds))?;
+        // Never wider than the room beside the icon, or it would be pushed over the icon.
+        let room = content_size(window).width - icon.right() - CARD_OFFSET - CARD_MARGIN;
+        let wide = CARD_WIDTH.min(room);
+        let mut card = Positioner::side(icon)
+            .placement(Placement::Right)
+            .align(Align::Center)
+            .offset(CARD_OFFSET)
+            .margin(CARD_MARGIN)
+            .child(body.max_w(wide))
+            .into_any_element();
+        let space = size(AvailableSpace::Definite(wide), AvailableSpace::MinContent);
+        card.prepaint_as_root(point(px(0.), px(0.)), space, window, cx);
+        Some(card)
+    };
+    let paint = |_, card: Option<AnyElement>, window: &mut Window, cx: &mut App| {
+        if let Some(mut card) = card {
+            card.paint(window, cx);
+        }
+    };
+    deferred(canvas(place, paint).absolute().size_0())
 }
 
 // The count of waiting requests at the button's top right: round for one digit, a pill past

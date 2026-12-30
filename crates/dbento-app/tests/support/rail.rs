@@ -1,12 +1,15 @@
 //! The side bar in a window of its own, between two other Tab stops, with a cover that takes
 //! the pointer the way a menu over the bar does.
+use dbento_app::rail::card::HOVER_DELAY;
 use dbento_app::rail::{Entry, Rail, Shows, Used};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, TestAppContext, TestSupportExt as _, Window, div, px, size,
+    InputEvent as _, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _,
+    Pixels, PlatformInput, Point, Render, Styled as _, Subscription, TestAppContext,
+    TestSupportExt as _, Window, div, px, size,
 };
+use std::time::Duration;
 
 pub struct Host {
     pub rail: Entity<Rail>,
@@ -112,4 +115,45 @@ pub fn focused(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) 
         w.find(id).focused() == Some(true)
     })
     .unwrap()
+}
+
+pub fn send(cx: &mut TestAppContext, win: AnyWindowHandle, event: PlatformInput) {
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.dispatch_event(event, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+/// Moves the pointer to `at` with no button held.
+pub fn move_to(cx: &mut TestAppContext, win: AnyWindowHandle, at: Point<Pixels>) {
+    let event = MouseMoveEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Default::default(),
+    };
+    send(cx, win, event.to_platform_input());
+}
+pub fn pass(cx: &mut TestAppContext, time: Duration) {
+    cx.executor().advance_clock(time);
+    cx.run_until_parked();
+}
+
+pub const CARD: &str = "rail-card";
+impl Bar {
+    /// The name on the card, when one shows.
+    pub fn card(&self, cx: &mut TestAppContext) -> Option<String> {
+        super::label_of(cx, self.win, CARD)
+    }
+    /// Moves the pointer onto the icon `id`.
+    pub fn rest_on(&self, cx: &mut TestAppContext, id: &'static str) {
+        let at = bounds(cx, self.win, id).center();
+        move_to(cx, self.win, at);
+    }
+    /// Rests on `id` until its card is up.
+    pub fn hovered(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.rest_on(cx, id);
+        pass(cx, HOVER_DELAY);
+        assert!(self.card(cx).is_some(), "{id} shows its card");
+    }
 }
