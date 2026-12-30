@@ -2,12 +2,12 @@
 //! by hand on a release build.
 use crate::support::filter::{FIELD, open_field, pane};
 use crate::support::loaded_filter::{narrow, rest, shown};
-use crate::support::{Opened, batches, click_id, opened};
+use crate::support::{Opened, batches, click_id, opened, wait_real};
 use dbento_app::runner::Event;
 use dbento_app::tab_model::TabModel;
-use dbento_core::ResultBatch;
+use dbento_core::{RelationKind, ResultBatch};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Context, TestAppContext};
+use gpui_kit::{AppContext as _, Context, Keystroke, TestAppContext};
 use std::time::{Duration, Instant};
 
 const ROWS: u64 = 500_000;
@@ -21,6 +21,9 @@ const FRAME: Duration = Duration::from_micros(6_900);
 /// The columns of [`rows`] after `k`, which stands in no order and is the one sorted by.
 const NAME: usize = 1;
 const DOC: usize = 2;
+/// A table with the columns of [`rows`] and one row.
+const TABLE: &str = "CREATE TABLE t(k INTEGER PRIMARY KEY, name TEXT, doc TEXT); \
+                     INSERT INTO t VALUES (1, 'even', 'doc');";
 
 /// `count` rows from `first` on. About half, in no pattern a processor could guess, have a name
 /// with "even" and a doc whose `chars` Cyrillic letters end in "КОНЕЦ", found by reading it all.
@@ -189,6 +192,27 @@ fn bursts(cx: &mut TestAppContext, o: &Opened, what: &str, large: &[ResultBatch]
     }
 }
 
+/// One key as the app takes it: its handlers, then the one frame of a window gone dirty. The
+/// kit's `input` and `press` draw three frames more.
+fn key(cx: &mut TestAppContext, o: &Opened, name: &'static str) -> Duration {
+    let mut key = Keystroke::parse(name).unwrap();
+    if name != "backspace" {
+        key.key_char = Some(name.to_owned());
+    }
+    let at = Instant::now();
+    cx.update_window(o.win, |_, w, cx| w.dispatch_keystroke(key, cx))
+        .unwrap();
+    at.elapsed()
+}
+
+/// The keys of [`typing`] in whatever input has the focus, for comparison.
+fn keys(cx: &mut TestAppContext, o: &Opened, what: &str) {
+    let times = (0..REPEATS)
+        .map(|repeat| key(cx, o, if repeat % 2 == 0 { "v" } else { "backspace" }))
+        .collect();
+    report(&format!("key in {what}"), times);
+}
+
 /// Someone types a letter in a field and takes it back, over and over.
 fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
     click_id(cx, o.win, (FIELD, case.col));
@@ -197,17 +221,12 @@ fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
     rest(cx);
     let (mut keys, mut lands) = (Vec::new(), Vec::new());
     for repeat in 0..REPEATS {
-        let at = Instant::now();
-        cx.update_window(o.win, |_, w, cx| {
-            if repeat % 2 == 0 {
-                w.input(case.letter, cx);
-            } else {
-                w.press("backspace", cx);
-            }
-            w.render_frame(cx);
-        })
-        .unwrap();
-        keys.push(at.elapsed());
+        let name = if repeat % 2 == 0 {
+            case.letter
+        } else {
+            "backspace"
+        };
+        keys.push(key(cx, o, name));
         // The clock runs every task as it goes on, so the rest's end is called for by hand.
         o.model(cx).update(cx, |m, cx| m.apply_loaded(0, cx));
         lands.extend(landing(cx, o));
@@ -216,6 +235,27 @@ fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
     assert_eq!(lands.len(), REPEATS, "each letter filtered anew");
     report(&format!("key in a field, {what}"), keys);
     report(&format!("landing of a new filter, {what}"), lands);
+}
+
+/// The same keys over as many rows of a browsed table, whose fields search no loaded rows.
+fn typing_in_a_browse(cx: &mut TestAppContext, o: &Opened, base: &[ResultBatch]) {
+    o.open_relation(cx, "t", RelationKind::Table);
+    let m = o.model(cx);
+    wait_real(cx, "the browse", |cx| {
+        m.read_with(cx, |m, _| m.browse_result() && !m.running())
+    });
+    m.update(cx, |m, cx| pump(m, base.to_vec(), cx));
+    cx.run_until_parked();
+    assert!(m.read_with(cx, |m, _| m.browse_result()), "still a browse");
+    assert_eq!(shown(cx, o), ROWS, "every row is loaded");
+    click_id(cx, o.win, (FIELD, NAME));
+    assert_eq!(open_field(cx, o), Some(NAME), "the field is drawn");
+    keys(cx, o, "a browsed table's field");
+    let bar = pane(cx, o).read_with(cx, |p, _| p.filter_input().clone());
+    cx.update_window(o.win, |_, w, cx| bar.update(cx, |s, cx| s.focus(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    keys(cx, o, "a browsed table's WHERE bar");
 }
 
 /// Someone sorts the loaded rows by a click on the header of `k`, with the frames a click draws.
@@ -249,7 +289,7 @@ fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
     assert!(large.iter().all(|b| b.heap_bytes() >= 8 << 20));
     println!("fixture after {:.1?}", begun.elapsed());
 
-    let o = opened(cx, "", "", 0);
+    let o = opened(cx, TABLE, "", 0);
     let cases = [
         Case {
             letters: "ASCII",
@@ -279,6 +319,12 @@ fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
         }
         // What the same rows cost without a filter; only the difference is the filter's.
         start(cx, &o, &base, sorted);
+        let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+        let editor = tab.read_with(cx, |t, _| t.editor().clone());
+        cx.update_window(o.win, |_, w, cx| editor.update(cx, |e, cx| e.focus(w, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        keys(cx, &o, &format!("the SQL editor, {order}"));
         bursts(cx, &o, &format!("no filter, {order}"), &large);
     }
     start(cx, &o, &base, false);
@@ -290,5 +336,6 @@ fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
             .update(cx, |m, cx| m.clear_loaded_filters(0, cx));
         cx.run_until_parked();
     }
+    typing_in_a_browse(cx, &o, &base);
     println!("total {:.1?}", begun.elapsed());
 }
