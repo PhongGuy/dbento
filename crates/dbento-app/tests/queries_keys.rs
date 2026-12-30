@@ -1,5 +1,5 @@
 //! Ctrl+Shift+O: the panel with the caret in its filter, and where the focus goes afterwards.
-use crate::support::rail::{activate, press};
+use crate::support::rail::{activate, focused, press};
 use crate::support::{self, Opened, click_id, opened, present, wait_real};
 use dbento_app::keymap::{ToggleSavedQueries, keys_for};
 use dbento_app::palette::PaletteCommand;
@@ -202,4 +202,37 @@ fn the_focus_moves_in_the_frames_the_window_draws_itself(cx: &mut TestAppContext
     assert_eq!(typed(KEYS, "c").0, "bc");
     let swapped = typed("secondary-shift-h", "three").1;
     assert!(swapped.contains("three"), "another panel");
+}
+
+#[gpui_kit::test]
+fn a_used_retry_that_goes_leaves_the_focus_in_the_panel(cx: &mut TestAppContext) {
+    let o = started(cx);
+    let queries = o.fx.dir.path().join("queries");
+    let aside = o.fx.dir.path().join("aside");
+    std::fs::rename(&queries, &aside).unwrap();
+    std::fs::write(&queries, "not a folder").unwrap();
+    keys(cx, &o, KEYS);
+    keys(cx, &o, "tab");
+    assert!(focused(cx, o.win, "queries-retry"));
+    std::fs::remove_file(&queries).unwrap();
+    std::fs::rename(&aside, &queries).unwrap();
+    let before = editor(cx, &o);
+    keys(cx, &o, "enter");
+    assert!(!present(cx, o.win, "queries-retry"), "the read succeeded");
+    type_text(cx, &o, "b");
+    assert_eq!(filter(cx, &o), "b");
+    assert_eq!(editor(cx, &o), before);
+}
+
+#[gpui_kit::test]
+fn a_focus_given_back_too_late_stays_in_the_open_panel(cx: &mut TestAppContext) {
+    let o = started(cx);
+    keys(cx, &o, KEYS);
+    let before = editor(cx, &o);
+    // As a closing dialog leaves it until its animation ends: nothing has the focus.
+    cx.update_window(o.win, |_, w, cx| w.blur(cx)).unwrap();
+    settle(cx, &o);
+    type_text(cx, &o, "b");
+    assert_eq!(filter(cx, &o), "b");
+    assert_eq!(editor(cx, &o), before);
 }

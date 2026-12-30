@@ -107,6 +107,14 @@ impl Shell {
     // shell, so keys meant for the view that went away never type into the SQL.
     fn send_focus_home(&self, window: &mut Window, cx: &mut Context<Self>) {
         let repair = &self.focus_repair;
+        // Something inside the panel went, not the panel: the focus stays in it.
+        if repair.in_queries
+            && let Some(panel) = self.queries_panel.as_ref().map(|p| p.read(cx))
+            && panel.focus_handle(cx).is_rendered(window)
+        {
+            let filter = panel.filter_state().focus_handle(cx);
+            return window.focus(&filter, cx);
+        }
         let before = (repair.outside.as_ref().filter(|_| repair.in_queries))
             .and_then(WeakFocusHandle::upgrade)
             .filter(|before| before.is_rendered(window));
