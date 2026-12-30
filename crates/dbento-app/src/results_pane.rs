@@ -93,7 +93,7 @@ mod history_step;
 
 pub use filter_chip::filters_text;
 use follow::MenuTarget;
-pub use follow::{Followed, row_pitch};
+pub use follow::{Followed, RowsInView, row_pitch};
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
 pub fn format_rows(n: u64) -> String {

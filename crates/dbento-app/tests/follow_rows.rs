@@ -5,7 +5,7 @@ use crate::support::arrange::catch_up;
 use dbento_app::copy::{CopyFormat, copy_range};
 use dbento_app::grid::GridSelection;
 use dbento_app::results::ResultStore;
-use dbento_app::results_pane::Followed;
+use dbento_app::results_pane::{Followed, RowsInView};
 use gpui_kit::component::table::TableSelection;
 
 fn push(s: &mut ResultStore, values: &str) {
@@ -147,38 +147,78 @@ fn a_limit_holds_until_the_corner_moves() {
 
 const PITCH: f32 = 26.;
 
-#[test]
-fn the_first_row_in_view_keeps_its_place() {
-    landed(sorted(false), 0, |f| {
-        // Row 1 leads, cut off by a few pixels, and goes to row 3.
-        assert_eq!(f.scroll_shift(-PITCH - 7., PITCH, None), -2. * PITCH);
-        assert_eq!(f.scroll_shift(-7., PITCH, None), -PITCH);
-    });
+/// Two rows' height, scrolled to `y`.
+fn view(y: f32) -> RowsInView {
+    RowsInView {
+        y,
+        pitch: PITCH,
+        height: 2. * PITCH,
+    }
 }
 
-/// An offset a rounding error short of a row's top shows nothing of the row above it.
+#[test]
+fn an_open_menus_row_is_held_first_then_the_selected_one_in_view() {
+    // Rows 4 and 5 show.
+    let v = view(-4. * PITCH);
+    assert_eq!(v.held(Some(5), Some(4)), Some(5));
+    assert_eq!(v.held(None, Some(5)), Some(5));
+    for out in [3, 6] {
+        assert_eq!(v.held(None, Some(out)), Some(4), "{out} is out of view");
+    }
+    assert_eq!(v.held(None, None), Some(4));
+}
+
+#[test]
+fn a_selected_row_is_in_view_while_half_of_it_is() {
+    let v = view(-4.4 * PITCH);
+    assert_eq!(v.held(None, Some(4)), Some(4));
+    assert_eq!(v.held(None, Some(6)), Some(4), "less than half of it");
+    let v = view(-4.6 * PITCH);
+    assert_eq!(v.held(None, Some(5)), Some(5));
+    assert_eq!(v.held(None, Some(6)), Some(6));
+}
+
+/// The first row is held whichever way rounding went.
 #[test]
 fn a_row_out_of_view_by_a_hair_does_not_lead() {
-    landed(sorted(false), 0, |f| {
-        assert_eq!(f.scroll_shift(-2. * PITCH + 0.01, PITCH, None), -3. * PITCH);
-    });
+    assert_eq!(view(-2. * PITCH + 0.01).held(None, None), Some(2));
+    assert_eq!(view(-PITCH - 7.).held(None, None), Some(1));
 }
 
 #[test]
-fn an_open_menus_row_keeps_its_place_instead() {
-    landed(sorted(false), 0, |f| {
-        assert_eq!(f.scroll_shift(-7., PITCH, Some(2)), -3. * PITCH);
-    });
+fn the_top_holds_only_what_the_user_picked_in_view() {
+    for y in [0., 12.] {
+        assert_eq!(view(y).held(None, None), None);
+        assert_eq!(view(y).held(None, Some(7)), None, "out of view");
+        assert_eq!(view(y).held(None, Some(1)), Some(1));
+        assert_eq!(view(y).held(Some(0), Some(1)), Some(0));
+    }
+    let flat = RowsInView {
+        pitch: 0.,
+        ..view(-30.)
+    };
+    assert_eq!(flat.held(Some(1), Some(1)), None, "nothing laid out");
 }
 
 #[test]
-fn the_top_stays_the_top() {
+fn the_held_row_keeps_its_place() {
     landed(sorted(false), 0, |f| {
-        for y in [0., 12.] {
-            assert_eq!(f.scroll_shift(y, PITCH, None), 0.);
-            assert_eq!(f.scroll_shift(y, PITCH, Some(2)), 0.);
-        }
-        assert_eq!(f.scroll_shift(-900., PITCH, None), 0., "no row is there");
-        assert_eq!(f.scroll_shift(-30., 0., None), 0., "nothing laid out");
+        assert_eq!(f.scroll_shift(view(-PITCH - 7.), Some(1)), -2. * PITCH);
+        assert_eq!(f.scroll_shift(view(0.), Some(1)), -2. * PITCH);
+        assert_eq!(f.scroll_shift(view(-7.), None), 0.);
+        assert_eq!(f.scroll_shift(view(-900.), Some(34)), 0., "no row is there");
+    });
+}
+
+/// Rows that all fit in the view cannot scroll, nor can the last one leave its end.
+#[test]
+fn a_held_row_goes_no_further_than_the_rows_reach() {
+    landed(sorted(false), 0, |f| {
+        let tall = |rows: f32| RowsInView {
+            height: rows * PITCH,
+            ..view(0.)
+        };
+        assert_eq!(f.scroll_shift(tall(9.), Some(1)), 0.);
+        assert_eq!(f.scroll_shift(tall(6.), Some(1)), -PITCH);
     });
 }

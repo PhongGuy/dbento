@@ -754,3 +754,27 @@ fn a_click_beside_a_picked_cell_that_moved_picks_a_cell(cx: &mut TestAppContext)
     assert_eq!(selection(cx, &o), TableSelection::Cell(2, 2));
     assert_eq!(copied(cx, &o).as_deref(), Some("bob"));
 }
+
+/// Rows land above the picked cell, both out of view and between it and the first row in view.
+#[gpui_kit::test]
+fn a_picked_cell_in_view_keeps_its_place_over_many_landings(cx: &mut TestAppContext) {
+    for (top, row) in [(0., 5), (20., 25)] {
+        let o = long(cx);
+        let pitch = drawn_at(cx, &o, 1) - drawn_at(cx, &o, 0);
+        scroll_to(cx, &o, -top * pitch);
+        click(cx, &o, row, 0, Modifiers::default());
+        let before = drawn_at(cx, &o, row);
+        let mut now = row;
+        for i in 0..40 {
+            let (sql, rows) = match i % 2 {
+                0 => ("SELECT 1002 UNION ALL SELECT 1003", 2),
+                _ => (TEN_ABOVE, 10),
+            };
+            land(cx, &o, sql);
+            now += rows;
+            assert_eq!(selection(cx, &o), TableSelection::Cell(now, 1));
+            let after = drawn_at(cx, &o, now);
+            assert!((after - before).abs() < 0.1, "{i}: {before}, {after}");
+        }
+    }
+}

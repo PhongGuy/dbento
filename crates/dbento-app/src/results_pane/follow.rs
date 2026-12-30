@@ -52,16 +52,55 @@ impl Followed<'_> {
         range.map_rows(|row| self.row(row))
     }
 
-    /// How far to move the vertical offset `y` so that table row `pinned`, or else the first row in
-    /// view, stays where it is on screen. 0 at the top, where new rows are to be seen.
-    pub fn scroll_shift(&self, y: f32, pitch: f32, pinned: Option<usize>) -> f32 {
-        if y >= 0. || pitch <= 0. {
+    /// How far to move the vertical offset so that table row `held` stays where it is on screen,
+    /// as far as the rows reach; 0 with none held.
+    pub fn scroll_shift(&self, view: RowsInView, held: Option<usize>) -> f32 {
+        let RowsInView { y, pitch, height } = view;
+        let Some((row, now)) = held.and_then(|row| Some((row, self.row(row)?))) else {
             return 0.;
+        };
+        let rows = self.store.shown() as usize + self.inserted;
+        let end = (height - rows as f32 * pitch).min(0.).min(y);
+        ((row as f32 - now as f32) * pitch).max(end - y)
+    }
+}
+
+/// The part of the rows on screen, in pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct RowsInView {
+    /// The scroll offset: 0 at the top, negative below it.
+    pub y: f32,
+    /// The height of a row.
+    pub pitch: f32,
+    /// The height of the view.
+    pub height: f32,
+}
+
+impl RowsInView {
+    fn of(list: &UniformListScrollHandle, drawn: usize) -> Option<Self> {
+        let pitch = row_pitch(list, drawn)?;
+        let list = list.0.borrow();
+        Some(RowsInView {
+            y: list.base_handle.offset().y.into(),
+            pitch,
+            height: list.last_item_size?.item.height.into(),
+        })
+    }
+
+    /// The table row that keeps its place on screen when others land: the open menu's, else the
+    /// selected one if at least half of it is in view, else the first in view. None at the very
+    /// top, where new rows are to be seen.
+    pub fn held(&self, menu: Option<usize>, selected: Option<usize>) -> Option<usize> {
+        if self.pitch <= 0. {
+            return None;
         }
+        let in_view = |row: &usize| {
+            let middle = self.y + (*row as f32 + 0.5) * self.pitch;
+            (0. ..=self.height).contains(&middle)
+        };
         // Half a pixel in, since rounding can leave a row's worth of nothing above the first one.
-        let row = pinned.unwrap_or(((0.5 - y) / pitch) as usize);
-        self.row(row)
-            .map_or(0., |now| (row as f32 - now as f32) * pitch)
+        let first = (self.y < 0.).then_some(((0.5 - self.y) / self.pitch) as usize);
+        menu.or(selected.filter(in_view)).or(first)
     }
 }
 
@@ -204,8 +243,13 @@ impl ResultsPane {
         let asked = list.0.borrow().deferred_scroll_to_item;
         let asked = asked.and_then(|scroll| to.row(scroll.item_index));
         let Point { x, y } = self.scroll_handle.offset();
-        let shift = row_pitch(&list, self.drawn.get())
-            .map_or(0., |pitch| to.scroll_shift(f32::from(y), pitch, menu_row));
+        let selected = match before {
+            TableSelection::Row(row) | TableSelection::Cell(row, _) => Some(row),
+            TableSelection::None | TableSelection::Column(_) => None,
+        };
+        let shift = RowsInView::of(&list, self.drawn.get()).map_or(0., |view| {
+            to.scroll_shift(view, view.held(menu_row, selected))
+        });
 
         self.note_rows(cx);
         self.menu_target.set(target);
