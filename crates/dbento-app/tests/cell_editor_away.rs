@@ -142,3 +142,26 @@ fn the_palette_opens_over_a_cell_out_of_view_and_gives_the_caret_back(cx: &mut T
         assert_eq!(text(cx, &o), "abc", "{way:?}");
     }
 }
+
+#[gpui_kit::test]
+fn typing_in_a_cell_wider_than_the_grid_leaves_the_scroll_alone(cx: &mut TestAppContext) {
+    let o = editing(cx);
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    let handle = table.read_with(cx, |t, _| t.horizontal_scroll_handle.clone());
+    let wide = handle.bounds().size.width + px(400.);
+    o.model(cx)
+        .update(cx, |m, cx| m.set_column_widths(0, &[(1, wide)], cx));
+    pane(cx, &o).update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(table.read_with(cx, |t, _| t.col_width(2)), Some(wide));
+    // The left edge out of view, then the right one: some of the cell shows either way.
+    let before = table.read_with(cx, |t, _| t.col_width(1)).unwrap();
+    for x in [-before - px(200.), px(0.)] {
+        handle.set_offset(point(x, px(0.)));
+        for text in ["c", "d"] {
+            cx.simulate_input(o.win, text);
+            cx.run_until_parked();
+            assert_eq!(handle.offset().x, x, "typing {text}");
+        }
+    }
+}

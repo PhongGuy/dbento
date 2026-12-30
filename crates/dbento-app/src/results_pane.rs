@@ -86,6 +86,7 @@ const TICK: Duration = Duration::from_millis(100);
 pub use crate::labels::group_digits;
 
 mod column_filter;
+mod edited_cell;
 mod filter_chip;
 mod history_step;
 
@@ -1627,17 +1628,6 @@ impl ResultsPane {
         });
         self.set_editing(Some((row, col)), cx);
         true
-    }
-
-    /// Typing in an editor scrolled out of view brings its cell back.
-    fn show_edited_cell(&self, cx: &mut Context<Self>) {
-        let at = self.editing;
-        if let Some((row, ix)) = at.and_then(|(row, col)| Some((row, self.table_col(col, cx)?))) {
-            self.table.update(cx, |t, cx| {
-                t.scroll_to_row(row, cx);
-                t.scroll_to_col(ix, cx);
-            });
-        }
     }
 
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
