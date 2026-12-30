@@ -1,18 +1,18 @@
-//! Column filters over a store's loaded rows: the texts, the scan that tests them on another
-//! thread, and the rows that passed.
+//! Column filters over a store's loaded rows: the texts, the search a job tests them with on
+//! another thread, and the rows that passed.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dbento_core::{CellTest, Engine, FilterTextError, ResultBatch, parse_column_filter};
 
-use super::{LocalSort, ResultStore, Window};
+use super::arrange::{Arrange, JobId, ROWS_PER_LOOK};
+use super::{Loaded, LocalSort, ResultStore};
 
-/// Words of 64 rows a scan tests between two looks at its stop flag: cells can be megabytes.
-const WORDS_PER_LOOK: usize = 4;
+/// Words of 64 rows a search tests between two looks at its stop flag.
+const WORDS_PER_LOOK: usize = ROWS_PER_LOOK / 64;
 
 /// Every filtering column's index and test, in column order; a row must pass them all.
-type Tests = Arc<[(usize, CellTest)]>;
+pub(super) type Tests = Arc<[(usize, CellTest)]>;
 
 /// One bit per row of a batch, in the batch's own row positions: set when the row passes.
 type Bits = Arc<[u64]>;
@@ -52,88 +52,62 @@ impl ColumnField {
 pub(super) struct Passed {
     generation: u64,
     tests: Tests,
-    /// One entry per batch searched so far, in the store's order; later batches wait for a scan.
+    /// One entry per batch searched so far, in the store's order; later batches wait for a job.
+    /// Under a local sort every searched row is placed too.
     bits: Vec<Bits>,
     /// The loaded row each shown row reads.
-    pub(super) order: Vec<u32>,
+    pub(super) order: Arc<Vec<u32>>,
 }
 
-/// The scan the store waits for. Dropping it stops the scan, so replacing or clearing the
-/// filter and dropping the store all do.
-pub(super) struct Awaited {
-    generation: u64,
-    tests: Tests,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for Awaited {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+impl Passed {
+    /// The search that goes on where this filter stopped.
+    pub(super) fn catch_up(&self) -> Search {
+        Search {
+            tests: Arc::clone(&self.tests),
+            catches_up: true,
+            bits: self.bits.clone(),
+            order: Arc::clone(&self.order),
+        }
     }
 }
 
-/// Where a batch's rows are among the loaded ones.
-#[derive(Clone, Copy)]
-struct Place {
-    /// The loaded row its first shown row is.
-    start: u64,
-    /// The rows it holds, shown or not.
-    len: usize,
-    window: Window,
-}
-
-/// A scan another thread may run; it shares the store's batches. It also puts the rows that pass
-/// in the order they are shown in, so that landing walks none.
-pub struct FilterScan {
-    generation: u64,
-    stop: Arc<AtomicBool>,
-    tests: Tests,
+/// A filter's work in a job. Before the job ran it holds what the store had found, then what
+/// all the job's rows give.
+pub(super) struct Search {
+    pub(super) tests: Tests,
     /// Whether it goes on where the filter in force stopped searching.
     catches_up: bool,
-    todo: Vec<Arc<ResultBatch>>,
-    /// The bits of every batch before `todo`, then those the scan adds.
+    /// The bits of the first batches; the search adds the others.
     bits: Vec<Bits>,
-    /// How many of `bits` the store had.
-    from: usize,
-    places: Vec<Place>,
-    /// The local sort the scan follows.
-    sort: Option<LocalSort>,
-    /// Every shown row under a sort; without one those of the new batches.
-    order: Vec<u32>,
+    /// The rows that pass, in the order they are shown in.
+    order: Arc<Vec<u32>>,
 }
 
-impl FilterScan {
-    /// Tests every batch the scan holds and orders the rows that pass; None once the store wants
-    /// another answer or is gone.
-    pub fn run(self) -> Option<FilterScan> {
-        self.run_watched(|| ())
-    }
-
-    /// `run` that calls `look` right before each look at the stop flag, which comes at least
-    /// every 256 rows.
-    pub fn run_watched(mut self, mut look: impl FnMut()) -> Option<FilterScan> {
-        for batch in std::mem::take(&mut self.todo) {
-            let mut bits = Vec::with_capacity(words(&batch));
-            for word in 0..words(&batch) {
-                if word % WORDS_PER_LOOK == 0 {
-                    look();
-                    if self.stopped() {
-                        return None;
-                    }
+impl Search {
+    /// Tests every batch without bits and orders the rows that pass, as `sort` has them when there
+    /// is one; None once `stopped` says so. `sort` must hold every loaded row.
+    pub(super) fn run(
+        &mut self,
+        loaded: &Loaded,
+        sort: Option<&LocalSort>,
+        stopped: &mut impl FnMut() -> bool,
+    ) -> Option<()> {
+        let from = self.bits.len();
+        for batch in &loaded.batches[from..] {
+            let mut bits = Vec::with_capacity(words(batch));
+            for word in 0..words(batch) {
+                if word % WORDS_PER_LOOK == 0 && stopped() {
+                    return None;
                 }
-                bits.push(test_word(&batch, &self.tests, word));
+                bits.push(test_word(batch, &self.tests, word));
             }
             self.bits.push(bits.into());
         }
-        self.order = match &self.sort {
-            Some(sort) => passing_sorted(&self.bits, &self.places, &sort.order),
-            None => passing(&self.bits, &self.places, self.from),
-        };
-        (!self.stopped()).then_some(self)
-    }
-
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.order = Arc::new(match sort {
+            Some(sort) => passing_sorted(&self.bits, loaded, &sort.order),
+            None => passing(&self.bits, loaded, from, &self.order),
+        });
+        Some(())
     }
 }
 
@@ -162,25 +136,28 @@ fn count(batches: &[Bits]) -> usize {
     words.map(|word| word.count_ones() as usize).sum()
 }
 
-/// The loaded rows that pass in the batches from `from` on, in loaded order. Only words with a
-/// match are looked into.
-fn passing(bits: &[Bits], places: &[Place], from: usize) -> Vec<u32> {
-    let mut order = Vec::with_capacity(count(&bits[from..]));
-    for (bits, place) in bits.iter().zip(places).skip(from) {
+/// `before`, then the loaded rows that pass in the batches from `from` on, in loaded order. Only
+/// words with a match are looked into.
+fn passing(bits: &[Bits], loaded: &Loaded, from: usize, before: &[u32]) -> Vec<u32> {
+    let mut order = Vec::with_capacity(before.len() + count(&bits[from..]));
+    order.extend_from_slice(before);
+    for (ix, bits) in bits.iter().enumerate().skip(from) {
+        let (start, window) = (loaded.starts[ix], loaded.windows[ix]);
+        let batch_len = loaded.batches[ix].len();
         let first = order.len();
         for (ix, &word) in bits.iter().enumerate() {
             let mut left = word;
             while left != 0 {
                 // The mapping between batch and shown rows is its own inverse.
                 let at = ix * 64 + left.trailing_zeros() as usize;
-                let row = place.window.batch_row(place.len, at);
-                if row < place.window.len {
-                    order.push((place.start + row as u64) as u32);
+                let row = window.batch_row(batch_len, at);
+                if row < window.len {
+                    order.push((start + row as u64) as u32);
                 }
                 left &= left - 1;
             }
         }
-        if place.window.reversed {
+        if window.reversed {
             order[first..].reverse();
         }
     }
@@ -188,33 +165,24 @@ fn passing(bits: &[Bits], places: &[Place], from: usize) -> Vec<u32> {
 }
 
 /// The rows of `sorted` that pass, in its order. It may hold rows of batches without bits, which
-/// no scan has seen yet.
-fn passing_sorted(bits: &[Bits], places: &[Place], sorted: &[u32]) -> Vec<u32> {
+/// no search has seen yet.
+fn passing_sorted(bits: &[Bits], loaded: &Loaded, sorted: &[u32]) -> Vec<u32> {
     let passes = |row: u32| {
-        // The batch holding `row` is the last one starting at or before it.
-        let ix = places.partition_point(|p| p.start <= u64::from(row)) - 1;
-        let place = places[ix];
-        let at = (u64::from(row) - place.start) as usize;
-        let at = place.window.batch_row(place.len, at);
-        (bits.get(ix)).is_some_and(|bits| bits[at / 64] >> (at % 64) & 1 == 1)
+        loaded.batch_of(row.into()).is_some_and(|(ix, at)| {
+            (bits.get(ix)).is_some_and(|bits| bits[at / 64] >> (at % 64) & 1 == 1)
+        })
     };
     let mut order = Vec::with_capacity(count(bits));
     order.extend(sorted.iter().copied().filter(|&row| passes(row)));
     order
 }
 
-/// The next scan's name. Unique over all stores, so no answer lands on another run's rows.
-fn next_generation() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 impl ResultStore {
-    /// The rows that pass the column filters; every loaded row without one.
+    /// The rows that pass the column filters, without one those the local sort has placed, and
+    /// every loaded row without either.
     pub fn shown(&self) -> u64 {
-        self.passed
-            .as_ref()
-            .map_or(self.rows, |p| p.order.len() as u64)
+        self.shown_order()
+            .map_or(self.loaded.rows, |order| order.len() as u64)
     }
 
     /// Whether the shown rows follow a filter.
@@ -222,28 +190,38 @@ impl ResultStore {
         self.passed.is_some()
     }
 
-    /// `is_filtered`, or a scan is on its way.
+    /// `is_filtered`, or a search is on its way.
     pub fn holds_filter(&self) -> bool {
-        self.is_filtered() || self.awaited.is_some()
+        self.is_filtered() || self.awaited_tests().is_some()
     }
 
-    /// The loaded rows the filter in force has tested, from the first on; every loaded row
-    /// without one. Rows that arrive later are not shown before a scan has seen them.
+    fn awaited_tests(&self) -> Option<&Tests> {
+        self.awaited.as_ref()?.tests.as_ref()
+    }
+
+    /// The loaded rows taken into the shown order, from the first on: those the filter in force
+    /// has tested, without one those the local sort has placed. Rows that arrive later are not
+    /// shown before a job has seen them.
     pub fn searched(&self) -> u64 {
-        let next = self.passed.as_ref().map(|p| p.bits.len());
-        next.and_then(|ix| self.starts.get(ix).copied())
-            .unwrap_or(self.rows)
+        match (&self.passed, &self.local) {
+            (Some(passed), _) => self.loaded.starts.get(passed.bits.len()).copied(),
+            (None, Some(local)) => Some(local.placed()),
+            (None, None) => None,
+        }
+        .unwrap_or(self.loaded.rows)
     }
 
-    /// The loaded rows that arrived under the filter and wait for a scan; 0 without one.
+    /// The loaded rows that arrived under a filter or a local sort and wait for a job; 0 without
+    /// either.
     pub fn unsearched(&self) -> u64 {
-        self.rows - self.searched()
+        self.loaded.rows - self.searched()
     }
 
-    /// Whether a scan is on its way that will put another filter in force.
+    /// Whether a search is on its way that will put another filter in force.
     pub fn awaits_other_filter(&self) -> bool {
         let shown = self.passed.as_ref().map(|p| &p.tests);
-        (self.awaited.as_ref()).is_some_and(|a| shown != Some(&a.tests))
+        self.awaited_tests()
+            .is_some_and(|tests| shown != Some(tests))
     }
 
     /// Names the filter the shown rows follow; it changes whenever another takes over, not when
@@ -267,7 +245,7 @@ impl ResultStore {
     /// Holds what is typed in column `col` and its error; no shown row changes. Ignored once the
     /// rows were released.
     pub fn set_column_text(&mut self, col: usize, text: &str, engine: Option<Engine>) {
-        let Some(column) = self.columns.get(col).filter(|_| !self.released()) else {
+        let Some(column) = self.loaded.columns.get(col).filter(|_| !self.released()) else {
             return;
         };
         let read = parse_column_filter(text).and_then(|test| {
@@ -287,9 +265,9 @@ impl ResultStore {
     }
 
     /// Applies every text that reads and forgets the blank ones. None when the rows already
-    /// follow, or a scan for the same is on its way; what `catch_up` gives when only rows that
-    /// arrived later are missing.
-    pub fn filter_scan(&mut self) -> Option<FilterScan> {
+    /// follow, or a search for the same is on its way; what `arrange` gives when only rows that
+    /// arrived later are missing. Replaces a job that only sorts and does its work.
+    pub fn filter_scan(&mut self) -> Option<Arrange> {
         self.fields
             .retain(|_, field| !matches!(field.read, Ok(None)));
         for field in self.fields.values_mut() {
@@ -309,62 +287,24 @@ impl ResultStore {
             self.drop_filter();
             return None;
         }
-        if self.awaited.as_ref().is_some_and(|a| a.tests == tests) {
+        if self.awaited_tests() == Some(&tests) {
             return None;
         }
-        // Back at the filter shown now: a scan for another one is no longer wanted.
+        // Back at the filter shown now: a search for another one is no longer wanted.
         if self.passed.as_ref().is_some_and(|p| p.tests == tests) {
             self.awaited = None;
-            return self.catch_up();
+            return self.arrange();
         }
-        Some(self.await_scan(tests, 0, false))
-    }
-
-    /// The scan of the rows that arrived since the filter in force last searched. None without
-    /// such rows or a filter, and while the store awaits another scan: one runs at a time.
-    pub fn catch_up(&mut self) -> Option<FilterScan> {
-        let passed = self.passed.as_ref().filter(|_| self.awaited.is_none())?;
-        let (tests, from) = (Arc::clone(&passed.tests), passed.bits.len());
-        (from < self.batches.len()).then(|| self.await_scan(tests, from, true))
-    }
-
-    /// Awaits a scan by `tests` of the batches from `from` on.
-    fn await_scan(&mut self, tests: Tests, from: usize, catches_up: bool) -> FilterScan {
-        let generation = next_generation();
-        let stop = Arc::new(AtomicBool::new(false));
-        self.awaited = Some(Awaited {
-            generation,
-            tests: Arc::clone(&tests),
-            stop: Arc::clone(&stop),
-        });
-        FilterScan {
-            generation,
-            stop,
+        Some(self.await_job(Some(Search {
             tests,
-            catches_up,
-            todo: self.batches[from..].to_vec(),
-            bits: match &self.passed {
-                Some(passed) if catches_up => passed.bits.clone(),
-                Some(_) | None => Vec::new(),
-            },
-            from,
-            places: self.places(),
-            sort: self.local.clone(),
-            order: Vec::new(),
-        }
+            catches_up: false,
+            bits: Vec::new(),
+            order: Arc::default(),
+        })))
     }
 
-    fn places(&self) -> Vec<Place> {
-        (self.batches.iter().zip(&self.starts).zip(&self.windows))
-            .map(|((batch, &start), &window)| Place {
-                start,
-                len: batch.len(),
-                window,
-            })
-            .collect()
-    }
-
-    /// Empties every field and shows every loaded row again; a scan on its way stops.
+    /// Empties every field and shows every placed row again. A job on its way stops, so rows that
+    /// wait for the local sort need `arrange` anew.
     pub fn clear_column_filters(&mut self) {
         self.fields.clear();
         self.drop_filter();
@@ -376,61 +316,32 @@ impl ResultStore {
         self.settle();
     }
 
-    /// Whether `scan` is the one this store waits for.
-    pub fn awaits(&self, scan: &FilterScan) -> bool {
-        self.awaited
-            .as_ref()
-            .is_some_and(|a| a.generation == scan.generation)
-    }
-
-    /// Shows the rows `scan` found; one the store does not await is dropped. Rows that arrived
-    /// meanwhile wait for `catch_up`. Returns what `rebuild_shown` walked: 0 unless another local
-    /// sort came during the scan. No other work is counted.
-    pub fn land_filter(&mut self, scan: FilterScan) -> u64 {
-        if !self.awaits(&scan) {
-            return 0;
-        }
-        self.awaited = None;
-        // While a filter holds, batches only join at the end, and one sorted in keeps the order
-        // of the rows before it: the scan's bits and order still fit.
-        let resorted = self.local_sort() != scan.sort.as_ref().map(LocalSort::by);
-        let sorted = scan.sort.is_some();
-        match &mut self.passed {
-            Some(passed) if scan.catches_up => {
-                passed.bits = scan.bits;
-                if sorted {
-                    passed.order = scan.order;
-                } else {
-                    passed.order.extend(scan.order);
-                }
-            }
-            Some(_) | None => {
-                self.passed = Some(Passed {
-                    generation: scan.generation,
-                    tests: scan.tests,
-                    bits: scan.bits,
-                    order: scan.order,
-                });
-            }
-        }
-        let walked = if resorted { self.rebuild_shown() } else { 0 };
-        self.settle();
-        walked
+    /// Puts what `search` found in force; a filter that only caught up keeps its mark.
+    pub(super) fn pass(&mut self, search: Search, job: JobId) {
+        let mark = match &self.passed {
+            Some(passed) if search.catches_up => passed.generation,
+            Some(_) | None => job.mark(),
+        };
+        self.passed = Some(Passed {
+            generation: mark,
+            tests: search.tests,
+            bits: search.bits,
+            order: search.order,
+        });
     }
 
     /// Reads the shown rows off the bits again after the local sort changed; returns how many
-    /// loaded rows that walked. The only such walk outside a scan.
+    /// loaded rows that walked. The only such walk outside a job.
     pub(super) fn rebuild_shown(&mut self) -> u64 {
         let Some(mut passed) = self.passed.take() else {
             return 0;
         };
-        let places = self.places();
-        passed.order = match &self.local {
-            Some(local) => passing_sorted(&passed.bits, &places, &local.order),
-            None => passing(&passed.bits, &places, 0),
-        };
+        passed.order = Arc::new(match &self.local {
+            Some(local) => passing_sorted(&passed.bits, &self.loaded, &local.order),
+            None => passing(&passed.bits, &self.loaded, 0, &[]),
+        });
         self.passed = Some(passed);
-        self.rows
+        self.loaded.rows
     }
 
     /// The heap bytes of the filter in force: its shown order and its bits.

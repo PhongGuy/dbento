@@ -3141,6 +3141,7 @@ impl TabModel {
             let _ = this.update(cx, |m, cx| {
                 m.message_task = None;
                 m.browse_landed(answer, want, first, sent, cx);
+                m.search_new(cx);
                 m.flush_follow(cx);
                 cx.notify();
             });
@@ -3484,6 +3485,7 @@ impl TabModel {
             Some(descending) => store.sort_local(col, descending),
             None => store.clear_local_sort(),
         }
+        self.search_new(cx);
         cx.notify();
         true
     }

@@ -7,7 +7,7 @@ use dbento_core::{CellTest, ColumnInfo, Engine, FilterTimes};
 use gpui_kit::{AppContext as _, Context, Task};
 
 use super::{Discard, StatementResult, TabModel};
-use crate::results::FilterScan;
+use crate::results::Arrange;
 
 /// How long typing rests before it filters the loaded rows.
 pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -169,9 +169,11 @@ impl TabModel {
         if !self.takes_loaded(stmt) {
             return;
         }
-        if let Some(scan) = self.results[stmt].store.filter_scan() {
-            self.scan_loaded(scan, cx);
+        if let Some(job) = self.results[stmt].store.filter_scan() {
+            self.arrange_loaded(job, cx);
         }
+        // A filter taken away calls off a job that may have been placing rows too.
+        self.search_new(cx);
         cx.notify();
     }
 
@@ -202,6 +204,7 @@ impl TabModel {
         self.end_rest(stmt);
         if let Some(result) = self.results.get_mut(stmt) {
             result.store.clear_column_filters();
+            self.search_new(cx);
             cx.notify();
         }
     }
@@ -217,29 +220,29 @@ impl TabModel {
         self.resting.take_if(|r| r.stmt == stmt);
     }
 
-    /// Searches the rows that arrived under a filter and were not tested yet, each result one
-    /// scan at a time; call it wherever rows may have arrived or a scan has landed.
+    /// Places and searches the rows that arrived on a sorted or filtered result, each result one
+    /// job at a time; call it wherever rows may have arrived, a job has landed or one was called off.
     pub fn search_new(&mut self, cx: &mut Context<Self>) {
-        let scans: Vec<_> = (self.results.iter_mut())
-            .filter_map(|r| r.store.catch_up())
+        let jobs: Vec<_> = (self.results.iter_mut())
+            .filter_map(|r| r.store.arrange())
             .collect();
-        for scan in scans {
-            self.scan_loaded(scan, cx);
+        for job in jobs {
+            self.arrange_loaded(job, cx);
         }
     }
 
-    // Tests the rows off the main thread and lands the answer on the store that waits for it,
+    // Runs the job off the main thread and lands its answer on the store that waits for it,
     // wherever that is by then; without one it is dropped.
-    fn scan_loaded(&mut self, scan: FilterScan, cx: &mut Context<Self>) {
-        let answer = cx.background_spawn(async move { scan.run() });
+    fn arrange_loaded(&mut self, job: Arrange, cx: &mut Context<Self>) {
+        let answer = cx.background_spawn(async move { job.run() });
         cx.spawn(async move |this, cx| {
-            let Some(scan) = answer.await else { return };
+            let Some(found) = answer.await else { return };
             let _ = this.update(cx, |m, cx| {
                 let mut stores = m.results.iter_mut().map(|r| &mut r.store);
-                let Some(store) = stores.find(|s| s.awaits(&scan)) else {
+                let Some(store) = stores.find(|s| s.awaits(found.id())) else {
                     return;
                 };
-                store.land_filter(scan);
+                store.land(found);
                 m.search_new(cx);
                 cx.notify();
             });

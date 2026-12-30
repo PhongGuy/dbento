@@ -1,10 +1,12 @@
 //! A query result sorts its loaded rows; a browse sets its server sort through the guard.
 use crate::support;
+use crate::support::arrange::catch_up;
 use crate::support::{fixture, opened, ready, wait_real};
 use dbento_app::results::ResultStore;
 use dbento_app::tab_model::Discard;
 use dbento_core::{CellRef, Sort};
 use gpui_kit::{AppContext as _, TestAppContext};
+use std::sync::Arc;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT); \
                  INSERT INTO t VALUES (1, 'b', 'x'), (2, 'a', NULL);";
@@ -57,9 +59,128 @@ fn rows_arriving_after_a_sort_land_in_order() {
     for b in batches {
         s.push(b);
     }
+    assert_eq!(catch_up(&mut s), 1);
     assert_eq!(s.rows(), 2000);
     assert_eq!(s.cell(0, 0), Some(CellRef::Text("2000")));
     assert_eq!(s.cell(1999, 0), Some(CellRef::Text("1")));
+}
+
+#[test]
+fn a_push_leaves_the_sorted_order_alone() {
+    let (columns, batches) = support::batches(
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000) SELECT x FROM r",
+    );
+    let mut batches = batches.into_iter();
+    let mut s = ResultStore::new(columns);
+    s.push(batches.next().unwrap());
+    s.sort_local(0, true);
+    for b in batches {
+        s.push(b);
+    }
+    assert_eq!((s.rows(), s.shown()), (2000, 1024), "the new rows wait");
+    assert_eq!((s.searched(), s.unsearched()), (1024, 976));
+    assert_eq!(s.cell(0, 0), Some(CellRef::Text("1024")));
+    assert!(s.cell(1024, 0).is_none());
+}
+
+/// Ties, NULL and NaN in a numeric column and in a mixed one.
+const TIES: &str = "CREATE TABLE t(v DOUBLE, w); \
+     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+     INSERT INTO t SELECT CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN 'NaN' ELSE x % 4 END, \
+     CASE x % 7 WHEN 0 THEN NULL WHEN 1 THEN 'NaN' WHEN 2 THEN x % 3 ELSE 'w' || x % 5 END FROM r";
+
+#[test]
+fn placed_rows_stand_where_one_sort_puts_them() {
+    let (columns, batches) = support::batches_of(TIES, "SELECT v, w FROM t");
+    let order = |s: &ResultStore| -> Vec<_> { (0..s.shown()).map(|r| s.loaded_row(r)).collect() };
+    for (col, descending) in [(0, false), (0, true), (1, false), (1, true)] {
+        let mut fresh = ResultStore::new(Arc::clone(&columns));
+        batches.iter().for_each(|b| fresh.push(b.clone()));
+        fresh.sort_local(col, descending);
+        let mut s = ResultStore::new(Arc::clone(&columns));
+        s.sort_local(col, descending);
+        for b in &batches {
+            s.push(b.clone());
+            let before = order(&s);
+            let job = s.arrange().expect("rows wait");
+            assert!(s.arrange().is_none(), "one job at a time");
+            assert_eq!(order(&s), before);
+            assert_eq!(s.land(job.run().unwrap()), 0, "it walks no row");
+        }
+        assert!(order(&s) == order(&fresh), "column {col}, {descending}");
+        assert!(s.arrange().is_none(), "every row has its place");
+        for row in [0, 1, 2_500, 4_999] {
+            let loaded = s.loaded_row(row).unwrap();
+            assert_eq!(s.shown_row(loaded), Some(row));
+        }
+        assert_eq!(s.shown_row(5_000), None);
+    }
+}
+
+#[test]
+fn a_job_that_only_sorts_is_no_filter() {
+    let (columns, batches) = support::batches("SELECT 1 AS a");
+    let mut s = ResultStore::new(columns);
+    s.sort_local(0, false);
+    s.push(batches[0].clone());
+    let job = s.arrange().unwrap();
+    assert!(s.awaits(job.id()));
+    assert!(!s.holds_filter() && !s.awaits_other_filter() && !s.is_filtered());
+}
+
+#[test]
+fn a_changed_sort_calls_off_the_job_and_leaves_no_row_waiting() {
+    let (columns, batches) = support::batches_of(TIES, "SELECT v, w FROM t");
+    type Change = fn(&mut ResultStore);
+    let ways: [Change; 3] = [
+        |s| s.sort_local(1, true),
+        ResultStore::clear_local_sort,
+        |s| s.sort_local(0, false),
+    ];
+    for change in ways {
+        let mut s = ResultStore::new(Arc::clone(&columns));
+        s.push(batches[0].clone());
+        s.sort_local(0, false);
+        s.push(batches[1].clone());
+        let done = s.arrange().unwrap().run().unwrap();
+        change(&mut s);
+        assert_eq!((s.shown(), s.unsearched()), (2048, 0));
+        let before: Vec<_> = (0..2048).map(|r| s.loaded_row(r)).collect();
+        s.land(done);
+        let after: Vec<_> = (0..2048).map(|r| s.loaded_row(r)).collect();
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn an_answer_with_fewer_rows_than_the_sort_has_placed_takes_none_back() {
+    let (columns, batches) = support::batches_of(TIES, "SELECT v, w FROM t");
+    let mut s = ResultStore::new(columns);
+    s.push(batches[0].clone());
+    s.sort_local(0, false);
+    s.set_column_text(1, "=w3", Some(dbento_core::Engine::Sqlite));
+    let done = s.filter_scan().unwrap().run().unwrap();
+    s.push(batches[1].clone());
+    s.sort_local(0, true);
+    s.sort_local(0, false);
+    assert_eq!(s.land(done), 0, "the same sort again");
+    assert_eq!(s.searched(), 1024);
+    s.clear_column_filters();
+    assert_eq!((s.shown(), s.unsearched()), (2048, 0));
+}
+
+#[test]
+fn a_snapshot_places_the_waiting_rows_itself() {
+    let (columns, batches) = support::batches_of(TIES, "SELECT v, w FROM t");
+    let mut s = ResultStore::new(Arc::clone(&columns));
+    s.sort_local(1, true);
+    batches.iter().for_each(|b| s.push(b.clone()));
+    let mut copy = s.snapshot();
+    copy.place_waiting();
+    assert_eq!((s.shown(), copy.shown(), copy.unsearched()), (0, 5000, 0));
+    assert_eq!(copy.ledger_total(), copy.heap_bytes() as u64);
+    catch_up(&mut s);
+    assert!((0..5000).all(|r| s.loaded_row(r) == copy.loaded_row(r)));
 }
 
 #[gpui_kit::test]
