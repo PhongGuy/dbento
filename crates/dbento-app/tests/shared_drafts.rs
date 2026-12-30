@@ -147,6 +147,11 @@ impl App {
             s.tabs().iter().map(|t| t.read(cx).sql(cx)).collect()
         })
     }
+    fn titles(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.shell.read_with(cx, |s, cx| {
+            s.tabs().iter().map(|t| t.read(cx).title()).collect()
+        })
+    }
     fn active(&self, cx: &mut TestAppContext) -> Option<usize> {
         self.shell.read_with(cx, |s, _| s.active())
     }
@@ -452,6 +457,61 @@ fn a_draft_another_dbento_changed_gives_this_text_a_tab_of_its_own(cx: &mut Test
     };
     assert_eq!(sql("d0").as_deref(), Some("SELECT 'newer'"));
     assert_eq!(sql(&id).as_deref(), Some("SELECT 'ours'"));
+}
+
+#[gpui_kit::test]
+fn two_texts_of_one_tab_come_back_under_two_names(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let a = d.launch(cx);
+    assert_eq!(a.titles(cx), ["Query 1", "Query 2"]);
+    d.write("lite", "d0", "SELECT 'newer'");
+    a.set(cx, 0, "SELECT 'ours'");
+    pass(cx, 500);
+    // The other text comes back last, so it is the one that gets a new number.
+    for start in ["the first", "the second"] {
+        let a = d.launch(cx);
+        let sqls = ["SELECT 'ours'", "SELECT 'd1'", "SELECT 'newer'"];
+        assert_eq!(a.sqls(cx), sqls, "{start} restart");
+        let titles = ["Query 1", "Query 2", "Query 3"];
+        assert_eq!(a.titles(cx), titles, "{start} restart");
+    }
+}
+
+#[gpui_kit::test]
+fn a_tab_given_up_later_takes_no_open_tabs_name(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    d.change(|s| s.tabs.iter_mut().for_each(|t| t.number = Some(1)));
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    assert_eq!(a.titles(cx), ["Query 1"]);
+    drop(other);
+    pass(cx, 1000);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'", "SELECT 'd0'"]);
+    assert_eq!(a.titles(cx), ["Query 1", "Query 2"]);
+    let again = d.launch(cx);
+    assert_eq!(again.titles(cx), ["Query 1", "Query 2"]);
+}
+
+// The number under a file's name shows again once the tab lets go of the file.
+#[gpui_kit::test]
+fn a_number_under_a_file_name_is_no_other_tabs(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1"), ("lite", "d2")]);
+    let queries = d.dir.path().join("queries");
+    std::fs::create_dir(&queries).unwrap();
+    for name in ["a.sql", "b.sql"] {
+        std::fs::write(queries.join(name), "SELECT 1").unwrap();
+    }
+    d.change(|s| {
+        s.tabs.iter_mut().for_each(|t| t.number = Some(1));
+        s.tabs[0].file = Some("queries/a.sql".into());
+        s.tabs[2].file = Some("queries/b.sql".into());
+    });
+    let a = d.launch(cx);
+    let numbers: Vec<_> = a.shell.read_with(cx, |s, cx| {
+        s.tabs().iter().map(|t| t.read(cx).number()).collect()
+    });
+    assert_eq!(numbers, [Some(1), Some(2), Some(3)]);
+    assert_eq!(a.titles(cx), ["a.sql", "Query 2", "b.sql"]);
 }
 
 #[gpui_kit::test]

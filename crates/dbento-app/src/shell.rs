@@ -2251,6 +2251,13 @@ impl Shell {
         Some(tab)
     }
 
+    // The next "Query N" number no tab has had.
+    fn take_number(&mut self) -> usize {
+        let n = self.next_query;
+        self.next_query += 1;
+        n
+    }
+
     // Gives `tab` the next "Query N" when nothing else names it: no file, origin or number.
     fn number_untitled(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
@@ -2258,8 +2265,7 @@ impl Shell {
         if bound || t.origin().is_some() || t.number().is_some() {
             return;
         }
-        let n = self.next_query;
-        self.next_query += 1;
+        let n = self.take_number();
         tab.update(cx, |t, cx| {
             t.set_number(n);
             cx.notify();
@@ -7920,6 +7926,12 @@ impl Shell {
                 .table
                 .is_some()
                 .then(|| relation_editor_height(window));
+            // Two texts of one tab come back with one number, which the first to open keeps.
+            let taken = |n| self.tabs.iter().any(|t| t.read(cx).number() == Some(n));
+            let number = match restored.number {
+                Some(n) if taken(n) => Some(self.take_number()),
+                number => number,
+            };
             tab.update(cx, |t, cx| {
                 if let Some(h) = height {
                     t.set_editor_height(h);
@@ -7927,7 +7939,7 @@ impl Shell {
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
                 }
-                if let Some(n) = restored.number {
+                if let Some(n) = number {
                     t.set_number(n);
                 }
                 let bound = file.is_some();
