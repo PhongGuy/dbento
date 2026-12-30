@@ -218,6 +218,25 @@ fn the_commit_judged_last_is_gone() {
 }
 
 #[test]
+fn joining_unsent_saves_takes_the_commit_judged_last_along() {
+    let sb = Sandbox::new();
+    let w = hidden(&sb);
+    let away = (sb.path().join("origin.git"), sb.path().join("off.git"));
+    fs::rename(&away.0, &away.1).unwrap();
+    for text in ["one\n", "two\n"] {
+        write(&w, A, text);
+        assert!(sync(&sb, &w, &sb.options()).is_err());
+    }
+    fs::rename(&away.1, &away.0).unwrap();
+    let before = sb.rev(&w, "HEAD");
+    synced(&sb, &w);
+    let head = sb.rev(&w, "HEAD");
+    assert_ne!(before, head, "the two saves were not joined");
+    let note = read(&w, NOTE).unwrap();
+    assert!(note.contains(&format!("head {head}\0")), "{note:?}");
+}
+
+#[test]
 fn the_branch_is_reset_behind_the_commit_judged_last() {
     let sb = Sandbox::new();
     let w = team(&sb, &[]);
@@ -779,7 +798,7 @@ mod renamed {
 mod running {
     use std::time::Duration;
 
-    use dbento_core::{SyncState, SyncStatus};
+    use dbento_core::{SyncState, SyncStatus, team_sync};
 
     use super::*;
     use crate::live::{eventually, live, unconfirmed};
@@ -810,11 +829,28 @@ mod running {
             .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
         assert_eq!(names(&got), [OWN]);
         assert_eq!(l.origin_show(OWN), None);
+        let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &l.sb.options()).unwrap();
+        assert_eq!(done.held_back, got.held_back);
 
         // The question goes by itself once the file is moved away.
         let from = l.seen.mark();
         fs::remove_file(l.ws.join(OWN)).unwrap();
         l.seen.wait(from, |s| s.held_back.is_none());
+    }
+
+    #[test]
+    fn a_conflict_is_told_even_if_the_note_is_damaged_meanwhile() {
+        let l = live("write");
+        l.sb.teammate(&l.mate, A, Some("theirs\n"));
+        write(&l.ws, A, "mine\n");
+        let body = "case \" $* \" in *' fetch '*) echo bad > .git/dbento-private;; esac\n\
+                    exec \"$real\" \"$@\"";
+        let git = l.sb.wrapped(body);
+        let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &git).unwrap();
+        assert!(matches!(done.outcome, SyncOutcome::Conflicted(_)));
+        // The next sync tells it, and sends nothing.
+        let next = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &git).unwrap_err();
+        assert!(next.to_string().contains("is damaged"), "{next}");
     }
 
     #[test]

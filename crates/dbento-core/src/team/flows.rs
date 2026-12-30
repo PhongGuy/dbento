@@ -810,7 +810,11 @@ fn sync_folder(
         // What the server refused matters more than that it could not be recorded.
         recorded => recorded.unwrap_or(binding),
     };
-    let held_back = held_back(&binding.to_binding(&folder), base).map_err(FolderSyncError::Sync)?;
+    let held_back = match held_back(&binding.to_binding(&folder), base) {
+        Err(e) if matched => return Err(FolderSyncError::Sync(e)),
+        // A conflict or a refusal matters more, and the next sync tells this.
+        held => held.unwrap_or_default(),
+    };
     Ok(FolderSync {
         dir: folder,
         binding,
