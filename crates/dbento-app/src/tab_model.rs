@@ -913,6 +913,8 @@ pub struct TabModel {
     finish_run: u64,
     discard: Option<PendingDiscard>,
     discards: u64,
+    /// The load on its way keeps the browse shown when its table cannot be described.
+    stays_if_unfound: bool,
     /// The views with an open cell or field editor over this tab's rows.
     editors: HashSet<EntityId>,
     /// The continuation the current run is, if any; a new run or a retired runner clears it.
@@ -1178,6 +1180,7 @@ impl TabModel {
             finish_run: 0,
             discard: None,
             discards: 0,
+            stays_if_unfound: false,
             editors: HashSet::new(),
             append: None,
             kept_next: Vec::new(),
@@ -3234,9 +3237,16 @@ impl TabModel {
         self.not_editable = None;
         self.target_pending = Some(rel);
         self.target_browse = browse;
+        self.stays_if_unfound = false;
         self.deferred_target = None;
         self.refusal = None;
         cx.notify();
+    }
+
+    /// Has the load just asked for leave the tab on the table it shows, with a notice, when the
+    /// connection fails or the table is gone. A later load is asked for afresh.
+    pub fn stay_if_unfound(&mut self) {
+        self.stays_if_unfound = true;
     }
 
     /// Holds `rel` and `browse` so the next run loads the target and browses instead of
@@ -4924,6 +4934,9 @@ impl TabModel {
         let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
         let edited = self.browse.is_some() && (!self.edits.is_empty() || typed);
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
+        let unfound = self.stays_if_unfound
+            && self.browse.is_some()
+            && matches!(landed, Err(NotLanded::Failed(_)));
         match state {
             // The rows and edits shown are the browse's, so the table waits for the answer.
             Ok(state) if edited => {
@@ -4944,9 +4957,11 @@ impl TabModel {
                 self.target_browse = browse;
                 self.target_landed = Some((rel, landed));
             }
-            // Staged edits keep their table as it was, and so does an unfiltered load the user
-            // stopped, whose rows shown are still the browse's.
-            Err(refusal) if edited || cut && !filtered(&browse) && self.browse.is_some() => {
+            // Staged edits keep their table as it was, and so do a hop whose table was not found
+            // and an unfiltered load the user stopped, whose rows shown are still the browse's.
+            Err(refusal)
+                if edited || unfound || cut && !filtered(&browse) && self.browse.is_some() =>
+            {
                 // Set last, since `stay` may drop a query's rows and their notice with them.
                 self.stay(cx);
                 self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));

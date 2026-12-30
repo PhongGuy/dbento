@@ -2582,8 +2582,8 @@ impl Shell {
     /// tab's preview: the active tab when it is a preview, else the preview opened from it,
     /// else a new preview after the other tabs. A preview on another connection, or whose SQL
     /// the user edited, is pinned and a new one opens. The preview is activated, selects a
-    /// single landed row and records the hop for Back. False, with a notice, when no connection
-    /// has that name.
+    /// single landed row and records the hop for Back, unless its filter is refused there. False,
+    /// with a notice, when no connection has that name or the preview needs Reconnect.
     pub fn open_filtered(
         &mut self,
         connection: &str,
@@ -2633,6 +2633,11 @@ impl Shell {
                         None
                     }
                     HopRoom::Asked => return true,
+                    HopRoom::Fenced => {
+                        // Reconnect is in that tab's toolbar.
+                        self.activate(t, window, cx);
+                        return false;
+                    }
                 }
             }
             None => None,
@@ -2643,7 +2648,10 @@ impl Shell {
         let tab = match target {
             Some(t) => {
                 self.activate(t, window, cx);
-                self.load_hop(t, hop.clone(), window, cx);
+                if !self.load_hop(t, hop.clone(), window, cx) {
+                    cx.notify();
+                    return true;
+                }
                 self.tabs[t].clone()
             }
             None => {
@@ -2679,10 +2687,17 @@ impl Shell {
 
     // Shows `hop` in tab `t`, selecting its row or else a single landed row. Within the relation
     // already browsed it only swaps the filters, so staged edits get the discard question; column
-    // filters that no longer fit load the table anew, which holds the tab and says why.
-    fn load_hop(&mut self, t: usize, hop: Hop, window: &mut Window, cx: &mut Context<Self>) {
+    // filters that no longer fit load the table anew, which holds the tab and says why. False when
+    // nothing loads, as the filter was refused or a question asks first; the hop is then no step.
+    fn load_hop(
+        &mut self,
+        t: usize,
+        hop: Hop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(tab) = self.tabs.get(t).cloned() else {
-            return;
+            return false;
         };
         let model = tab.read(cx).model().clone();
         let m = model.read(cx);
@@ -2697,13 +2712,17 @@ impl Shell {
             row,
         } = hop;
         if swaps {
-            model.update(cx, |m, cx| m.replace_filters(&filter, columns, cx));
+            if !model.update(cx, |m, cx| m.replace_filters(&filter, columns, cx)) {
+                return false;
+            }
         } else {
             let browse = Browse::new(Some(filter), None).with_columns(columns);
             self.load_relation(t, &relation, true, browse, window, cx);
+            model.update(cx, |m, _| m.stay_if_unfound());
         }
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| p.select_landed(row, cx));
+        true
     }
 
     /// Steps the active tab back to its previous hop and loads it; false when there is
@@ -2740,11 +2759,14 @@ impl Shell {
         match self.free_for_hop(&tab, &hop.relation, window, cx, again) {
             HopRoom::Free => {}
             // The edit clears the steps, so there is none left to take.
-            HopRoom::Staged => return false,
+            HopRoom::Staged | HopRoom::Fenced => return false,
             HopRoom::Asked => return true,
         }
+        let before = tab.read(cx).nav().clone();
         tab.update(cx, |t, _| step(t.nav_mut()));
-        self.load_hop(t, hop, window, cx);
+        if !self.load_hop(t, hop, window, cx) {
+            tab.update(cx, |t, _| *t.nav_mut() = before);
+        }
         cx.notify();
         true
     }

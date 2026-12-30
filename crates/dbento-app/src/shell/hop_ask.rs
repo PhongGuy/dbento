@@ -1,5 +1,6 @@
-//! What a followed link, Back or Forward meets in the tab it loads into: text typed in an open
-//! editor, which is staged, or named in a question when it cannot be.
+//! What a followed link, Back or Forward meets in the tab it loads into: a session that takes no
+//! load, or text typed in an open editor, which is staged, or named in a question when it cannot
+//! be.
 
 use dbento_core::RelationRef;
 use gpui_kit::{Context, Entity, Window};
@@ -8,10 +9,13 @@ use super::replace::settle;
 use super::{Answers, Shell};
 use crate::query_tab::QueryTab;
 use crate::staged::{discard_fields_title, field_detail};
-use crate::tab_model::showing;
+use crate::tab_model::{fence_text, showing};
+use crate::ui;
 
 /// Whether a hop may load into its tab.
 pub(super) enum HopRoom {
+    /// The session no longer matches the workspace, which a notice says.
+    Fenced,
     /// Nothing is typed there.
     Free,
     /// Typed text was staged, and the tab keeps its edits.
@@ -33,6 +37,11 @@ impl Shell {
         again: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> HopRoom {
         let model = tab.read(cx).model().clone();
+        if let Some(fence) = model.read(cx).fence() {
+            let (text, kind) = (fence_text(fence).to_owned(), ui::NoticeKind::Warning);
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return HopRoom::Fenced;
+        }
         let before = model.read(cx).edits().len();
         let fields = settle(tab, window, cx).len();
         if model.read(cx).edits().len() != before {
