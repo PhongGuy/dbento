@@ -5,8 +5,10 @@
 
 use crate::{
     ConnectionConfig, Engine, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome,
-    Workspace, bind_key_from_disk, login_shown, move_secret, resolve_ssh,
+    WITHHELD, Workspace, bind_key_from_disk, login_shown, move_secret, resolve_ssh,
 };
+use dbento_workspace::withheld_text;
+use std::collections::BTreeSet;
 
 /// How closely a renamed connection matches the one it replaced.
 #[non_exhaustive]
@@ -16,6 +18,11 @@ pub enum RenameMatch {
     Exact,
     /// Server and user are the same, but some session settings changed.
     SameLogin,
+    /// Part of what makes the two equal is withheld, so they may differ.
+    Withheld {
+        /// Whether the server or account of the database password is among it.
+        login: bool,
+    },
 }
 
 /// One connection renamed between two versions of a workspace, with its secret slots.
@@ -32,7 +39,8 @@ pub struct SecretRename {
     pub from_target: String,
     /// The new connection's display target.
     pub to_target: String,
-    /// The dbento.toml keys that differ; empty when `matched` is `Exact`.
+    /// The dbento.toml keys that differ; empty when `matched` is `Exact`, and what can be seen
+    /// to differ when it is `Withheld`.
     pub changed: Vec<&'static str>,
     /// Both sides keep a password in the keychain.
     pub password: bool,
@@ -48,23 +56,106 @@ pub struct SecretRename {
 
 /// The keychain connections of `old` that `new` appears to have renamed, sorted by `from`.
 pub fn secret_renames(old: &Workspace, new: &Workspace) -> Vec<SecretRename> {
-    let gone = vanished(old, new);
-    let came = vanished(new, old);
-    let candidates: Vec<SecretRename> = gone
-        .iter()
-        .flat_map(|a| came.iter().filter_map(move |b| pair(a, b)))
-        .collect();
-    // A name claimed by more than one pair, at any match level, is ambiguous: drop all its pairs.
-    let count = |name: &str, side: fn(&SecretRename) -> &str| {
-        candidates.iter().filter(|r| side(r) == name).count()
-    };
-    let mut renames: Vec<SecretRename> = candidates
-        .iter()
-        .filter(|r| count(&r.from, |r| &r.from) == 1 && count(&r.to, |r| &r.to) == 1)
-        .cloned()
+    let pairs = candidates(old, &names(old), new, &names(new), pair);
+    let mut renames: Vec<SecretRename> = groups(pairs)
+        .into_iter()
+        .filter(|group| group.len() == 1)
+        .flatten()
         .collect();
     renames.sort_by(|a, b| a.from.cmp(&b.from));
     renames
+}
+
+/// The renames between a stored connection list and today's, found on their masked texts.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct ClosedRenames {
+    /// The masked old list, without the connections that no longer validate.
+    pub old: Workspace,
+    /// The pairs, sorted by `from`, then `to`. A name is in several of them only while all of
+    /// those are `Withheld`, since only the keychain can tell them apart.
+    pub renames: Vec<SecretRename>,
+}
+
+/// The renames between the stored list `seen` and `new`, masked on both sides. None when `seen`
+/// can't be read.
+pub fn closed_renames(seen: &str, new: &Workspace) -> Option<ClosedRenames> {
+    let (old, old_names) = masked_list(seen, new)?;
+    let (new, new_names) = masked_list(new.source_text(), new)?;
+    let pairs = candidates(&old, &old_names, &new, &new_names, masked_pair);
+    let withheld = |r: &SecretRename| matches!(r.matched, RenameMatch::Withheld { .. });
+    let mut renames: Vec<SecretRename> = groups(pairs)
+        .into_iter()
+        .filter(|group| group.len() == 1 || group.iter().all(withheld))
+        .flatten()
+        .collect();
+    renames.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    Some(ClosedRenames { old, renames })
+}
+
+/// `text` masked and read as a list of `current`'s folder, and every name in it. A connection
+/// that does not validate is left out of the list alone: were its name to go too, it would look
+/// removed or added, and a neighbour could pair with it.
+fn masked_list(text: &str, current: &Workspace) -> Option<(Workspace, BTreeSet<String>)> {
+    let masked = withheld_text(text)?;
+    let mut root: toml::Table = toml::from_str(&masked).ok()?;
+    let connections = match root.remove("connections") {
+        Some(toml::Value::Table(connections)) => connections,
+        _ => toml::Table::new(),
+    };
+    let names = connections.keys().cloned().collect();
+    if let Some(ws) = seen_workspace(&masked, current) {
+        return Some((ws, names));
+    }
+    let with = |connections: toml::Table| {
+        let mut root = root.clone();
+        root.insert("connections".to_owned(), toml::Value::Table(connections));
+        seen_workspace(&toml::to_string(&root).ok()?, current)
+    };
+    let valid = connections
+        .into_iter()
+        .filter(|(name, value)| {
+            with(toml::Table::from_iter([(name.clone(), value.clone())])).is_some()
+        })
+        .collect();
+    Some((with(valid)?, names))
+}
+
+/// The names `ws` declares.
+fn names(ws: &Workspace) -> BTreeSet<String> {
+    let names = ws.connections().iter().map(|c| c.name().to_owned());
+    names.collect()
+}
+
+/// Every pair `pair` finds between a connection gone from `new` and one new in it.
+fn candidates(
+    old: &Workspace,
+    old_names: &BTreeSet<String>,
+    new: &Workspace,
+    new_names: &BTreeSet<String>,
+    pair: fn(&ConnectionConfig, &ConnectionConfig) -> Option<SecretRename>,
+) -> Vec<SecretRename> {
+    let came = vanished(new, old_names);
+    vanished(old, new_names)
+        .into_iter()
+        .flat_map(|a| came.iter().filter_map(move |b| pair(a, b)))
+        .collect()
+}
+
+/// `pairs` split into groups that share no name. A name claimed by more than one pair, at any
+/// match level, is ambiguous, and so is its whole group.
+fn groups(pairs: Vec<SecretRename>) -> Vec<Vec<SecretRename>> {
+    let mut groups: Vec<Vec<SecretRename>> = Vec::new();
+    for pair in pairs {
+        let (linked, mut apart): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|g| g.iter().any(|r| r.from == pair.from || r.to == pair.to));
+        let mut group: Vec<SecretRename> = linked.into_iter().flatten().collect();
+        group.push(pair);
+        apart.push(group);
+        groups = apart;
+    }
+    groups
 }
 
 /// The largest snapshot `seen_text` returns, in bytes.
@@ -99,12 +190,12 @@ pub fn seen_workspace(text: &str, current: &Workspace) -> Option<Workspace> {
     Workspace::from_text(dir, &file, text).ok()
 }
 
-/// Declared connections of `this` missing by name from `other`, file engines left out.
-fn vanished<'a>(this: &'a Workspace, other: &Workspace) -> Vec<&'a ConnectionConfig> {
+/// Declared connections of `this` whose name is not in `other`, file engines left out.
+fn vanished<'a>(this: &'a Workspace, other: &BTreeSet<String>) -> Vec<&'a ConnectionConfig> {
     this.connections()
         .iter()
         .filter(|c| !matches!(c.engine(), Engine::Sqlite | Engine::Duckdb))
-        .filter(|c| !other.connections().iter().any(|o| o.name() == c.name()))
+        .filter(|c| !other.contains(c.name()))
         .collect()
 }
 
@@ -138,6 +229,20 @@ fn pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
         proxy,
         ai,
     })
+}
+
+/// [`pair`] for two masked connections. What both withhold compares equal whatever it was, so
+/// such a pair is only a guess.
+fn masked_pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
+    let mut rename = pair(a, b)?;
+    if a.withheld_fields()
+        .any(|key| b.withheld_fields().any(|k| k == key))
+    {
+        rename.matched = RenameMatch::Withheld {
+            login: b.secret_pin().as_str().contains(WITHHELD),
+        };
+    }
+    Some(rename)
 }
 
 /// The proxy password's (from, to) entries when `from` became `to` and the proxy login is

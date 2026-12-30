@@ -5,6 +5,7 @@ use crate::{ConnectionConfig, Engine, ProxyConfig};
 use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
 use std::net::Ipv6Addr;
+use toml::{Table, Value};
 
 /// What stands in place of a withheld text.
 pub const WITHHELD: &str = "(withheld)";
@@ -185,6 +186,109 @@ impl ConnectionConfig {
                 sure: *key != "folder" && !matches!(kind, FieldKind::User | FieldKind::Uri),
             })
             .collect()
+    }
+}
+
+/// A `dbento.toml` text with every value that may hold a login withheld, and without comments,
+/// folders and colours. A judged key of the wrong type is left out. None when it is not TOML.
+#[doc(hidden)]
+pub fn withheld_text(text: &str) -> Option<String> {
+    let mut root: Table = toml::from_str(text).ok()?;
+    root.remove("folders");
+    match root.get_mut("connections") {
+        Some(Value::Table(connections)) => {
+            for (_, connection) in connections.iter_mut() {
+                match connection {
+                    Value::Table(table) => withhold(table),
+                    // Its name still counts, whatever stands in its place.
+                    _ => *connection = Value::Table(Table::new()),
+                }
+            }
+        }
+        Some(_) => {
+            root.remove("connections");
+        }
+        None => {}
+    }
+    toml::to_string(&root).ok()
+}
+
+/// Withholds what each judged key of one connection's table holds.
+fn withhold(connection: &mut Table) {
+    connection.remove("color");
+    connection.remove("folder");
+    for (kind, key, _) in JUDGED {
+        let Some((outer, inner)) = key.split_once('.') else {
+            withhold_key(connection, kind, key);
+            continue;
+        };
+        match connection.get_mut(outer) {
+            Some(Value::Table(table)) => withhold_key(table, kind, inner),
+            Some(_) => {
+                connection.remove(outer);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Withholds what `key` of `table` holds: a text, the texts of `settings` or the hops of `jump`.
+fn withhold_key(table: &mut Table, kind: FieldKind, key: &str) {
+    let readable = match (key, table.get_mut(key)) {
+        (_, None) => true,
+        ("settings", Some(Value::Table(settings))) => {
+            settings.retain(|_, value| value.is_str());
+            for (_, value) in settings.iter_mut() {
+                withhold_with(value, |text| shown(kind, text).into_owned());
+            }
+            true
+        }
+        ("jump", Some(Value::Array(hops))) => {
+            hops.retain(Value::is_str);
+            for hop in hops {
+                withhold_with(hop, shown_hop);
+            }
+            true
+        }
+        ("settings" | "jump", Some(_)) => false,
+        (_, Some(value)) => withhold_with(value, |text| shown(kind, text).into_owned()),
+    };
+    if !readable {
+        table.remove(key);
+    }
+}
+
+/// Puts `mask` of its text in `value`'s place; false when it is not a text.
+fn withhold_with(value: &mut Value, mask: impl Fn(&str) -> String) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    *text = mask(text);
+    true
+}
+
+/// A `jump` entry as written, with only a flagged user withheld, so it still names its host.
+fn shown_hop(entry: &str) -> String {
+    let (scheme, rest) = match entry.strip_prefix("ssh://") {
+        Some(rest) => ("ssh://", rest),
+        None => ("", entry),
+    };
+    match rest.rsplit_once('@') {
+        Some((user, address)) => {
+            format!("{scheme}{}@{address}", shown(FieldKind::User, user))
+        }
+        None => entry.to_owned(),
+    }
+}
+
+impl ConnectionConfig {
+    /// The keys of a masked list's connection that hold [`WITHHELD`], as `login_fields` names them.
+    #[doc(hidden)]
+    pub fn withheld_fields(&self) -> impl Iterator<Item = &'static str> {
+        JUDGED
+            .iter()
+            .filter(|(_, _, texts)| texts(self).into_iter().any(|t| t.contains(WITHHELD)))
+            .map(|(_, key, _)| *key)
     }
 }
 

@@ -109,10 +109,10 @@ pub use legacy_secret::{adopt_legacy_password, adoption_sources};
 
 mod rename_secret;
 pub use rename_secret::{
-    Adopted, AiFollow, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted,
-    SshPasswordMove, adopt_secret, adopt_ssh_secrets, ai_follow, ai_password_move, apply_ai_follow,
-    apply_proxy_follow, proxy_follow, proxy_password_move, secret_renames, seen_text,
-    seen_workspace,
+    Adopted, AiFollow, ClosedRenames, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename,
+    SshAdopted, SshPasswordMove, adopt_secret, adopt_ssh_secrets, ai_follow, ai_password_move,
+    apply_ai_follow, apply_proxy_follow, closed_renames, proxy_follow, proxy_password_move,
+    secret_renames, seen_text, seen_workspace,
 };
 
 mod ca;

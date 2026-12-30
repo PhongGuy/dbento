@@ -37,7 +37,9 @@ pub use kinds::{Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, Rea
 pub use landing::{LandError, Landing, Over, busy_hint, refuse_database};
 pub use login_field::LoginField;
 #[doc(hidden)]
-pub use login_field::{FieldKind, WITHHELD, login_field_keys, names_password, shown, shown_login};
+pub use login_field::{
+    FieldKind, WITHHELD, login_field_keys, names_password, shown, shown_login, withheld_text,
+};
 #[doc(hidden)]
 pub use mongo_uri::BAD_PORT as MONGO_BAD_PORT;
 pub use secret_key::{BoundId, CaUnbound, SecretKey};
