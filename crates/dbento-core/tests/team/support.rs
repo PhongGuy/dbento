@@ -288,6 +288,13 @@ impl Sandbox {
     /// own. That `git` is a script in the source tree, so none has to be written for each call.
     #[cfg(unix)]
     pub fn wrapped(&self, body: &str) -> GitOptions {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Without this the real git would run, and no fault would ever come.
+        let meta = Path::new(BIN).join("git").metadata().expect("bin/git");
+        assert!(
+            meta.permissions().mode() & 0o111 != 0,
+            "bin/git must be executable"
+        );
         let (real, fake) = (real_git(), self.path().join("fake"));
         let at = fake.join("body");
         fs::create_dir_all(&fake).expect("fake dir");

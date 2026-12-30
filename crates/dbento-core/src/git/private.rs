@@ -1278,8 +1278,8 @@ impl Notebook {
     }
 
     /// Takes the files of a yes that came into no commit out of the index again, as a stopped save
-    /// leaves them there, and forgets the yes. One that was staged by hand stays. `HEAD` has to be the
-    /// bound branch.
+    /// leaves them there, and forgets the yes. So it does with one of an unsent save that `HEAD` was moved
+    /// back from. One staged by hand that no yes was about stays. `HEAD` has to be the bound branch.
     pub(super) fn unstage_unsaved(
         &mut self,
         dir: &Path,

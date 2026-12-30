@@ -1264,8 +1264,8 @@ mod named {
     #[test]
     fn a_yes_stopped_between_staging_and_commit_leaves_the_question() {
         // Git is gone right after the staging, or something else holds the index from the commit on.
-        let gone = "case \" $* \" in *' update-index --add '*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; \
-                    exit 143;; esac\n[ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        let gone = "case \" $* \" in *' update-index --add '*) \"$real\" \"$@\"; touch \"$fake/off\"; \
+                    exit 143;; esac\n[ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
         let locked =
             "case \" $* \" in *' commit '*) : > .git/index.lock;; esac\nexec \"$real\" \"$@\"";
         for body in [gone, locked] {
@@ -1365,8 +1365,8 @@ mod named {
     #[cfg(unix)]
     #[test]
     fn a_stop_between_staging_and_commit_leaves_the_question_about_any_file() {
-        let gone = "case \" $* \" in *' add --path'*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; \
-                    exit 143;; esac\n[ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        let gone = "case \" $* \" in *' add --path'*) \"$real\" \"$@\"; touch \"$fake/off\"; \
+                    exit 143;; esac\n[ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
         for no in [true, false] {
             let sb = Sandbox::new();
             let w = hidden(&sb);
