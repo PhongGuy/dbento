@@ -27,7 +27,7 @@ use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::{SaveState, TabModel};
 use crate::value_view::{
-    Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
+    CellCopy, Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
     REPLACE_FILE_CAP, ReadCapped, RgbaPreview, ValueKind, ValueTab, check_draft, copy_cell,
     count_label, default_tab, edit_offer, file_bytes, format_draft, has_hidden, hex_row,
     hex_row_count, image_caption, prepare, read_capped, save_bytes, suggested_name, tabs_for,
@@ -577,9 +577,10 @@ impl ValuePanel {
         })
     }
 
-    /// Asks where to save the shown value and writes it whole there, never opening the file;
-    /// the value is read from the model once the dialog closes, if the same row still
-    /// shows there under the same run, filter and sort.
+    /// Asks where to save the shown value and writes it whole there, never opening the file. A
+    /// changed draft is saved as it is shown when asked. Any other value is read from the model
+    /// once the dialog closes, if the same row still shows there under the same run, filter and
+    /// sort.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
             &self.state,
@@ -599,6 +600,9 @@ impl ValuePanel {
             (None, GridRow::Inserted(ix)) => model.read(cx).edits().new_row_id(ix),
             (None, GridRow::Loaded(_)) => None,
         };
+        // The panel shows this text and not the cell's, whichever row stands there by now.
+        let typed = (self.draft.as_ref().filter(|d| d.dirty))
+            .map(|d| CellCopy::Text(d.editor.read(cx).value().to_string()));
         self.file_error = None;
         cx.notify();
         let run = key.run;
@@ -632,13 +636,15 @@ impl ValuePanel {
                 }
             };
             // The shown value may be a staged edit, which only the model's thread can read.
-            let copy = model.read_with(cx, |m, _| {
-                let row = draft_row(m, at.row, row_id).filter(|_| {
-                    m.run_id() == run
-                        && filter_mark(m, at.stmt) == key.filter
-                        && standing(m, &at) == saved.stood
-                })?;
-                shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
+            let copy = typed.or_else(|| {
+                model.read_with(cx, |m, _| {
+                    let row = draft_row(m, at.row, row_id).filter(|_| {
+                        m.run_id() == run
+                            && filter_mark(m, at.stmt) == key.filter
+                            && standing(m, &at) == saved.stood
+                    })?;
+                    shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
+                })
             });
             let Some(copy) = copy else {
                 let _ = this.update_in(cx, |this, window, cx| {

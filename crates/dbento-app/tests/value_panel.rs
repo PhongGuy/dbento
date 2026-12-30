@@ -1,6 +1,6 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
-use crate::support::loaded_filter::{narrow, shown};
+use crate::support::loaded_filter::{arrive, narrow, shown};
 use crate::support::{
     Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, png,
     present, ready, value_of, wait_idle, wait_prompt, wait_real,
@@ -13,6 +13,7 @@ use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
+use dbento_app::tab_model::TabModel;
 use dbento_app::value_panel::ValuePanel;
 use dbento_app::value_view::{
     Declared, HIDDEN_CHARACTERS, IMAGE_LIMITS, JsonCheck, REPLACE_FILE_CAP, TOO_DEEP_TO_FORMAT,
@@ -21,7 +22,9 @@ use dbento_app::value_view::{
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AppContext as _, Context, Entity, Focusable as _, TestAppContext, VisualTestContext,
+};
 
 const T: &str = "CREATE TABLE b(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO b VALUES (1, 'n');";
 
@@ -1965,12 +1968,81 @@ fn a_filter_leaves_a_draft_and_no_other_row_takes_it(cx: &mut TestAppContext) {
         assert_eq!(shown(cx, &o), 1, "{text}: row 1 is hidden");
         assert!(!present(cx, o.win, "confirm-detail"), "{text}");
         assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"), "{text}");
+        let to = dir.path().join(text);
+        assert_eq!(save_value(cx, &o, &to), None, "{text}");
+        let wrote = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(wrote, "typed", "{text}: no other row's value is saved");
+    }
+    for text in ["=2", "=3"] {
+        narrow(cx, &m, 0, 0, text);
         assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)), "{text}");
         assert!(nothing_staged(cx, &o), "{text}");
-        let to = dir.path().join("value.txt");
-        assert!(save_value(cx, &o, &to).is_some(), "{text}: refused");
-        assert!(!to.exists(), "{text}: no other row's value is saved");
     }
     m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
     assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"));
+}
+
+/// The panel keeps a changed text on its cell while the rows under it are sorted or added to, so
+/// the file gets the text on show and never another row's.
+#[gpui_kit::test]
+fn a_changed_text_is_saved_as_shown_whatever_moved_its_row(cx: &mut TestAppContext) {
+    type Moves = fn(&mut TabModel, &mut Context<TabModel>);
+    let sorted: Moves = |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx));
+    let ways: [(&str, Moves); 4] = [
+        ("nothing moved", |_, _| ()),
+        ("sorted", sorted),
+        ("sort cleared", |m, cx| {
+            assert!(m.sort_loaded(0, 0, Some(true), cx));
+            assert!(m.sort_loaded(0, 0, None, cx));
+        }),
+        ("a row arrived above", |m, cx| {
+            assert!(m.sort_loaded(0, 0, Some(true), cx));
+            arrive(
+                m,
+                "SELECT 9 AS id, '' AS doc, x'' AS pic, 'late' AS note, '' AS j",
+            );
+        }),
+    ];
+    let mut wrote = Vec::new();
+    for (way, moves) in ways {
+        let o = browsing_v(cx, "");
+        let m = o.model(cx);
+        select(cx, &o, 0, 3);
+        type_draft(cx, &o, "typed");
+        assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
+        cx.run_until_parked();
+        m.update(cx, |m, cx| {
+            moves(m, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"), "{way}");
+        let to = o.files.path().join("value.txt");
+        let error = save_value(cx, &o, &to);
+        wrote.push((way, error, std::fs::read_to_string(&to).ok()));
+        assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)), "{way}");
+        assert!(!panel(cx, &o).update(cx, |p, cx| p.set_null(cx)), "{way}");
+        assert!(nothing_staged(cx, &o), "{way}");
+    }
+    let shown = ways.map(|(way, _)| (way, None, Some("typed".to_owned())));
+    assert_eq!(wrote, shown);
+}
+
+/// Format works on the text alone, so the sorted rows do not reach it.
+#[gpui_kit::test]
+fn a_changed_json_is_formatted_and_saved_after_a_sort(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[7]");
+    assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
+    cx.run_until_parked();
+    assert!(m.update(cx, |m, cx| m.sort_loaded(0, 0, Some(true), cx)));
+    cx.run_until_parked();
+    press(cx, &o, "value-panel-format");
+    let shown = draft_text(cx, &o).unwrap();
+    assert_eq!(shown, "[\n  7\n]");
+    let to = o.files.path().join("value.json");
+    assert_eq!(save_value(cx, &o, &to), None);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), shown);
 }
