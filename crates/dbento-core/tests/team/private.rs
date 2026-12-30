@@ -563,9 +563,9 @@ fn a_question_about_a_lost_gitignore_names_no_kept_file_and_its_yes_sends_what_i
     let got = sync(&sb, &w, &yes);
     assert_eq!(got.unwrap(), SyncOutcome::Synced);
     assert!(has(&sb, &[OWN]) && !has(&sb, &["queries/kept/k.sql"]));
-    write(&w, TWO, "named by no yes\n");
-    stays(&sb, &w, &[TWO]);
-    assert!(!has(&sb, &["queries/kept/k.sql"]));
+    write(&w, TWO, "an ordinary file now\n");
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &[TWO]) && !has(&sb, &["queries/kept/k.sql"]));
 }
 
 #[test]

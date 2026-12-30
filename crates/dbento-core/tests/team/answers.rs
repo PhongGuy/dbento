@@ -168,7 +168,7 @@ fn without_a_readable_dbento_toml_only_the_roots_are_common() {
 }
 
 #[test]
-fn a_yes_sends_what_it_named_and_later_files_are_asked_about() {
+fn a_yes_sends_what_it_named_and_later_files_go_by_themselves() {
     let sb = Sandbox::new();
     let w = ruled(&sb, "queries/private/\n*.local.sql\n");
     write(&w, OWN, "my own\n");
@@ -184,12 +184,13 @@ fn a_yes_sends_what_it_named_and_later_files_are_asked_about() {
     assert_eq!(sb.origin_show(OWN).as_deref(), Some("edited since\n"));
     assert!(!has(&sb, &[other]));
     write(&w, TWO, "later\n");
-    stays(&sb, &w, &[TWO]);
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &[TWO]));
     write(&w, OWN, "edited again\n");
     synced(&sb, &w);
     assert_eq!(sb.origin_show(OWN).as_deref(), Some("edited again\n"));
     write(&w, RULES, "*.tmp\n");
-    stays(&sb, &w, &[TWO, other]);
+    stays(&sb, &w, &[other]);
 }
 
 #[test]
@@ -331,7 +332,7 @@ fn a_no_takes_what_was_not_sent_yet_out_of_the_save() {
     }
 }
 
-/// One step of [`sharing_one_file_says_nothing_of_another`].
+/// One step of [`every_order_of_answers_does_what_they_say_and_no_more`].
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Step {
@@ -367,71 +368,147 @@ fn orders() -> Vec<Vec<Step>> {
     all
 }
 
+/// Where a file stands in [`Model`].
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum At {
+    Asked,
+    Kept,
+    /// Shared, but not sent.
+    Saved,
+    /// With the team, or on its way there as any new file.
+    Sent,
+}
+
+/// What the answers come to, by the words of the question alone.
+#[cfg(unix)]
+struct Model {
+    /// Whether the folder is the user's own rather than a connection's.
+    is_own: bool,
+    /// What becomes of a new file in the folder.
+    folder: At,
+    files: std::collections::BTreeMap<String, At>,
+}
+
+#[cfg(unix)]
+impl Model {
+    fn those(&self, at: At) -> Vec<String> {
+        let those = self.files.iter().filter(|(_, is)| **is == at);
+        those.map(|(path, _)| path.clone()).collect()
+    }
+
+    fn turn(&mut self, from: At, to: At) {
+        for at in self.files.values_mut().filter(|at| **at == from) {
+            *at = to;
+        }
+    }
+
+    fn keep(&mut self) {
+        if self.those(At::Asked).is_empty() && self.those(At::Saved).is_empty() {
+            return;
+        }
+        self.turn(At::Asked, At::Kept);
+        self.turn(At::Saved, At::Kept);
+        if self.folder == At::Asked {
+            self.folder = if self.is_own { At::Kept } else { At::Sent };
+        }
+    }
+
+    fn share(&mut self) {
+        let none_asked = self.those(At::Asked).is_empty();
+        self.turn(if none_asked { At::Kept } else { At::Asked }, At::Saved);
+    }
+
+    /// A sync got through, so a yes ends the question about the folder.
+    fn synced(&mut self) {
+        if self.folder == At::Asked && !self.those(At::Saved).is_empty() {
+            self.folder = At::Sent;
+        }
+        self.turn(At::Saved, At::Sent);
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn sharing_one_file_says_nothing_of_another() {
-    use std::collections::BTreeSet;
+fn every_order_of_answers_does_what_they_say_and_no_more() {
     crate::support::alone(|| {
-        let ready = Sandbox::new();
-        asking(&ready);
-        let (orders, last) = (orders(), "queries/private/last.sql");
-        assert_eq!(orders.len(), 60);
-        crate::support::at_every_call(orders.len() / 2, |n, after| {
-            let order = &orders[2 * (n - 1) + usize::from(after)];
-            let sb = ready.copy(&["w"]);
-            let w = sb.path().join("w");
-            let mut agreed = BTreeSet::new();
-            let mut away = None;
-            let check = |agreed: &BTreeSet<String>| {
-                let list = ["ls-tree", "-r", "--name-only", "main"];
-                let sent = sb.git(&bare(&sb), &list);
-                let sent = sent
-                    .lines()
-                    .filter(|path| path.starts_with("queries/private/"));
-                let sent: BTreeSet<String> = sent.map(str::to_owned).collect();
-                assert!(
-                    sent.is_subset(agreed),
-                    "{order:?}: {sent:?} went, {agreed:?} may"
-                );
-                sent
-            };
-            for step in order {
-                match step {
-                    Step::Keep => {
-                        for path in unsent(&sb, &w) {
-                            agreed.remove(&path);
-                        }
-                        keep(&sb, &w);
+        for (is_own, folder) in [(true, "queries/private"), (false, "queries/pg")] {
+            let ready = Sandbox::new();
+            let w = ruled(&ready, &format!("{folder}/\n"));
+            write(&w, "dbento.toml", CONNECTIONS);
+            let path = |name: &str| format!("{folder}/{name}.sql");
+            write(&w, &path("one"), "one\n");
+            write(&w, &path("two"), "two\n");
+            synced(&ready, &w);
+            write(&w, RULES, "*.tmp\n");
+            stays(&ready, &w, &[&path("one"), &path("two")]);
+            let orders = orders();
+            assert_eq!(orders.len(), 60);
+            crate::support::at_every_call(orders.len() / 2, |n, after| {
+                let order = &orders[2 * (n - 1) + usize::from(after)];
+                let sb = ready.copy(&["w"]);
+                let w = sb.path().join("w");
+                let files = ["one", "two"].map(|name| (path(name), At::Asked));
+                let mut model = Model {
+                    is_own,
+                    folder: At::Asked,
+                    files: files.into(),
+                };
+                let mut away = None;
+                let check = |model: &Model, is_online: bool, step: &str| {
+                    let what = format!("{folder}, {order:?}, {step}");
+                    assert_eq!(held(&sb, &w), model.those(At::Asked), "asked, {what}");
+                    assert_eq!(told_kept(&sb, &w), model.those(At::Kept), "kept, {what}");
+                    assert_eq!(unsent(&sb, &w), model.those(At::Saved), "saved, {what}");
+                    if is_online {
+                        let list = [
+                            "ls-tree",
+                            "-r",
+                            "--name-only",
+                            "main",
+                            &format!("{folder}/"),
+                        ];
+                        let sent = sb.git(&bare(&sb), &list);
+                        let sent: Vec<&str> = sent.lines().collect();
+                        assert_eq!(sent, model.those(At::Sent), "sent, {what}");
                     }
-                    Step::Share => {
-                        let paths = bind(&sb, &w, "write");
-                        let asked = team_held_back(&paths, &w, &sb.options()).unwrap();
-                        let kept = || team_kept(&paths, &w, &sb.options()).unwrap();
-                        if let Some(yes) = asked.or_else(kept) {
-                            agreed.extend(yes.paths());
-                            let _ = share(&sb, &w, yes);
+                };
+                for step in order {
+                    match step {
+                        Step::Keep => {
+                            model.keep();
+                            keep(&sb, &w);
                         }
+                        Step::Share => {
+                            model.share();
+                            let paths = bind(&sb, &w, "write");
+                            let asked = team_held_back(&paths, &w, &sb.options()).unwrap();
+                            let kept = || team_kept(&paths, &w, &sb.options()).unwrap();
+                            if let Some(yes) = asked.or_else(kept) {
+                                let _ = share(&sb, &w, yes);
+                            }
+                        }
+                        Step::New => {
+                            write(&w, &path("new"), "new\n");
+                            model.files.insert(path("new"), model.folder);
+                        }
+                        Step::Offline => away = Some(offline(&sb)),
+                        Step::Online => online(&sb, away.take().unwrap()),
                     }
-                    Step::New => write(&w, "queries/private/new.sql", "new\n"),
-                    Step::Offline => away = Some(offline(&sb)),
-                    Step::Online => online(&sb, away.take().unwrap()),
+                    let _ = sync(&sb, &w, &sb.options());
+                    if away.is_none() {
+                        model.synced();
+                    }
+                    check(&model, away.is_none(), &format!("{step:?}"));
                 }
-                let _ = sync(&sb, &w, &sb.options());
-                if away.is_none() {
-                    check(&agreed);
+                write(&w, &path("last"), "last\n");
+                model.files.insert(path("last"), model.folder);
+                for again in ["at the end", "and again"] {
+                    synced(&sb, &w);
+                    check(&model, true, again);
                 }
-            }
-            write(&w, last, "last\n");
-            synced(&sb, &w);
-            synced(&sb, &w);
-            // What was agreed to is with the team, and every other file is still told of.
-            assert_eq!(check(&agreed), agreed, "{order:?}");
-            let all = [OWN, TWO, "queries/private/new.sql", last];
-            let here = all.iter().filter(|path| !agreed.contains(**path));
-            let here: BTreeSet<String> = here.map(|path| (*path).to_owned()).collect();
-            let told = [held(&sb, &w), told_kept(&sb, &w)].concat();
-            assert_eq!(told.into_iter().collect::<BTreeSet<_>>(), here, "{order:?}");
-        });
+            });
+        }
     });
 }
 
@@ -501,10 +578,22 @@ fn one_added_by_itself_is_told_and_taken_back_too() {
         stays(&sb, &w, &[]);
         assert_eq!(has(&sb, &[TWO]), !back);
     }
-    // The answer for the folder stands.
+    // One added by itself is no yes for the folder, whose answer stands.
     write(&w, "queries/private/later.sql", "mine\n");
     stays(&sb, &w, &[]);
     assert_eq!(told_kept(&sb, &w), ["queries/private/later.sql", OWN]);
+}
+
+#[test]
+fn one_added_by_itself_ends_no_question() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    sb.git(&w, &["add", TWO]);
+    stays(&sb, &w, &[OWN]);
+    assert!(has(&sb, &[TWO]));
+    let late = "queries/private/late.sql";
+    write(&w, late, "late\n");
+    stays(&sb, &w, &[late, OWN]);
 }
 
 #[test]
@@ -576,6 +665,7 @@ fn a_sync_stopped_right_after_its_push_is_done_with_the_yes() {
     assert_eq!(unsent(&sb, &w), [""; 0]);
     let next = "queries/private/next.sql";
     write(&w, next, "next\n");
+    // Nobody knows yet whether that one came before the team had the others.
     stays(&sb, &w, &[next]);
 }
 

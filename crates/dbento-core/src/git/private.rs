@@ -93,6 +93,15 @@ struct Moved {
     is_gone: bool,
 }
 
+/// How the user sent a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// With a yes to all that waited, which ends their question.
+    Yes,
+    /// Added in git by itself, which says nothing of the others.
+    Alone,
+}
+
 /// What the note says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Note {
@@ -104,9 +113,8 @@ pub(super) struct Note {
     /// so they are kept apart from what is private and found by the very bytes of the name.
     moved: BTreeMap<Vec<u8>, Moved>,
     /// The files under an entry that are saved for the team, by their very names, until its branch has
-    /// them. Until then the user can take them back. The entries stay: a file that is sent says
-    /// nothing of any other.
-    sent: BTreeSet<Vec<u8>>,
+    /// them. Until then the entries stay, and the user can take the files back.
+    sent: BTreeMap<Vec<u8>, Sent>,
 }
 
 /// `path` without a trailing `/` and without regard to case.
@@ -178,6 +186,17 @@ impl Note {
         self.entries.insert(folded(&path), Entry { path, answer });
     }
 
+    /// Takes out the open entries that cover `path`, up to the first that is kept: no yes ends that.
+    fn end_question(&mut self, path: &[u8]) {
+        let key = folded(path);
+        while let Some(end) = self.covering(&key) {
+            if self.entries[&key[..end]].answer == Answer::Kept {
+                break;
+            }
+            self.entries.remove(&key[..end]);
+        }
+    }
+
     /// The user keeps `files` here, which open entries cover. A folder of their own is kept whole, with
     /// what will ever be in it. Of a common one only the files are, and its entry goes, which the
     /// second value tells.
@@ -243,9 +262,9 @@ impl Note {
 
     /// Notes that `path` is about to be saved for the team. With an entry over it, it waits for an
     /// answer again if it leaves the save.
-    fn send(&mut self, path: &[u8]) {
+    fn send(&mut self, path: &[u8], how: Sent) {
         self.add(path);
-        self.sent.insert(path.to_vec());
+        self.sent.insert(path.to_vec(), how);
     }
 
     /// The files that are saved for the team, or have moved away from where they are, and that its
@@ -257,7 +276,7 @@ impl Note {
         let dir = binding.dir.as_path();
         let (team, mine) = (team_files(binding, opts)?, files_of(dir, "HEAD", opts)?);
         let mut unsent = BTreeSet::new();
-        for path in self.sent.difference(&team) {
+        for path in self.sent.keys().filter(|path| !team.contains(*path)) {
             let is_saved = mine.contains(path) || self.has_moved(path);
             if is_saved && spot(dir, path)? != Spot::Missing {
                 unsent.insert(path.clone());
@@ -313,7 +332,13 @@ impl Note {
         let moved = self.moved.iter();
         let moved =
             moved.flat_map(|(to, m)| [[b"m ", &to[..]].concat(), [b"f ", &m.from[..]].concat()]);
-        let sent = self.sent.iter().map(|path| [b"s ", &path[..]].concat());
+        let sent = self.sent.iter().map(|(path, how)| {
+            let mark = match how {
+                Sent::Yes => b"s ",
+                Sent::Alone => b"a ",
+            };
+            [mark.as_slice(), path].concat()
+        });
         let all = [VERSION.into()].into_iter().chain(head);
         let all = all.chain(entries).chain(moved).chain(sent);
         let mut out = Vec::new();
@@ -347,7 +372,8 @@ impl Note {
                 }
                 b"? " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Open),
                 b"k " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Kept),
-                b"s " if !rest.is_empty() => drop(note.sent.insert(rest.to_vec())),
+                b"s " if !rest.is_empty() => drop(note.sent.insert(rest.to_vec(), Sent::Yes)),
+                b"a " if !rest.is_empty() => drop(note.sent.insert(rest.to_vec(), Sent::Alone)),
                 b"m " if !rest.is_empty() => {
                     let from = records.next().and_then(|r| r.strip_prefix(b"f "));
                     let from = from.filter(|from| !from.is_empty());
@@ -685,7 +711,7 @@ pub(crate) fn keep_here(
                 book.note.head = Some(made);
             }
         }
-        book.note.sent.retain(|path| !unsent.contains(path));
+        book.note.sent.retain(|path, _| !unsent.contains(path));
     }
     let mut asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
     asked.retain(|path| !unsent.contains(path));
@@ -717,7 +743,8 @@ pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
 #[non_exhaustive]
 #[must_use = "the note is free again once this is dropped"]
 pub struct PrivateHold {
-    _book: Option<Notebook>,
+    /// Boxed, as the app hands this around by value.
+    _book: Option<Box<Notebook>>,
 }
 
 impl PrivateHold {
@@ -766,8 +793,8 @@ pub(crate) fn carry(
     for (at, moved) in book.note.moved.clone() {
         if let Some(rest) = at.strip_prefix(&inside[..]) {
             let to = [new.as_bytes(), b"/", rest].concat();
-            if book.note.sent.contains(&at) {
-                book.note.sent.insert(to.clone());
+            if let Some(how) = book.note.sent.get(&at).copied() {
+                book.note.sent.insert(to.clone(), how);
             }
             book.note.put_moved(moved.from, to);
         }
@@ -778,14 +805,16 @@ pub(crate) fn carry(
             && spot(dir, path)? != Spot::Missing
         {
             let to = [new.as_bytes(), rest].concat();
-            if book.note.sent.contains(path) {
-                book.note.sent.insert(to.clone());
+            if let Some(how) = book.note.sent.get(path).copied() {
+                book.note.sent.insert(to.clone(), how);
             }
             book.note.put_moved(path.to_vec(), to);
         }
     }
     book.save()?;
-    Ok(PrivateHold { _book: Some(book) })
+    Ok(PrivateHold {
+        _book: Some(Box::new(book)),
+    })
 }
 
 /// Judges the new files of `dir` on commit `head` right after a landing put that there, so that what
@@ -1076,25 +1105,46 @@ impl Notebook {
     ) -> Result<(), SyncError> {
         for path in new {
             if self.note.answer(path).is_some() {
-                self.note.send(path);
+                self.note.send(path, Sent::Alone);
             }
         }
         for path in agreed {
-            self.note.send(path);
+            self.note.send(path, Sent::Yes);
         }
         self.save()
     }
 
-    /// Ends the marks of the files that the team has by now.
+    /// Ends the marks of the files that the team has by now, and the questions that a yes to them has
+    /// answered. A file made before that was in no yes, so it is still asked about, by itself.
     pub(crate) fn landed(&mut self, binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
         if self.note.sent.is_empty() {
             return Ok(());
         }
-        let (team, moved) = (team_files(binding, opts)?, &self.note.moved);
-        self.note.sent.retain(|path| {
-            let is_there = moved.get(path).is_some_and(|m| team.contains(&m.from));
-            !team.contains(path) && !is_there
+        let (team, mut there) = (team_files(binding, opts)?, self.note.sent.clone());
+        there.retain(|path, _| {
+            let moved = self.note.moved.get(path);
+            team.contains(path) || moved.is_some_and(|m| team.contains(&m.from))
         });
+        let dir = binding.dir.as_path();
+        let ends = there.values().any(|how| *how == Sent::Yes);
+        let asked = if ends {
+            self.note.those_of(&sendable(dir, opts)?, Answer::Open)
+        } else {
+            Vec::new()
+        };
+        for (path, how) in &there {
+            self.note.sent.remove(path);
+            if *how == Sent::Yes {
+                self.note.end_question(path);
+            }
+        }
+        if ends {
+            // What another rule still hides there gets entries of its own.
+            self.look(dir, opts)?;
+        }
+        for path in &asked {
+            self.note.add(path);
+        }
         self.save()
     }
 
@@ -1110,7 +1160,7 @@ impl Notebook {
         if !self.note.sent.is_empty() {
             // One that left the save again is no longer on its way.
             let saved = files_of(dir, &head, opts)?;
-            self.note.sent.retain(|path| saved.contains(path));
+            self.note.sent.retain(|path, _| saved.contains(path));
         }
         for path in held {
             self.note.add(path);
@@ -1158,7 +1208,10 @@ mod tests {
             Note::default(),
             note(Some("12ab"), &[]),
             Note {
-                sent: BTreeSet::from([b"q/a".to_vec()]),
+                sent: BTreeMap::from([
+                    (b"q/a".to_vec(), Sent::Yes),
+                    (b"q/b".to_vec(), Sent::Alone),
+                ]),
                 ..note(None, &[(b"q/", Open)])
             },
             note(
