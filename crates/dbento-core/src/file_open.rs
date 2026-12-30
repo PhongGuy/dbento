@@ -212,7 +212,7 @@ fn probe_duckdb(path: &Path) -> Result<(), FileOpenError> {
     use crate::session::ConnectError;
     // The registry's own message is kept bare; any other failure reads as it displays.
     crate::duckdb::probe_read_write(path).map_err(|e| {
-        if let ConnectError::Open { message } = e {
+        if let ConnectError::Open { message, .. } = e {
             FileOpenError::Open { message }
         } else if let ConnectError::NotFound { path } = e {
             FileOpenError::NotFound { path }

@@ -8,6 +8,7 @@ use super::{IdentityAgent, SshEnv};
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
+use crate::session::withheld::login_shown;
 use crate::workspace::{ConnectionConfig, SshAuth};
 use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
@@ -109,9 +110,7 @@ pub(crate) async fn authenticate<H: Handler>(
     {
         return Ok(());
     }
-    Err(ConnectError::SshAuth {
-        message: tries.failure(login, conn),
-    })
+    Err(tries.failure(login, conn))
 }
 
 /// The sign-in attempts so far: each step's outcome, which secret would help, and the
@@ -620,10 +619,12 @@ impl<'h, H: Handler> Tries<'h, H> {
         mode: KbdMode,
     ) -> Result<bool, ConnectError> {
         let who = login.login();
+        // The person is told where the question comes from, never what a flagged field holds.
+        let shown = login_shown(conn, &who);
         let own_budget = Budget::default();
         let round = Round {
             connection: conn.name(),
-            login: &who,
+            login: &shown,
             hop: login.hop,
             mode,
             stored: login.password,
@@ -744,9 +745,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             }
         };
         self.steps.push(step.to_owned());
-        ConnectError::SshAuth {
-            message: self.failure(login, conn),
-        }
+        self.failure(login, conn)
     }
 
     /// Whether a partial success has left a server that no longer takes keys, so offering
@@ -786,10 +785,16 @@ impl<'h, H: Handler> Tries<'h, H> {
         self.rsa_hash.flatten()
     }
 
-    /// The failure text: the login and its place on the route, every step, the hint and the
-    /// server's methods. A jump host's hint points at its agent, its keys and its own
+    /// The failed sign-in. Its text names the login and its place on the route, every step, the
+    /// hint and the server's methods. A jump host's hint points at its agent, its keys and its own
     /// `--jump` slots, never at the target's secrets.
-    fn failure(&self, login: &Login<'_>, conn: &ConnectionConfig) -> String {
+    fn failure(&self, login: &Login<'_>, conn: &ConnectionConfig) -> ConnectError {
+        let missing = missing_secrets(
+            login.hop,
+            self.want_password,
+            self.want_passphrase,
+            self.remaining.as_ref(),
+        );
         let place = login
             .hop
             .map(|(n, m)| format!(" (jump host {n} of {m})"))
@@ -799,33 +804,24 @@ impl<'h, H: Handler> Tries<'h, H> {
             login.login(),
             self.steps.join("; ")
         );
-        if let Some((n, _)) = login.hop {
+        if login.hop.is_some() {
             text.push_str(&format!(
                 ". Jump hosts sign in with ssh-agent, their own IdentityFile or their own stored password; add the key to ssh-agent or set IdentityFile for `{}` in ~/.ssh/config",
                 login.alias
             ));
-            text.push_str(&hop_hint(
-                n,
-                conn.secret_owner(),
-                self.want_password,
-                self.want_passphrase,
-                self.remaining.as_ref(),
-            ));
-        } else {
-            let owner = conn.secret_owner();
-            for (wanted, flag) in [
-                (self.want_password, "--ssh-password"),
-                (self.want_passphrase, "--ssh-key-passphrase"),
-            ] {
-                if wanted {
-                    text.push_str(&format!(". Set it with `dbento secret set {owner} {flag}`"));
-                }
-            }
+        }
+        for flag in &missing {
+            text.push_str(". ");
+            text.push_str(&set_with(conn.secret_owner(), login.hop, flag));
         }
         if let Some(set) = &self.remaining {
             text.push_str(&format!(". The server accepts {}", methods(set)));
         }
-        text
+        ConnectError::SshAuth {
+            message: text,
+            hop: login.hop,
+            missing,
+        }
     }
 }
 
@@ -1002,15 +998,14 @@ fn accepts(remaining: Option<&MethodSet>, kind: MethodKind) -> bool {
     remaining.is_none_or(|set| set.contains(&kind))
 }
 
-/// A hop's "Set it with" sentences, password first; a flag only when its secret is wanted
-/// and the server may take its method. Empty when none applies.
-fn hop_hint(
-    n: usize,
-    owner: &str,
+/// The `dbento secret set` flags of the wanted secrets, password first. A jump host's counts only
+/// while the server may take its method.
+fn missing_secrets(
+    hop: Option<(usize, usize)>,
     want_password: bool,
     want_passphrase: bool,
     remaining: Option<&MethodSet>,
-) -> String {
+) -> Vec<&'static str> {
     [
         (want_password, MethodKind::Password, "--ssh-password"),
         (
@@ -1020,9 +1015,35 @@ fn hop_hint(
         ),
     ]
     .into_iter()
-    .filter(|&(wanted, kind, _)| wanted && accepts(remaining, kind))
-    .map(|(_, _, flag)| format!(". Set it with `dbento secret set {flag} --jump {n} {owner}`"))
+    .filter(|&(wanted, kind, _)| wanted && (hop.is_none() || accepts(remaining, kind)))
+    .map(|(_, _, flag)| flag)
     .collect()
+}
+
+/// How to store the secret `flag` names for a sign-in of `owner`, after a text that named it.
+fn set_with(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+    format!("Set it with {}", set_command(owner, hop, flag))
+}
+
+/// [`set_with`] for a text that did not name the secret.
+pub(crate) fn how_to_store(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+    let secret = if flag == "--ssh-password" {
+        "SSH password"
+    } else {
+        "SSH key passphrase"
+    };
+    format!(
+        "To store the {secret}, run {}",
+        set_command(owner, hop, flag)
+    )
+}
+
+/// A jump host's secret has a slot of its own.
+fn set_command(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+    match hop {
+        Some((n, _)) => format!("`dbento secret set {flag} --jump {n} {owner}`"),
+        None => format!("`dbento secret set {owner} {flag}`"),
+    }
 }
 
 /// The passphrases to try on a key, in order: the hop's own, then the shared one; `[None]`
@@ -1134,6 +1155,22 @@ mod tests {
         assert!(accepts(None, MethodKind::Password));
         assert!(!accepts(Some(&key_only), MethodKind::Password));
         assert!(accepts(Some(&key_only), MethodKind::PublicKey));
+    }
+
+    /// What the failure of hop `n` says to set.
+    fn hop_hint(
+        n: usize,
+        owner: &str,
+        want_password: bool,
+        want_passphrase: bool,
+        remaining: Option<&MethodSet>,
+    ) -> String {
+        let hop = Some((n, n));
+        missing_secrets(hop, want_password, want_passphrase, remaining)
+            .into_iter()
+            .map(|flag| set_with(owner, hop, flag))
+            .collect::<Vec<_>>()
+            .join(". ")
     }
 
     #[test]

@@ -23,8 +23,8 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, 
 use crate::objects::RelationObjects;
 use crate::reached::AwsWho;
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, Driver, ExecuteError,
+    ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
 };
 use crate::ssh::Dialer;
 use crate::value::ColumnInfo;
@@ -104,6 +104,7 @@ impl DynamoSession {
                         "{target}: the endpoint did not answer within {} s",
                         PING_BOUND.as_secs()
                     ),
+                    cause: ConnectReason::TimedOut { after: PING_BOUND },
                 });
             }
             Ok(Err(e)) => {

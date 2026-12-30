@@ -28,7 +28,7 @@ async fn a_rejected_key_refuses_the_connect_with_a_hint() {
         "The request signature we calculated does not match",
     ))]);
     match session(&r, None).await {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(message.contains("access_key_id"), "{message}");
         }
         other => panic!("{:?}", other.map(|_| ())),

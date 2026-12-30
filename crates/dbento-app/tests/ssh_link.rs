@@ -10,9 +10,9 @@ use dbento_app::ssh::{
 use dbento_app::ssh::{SshFollow, TypedHop, apply_follow, jump_logins, ssh_follow};
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
 use dbento_core::{
-    ConnectError, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError, SecretKey,
-    SecretStore, SessionOptions, SshEnv, SshHome, SshLinks, SshSecrets, StatePaths, Workspace,
-    ssh_password_env_var,
+    ConnectError, ConnectReason, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError,
+    SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshLinks, SshSecrets, StatePaths,
+    Workspace, ssh_password_env_var,
 };
 use std::path::{Path, PathBuf};
 
@@ -200,6 +200,25 @@ fn a_changed_key_in_dbentos_file_points_at_forget() {
 }
 
 #[test]
+fn a_changed_key_of_a_withheld_host_points_at_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = ConnectError::SshHostKeyChanged {
+        host: "(withheld)".into(),
+        port: 22,
+        fingerprint: "SHA256:k".into(),
+        file: "/home/u/.ssh/known_hosts".into(),
+        line: 4,
+        problem: HostKeyProblem::Changed,
+    };
+    assert_eq!(
+        ssh_hint("tun", &e, &ctx(dir.path())).as_deref(),
+        Some(
+            "The SSH server's host key changed. If it was rotated on purpose, fix or delete line 4 of /home/u/.ssh/known_hosts, then connect again."
+        )
+    );
+}
+
+#[test]
 fn a_changed_key_in_another_file_points_at_ssh_keygen() {
     let dir = tempfile::tempdir().unwrap();
     let e = changed(
@@ -246,9 +265,12 @@ fn connect_auth_and_tunnel_failures_have_their_fixes() {
     let connect = ConnectError::SshConnect {
         address: "127.0.0.1:9".into(),
         message: "refused".into(),
+        cause: ConnectReason::Other,
     };
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     let tunnel = ConnectError::SshTunnel {
         message: "forwarding off".into(),
@@ -287,6 +309,8 @@ fn an_unknown_key_becomes_a_prompt_with_its_fingerprint() {
     assert_eq!(p.key, key, "the key trusting stores");
     let other = ConnectError::SshAuth {
         message: "no".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert!(
         unknown_key("tun", &other).is_none(),
@@ -339,6 +363,8 @@ fn a_message_without_its_own_fix_line_carries_the_ssh_fix() {
     let c = ctx(dir.path());
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         connect_message("tun", &auth, &c),
@@ -420,9 +446,12 @@ fn every_ssh_variant_is_an_ssh_failure() {
         ConnectError::SshConnect {
             address: "jump:22".into(),
             message: "refused".into(),
+            cause: ConnectReason::Other,
         },
         ConnectError::SshAuth {
             message: "no method left".into(),
+            hop: None,
+            missing: Vec::new(),
         },
         ConnectError::SshUnsupported {
             message: "Match".into(),
@@ -453,6 +482,8 @@ fn an_ssh_failure_text_drops_the_database_secret_hint() {
     let c = ctx(dir.path());
     let auth = ConnectError::SshAuth {
         message: "no method left".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         failure_text("tun", &auth, Some("set DBENTO_SECRET_TUN"), &c),
@@ -713,6 +744,8 @@ fn a_hop_prompt_carries_its_route_and_a_hop_sign_in_hint_names_no_secret() {
         message:
             "could not sign in as ops@bastion:22 (jump host 1 of 1); tried agent: none reachable"
                 .into(),
+        hop: Some((1, 1)),
+        missing: Vec::new(),
     };
     let hint = ssh_hint("tun", &hop, &ctx).unwrap();
     assert_eq!(
@@ -734,6 +767,8 @@ fn a_hop_prompt_carries_its_route_and_a_hop_sign_in_hint_names_no_secret() {
     );
     let direct = ConnectError::SshAuth {
         message: "could not sign in as ops@db:22; tried password: rejected".into(),
+        hop: None,
+        missing: Vec::new(),
     };
     assert_eq!(
         ssh_hint("tun", &direct, &ctx).as_deref(),

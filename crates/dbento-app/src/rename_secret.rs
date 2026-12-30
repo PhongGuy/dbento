@@ -5,10 +5,12 @@
 
 use std::path::Path;
 
+use std::borrow::Cow;
+
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
     Workspace, adopt_secret, ai_password_env_var, ai_password_move, bind_key_from_disk,
-    key_passphrase_env_var, proxy_password_env_var, proxy_password_move, resolve_ssh,
+    key_passphrase_env_var, login_shown, proxy_password_env_var, proxy_password_move, resolve_ssh,
     secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
@@ -204,6 +206,12 @@ fn ssh_jump_keys(
 /// The SSH password pair and the staying old entry, as `RenameKeys` holds them.
 type SshPasswordKeys = (Option<(SecretKey, SecretKey)>, Option<(SecretKey, String)>);
 
+/// `login` of connection `name` as its workspace may show it.
+fn login_in<'a>(ws: &Workspace, name: &str, login: &'a str) -> Cow<'a, str> {
+    ws.declared(name)
+        .map_or(Cow::Borrowed(login), |conn| login_shown(conn, login))
+}
+
 /// The SSH password is pinned to its login, so it pairs only when both sides resolve to the
 /// same one; an old login that resolves but has no match on the new side stays, with the reason.
 fn ssh_password_keys(
@@ -232,7 +240,11 @@ fn ssh_password_keys(
             None,
             Some((
                 from,
-                format!("the SSH login changed from {from_login} to {to_login}"),
+                format!(
+                    "the SSH login changed from {} to {}",
+                    login_in(old, &r.from, &from_login),
+                    login_in(new, &r.to, &to_login)
+                ),
             )),
         ),
         Some(Err(e)) => (None, Some((from, e.to_string()))),

@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use dbento_core::{
-    AuthLevel, Color, ConnectionSpec, ConnectionUrlError, Databases, Engine, FieldKind, Folder,
-    FolderPath, FormField, PasteInto, ProxyKind, Secret, SecretSource, TlsMode, UrlConnection,
-    UrlNote, inherited_color, proxy_engine, read_pasted_connection, secret_env_var,
+    AuthLevel, Color, ConnectionConfig, ConnectionSpec, ConnectionUrlError, Databases, Engine,
+    FieldKind, Folder, FolderPath, FormField, PasteInto, ProxyKind, Secret, SecretSource, TlsMode,
+    UrlConnection, UrlNote, inherited_color, proxy_engine, read_pasted_connection, secret_env_var,
     valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -3456,6 +3456,19 @@ fn descriptor_fields(engine: Engine) -> Vec<FormField> {
         .into_iter()
         .flat_map(|s| s.fields)
         .collect()
+}
+
+/// Whether the form that Edit opens on `conn` has an input for `key`, spelled as in `dbento.toml`.
+pub(crate) fn form_shows(conn: &ConnectionConfig, key: &str) -> bool {
+    match key {
+        "folder" => true,
+        // `identity_file` loads only with an auth whose rows include it.
+        "ssh.host" | "ssh.user" | "ssh.identity_file" => takes_ssh(conn.engine()),
+        "proxy.host" => conn.proxy().is_some(),
+        _ => descriptor_fields(conn.engine())
+            .iter()
+            .any(|f| f.key == key),
+    }
 }
 
 // How `field` reads a connection: a file's name may hold what no server's name does.

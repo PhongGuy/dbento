@@ -339,8 +339,14 @@ fn pin_uses_list_hops_outermost_first_between_ssh_and_proxy() {
             "DBENTO_PROXY_PASSWORD_R",
         ]
     );
-    assert_eq!(uses[2].target, dbento_core::EnvTarget::jump(&r.jumps[0]));
-    assert_eq!(uses[3].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+    assert_eq!(
+        uses[2].target,
+        dbento_core::EnvTarget::jump(conn, &r.jumps[0])
+    );
+    assert_eq!(
+        uses[3].target,
+        dbento_core::EnvTarget::jump(conn, &r.jumps[2])
+    );
     let unresolved = pinned_env_uses(conn, None, &env);
     let names: Vec<&str> = unresolved.iter().map(|u| u.variable.as_str()).collect();
     assert_eq!(names, ["DBENTO_SECRET_R", "DBENTO_PROXY_PASSWORD_R"]);
@@ -404,8 +410,14 @@ fn every_use_whose_record_lacks_its_target_is_refused_in_pin_order() {
             "DBENTO_SSH_JUMP_PASSWORD_BASTION",
         ]
     );
-    assert_eq!(refused[2].target, dbento_core::EnvTarget::jump(&r.jumps[0]));
-    assert_eq!(refused[3].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+    assert_eq!(
+        refused[2].target,
+        dbento_core::EnvTarget::jump(conn, &r.jumps[0])
+    );
+    assert_eq!(
+        refused[3].target,
+        dbento_core::EnvTarget::jump(conn, &r.jumps[2])
+    );
     assert!(!format!("{refused:?}").contains("routed-Secret-7"));
 }
 
@@ -416,13 +428,16 @@ fn a_hop_already_trusted_is_not_refused_but_its_twin_alias_is() {
     let home = tempfile::tempdir().unwrap();
     let r = resolve_ssh(conn, Path::new("/w"), &SshHome::new(home.path(), "tester")).unwrap();
     let rec = MemoryEnvTargets::new();
-    let first = dbento_core::EnvTarget::jump(&r.jumps[0]);
+    let first = dbento_core::EnvTarget::jump(conn, &r.jumps[0]);
     rec.add("DBENTO_SSH_JUMP_PASSWORD_BASTION", &first.digest())
         .unwrap();
     let env = |v: &str| (v == "DBENTO_SSH_JUMP_PASSWORD_BASTION").then(|| "x".to_owned());
     let refused = refused_env_uses(conn, Some(&r), &env, &rec).unwrap();
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+    assert_eq!(
+        refused[0].target,
+        dbento_core::EnvTarget::jump(conn, &r.jumps[2])
+    );
 }
 
 #[test]
