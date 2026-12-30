@@ -376,6 +376,7 @@ impl ResultsPane {
         if self.open_filter_column(cx) != Some(col) {
             self.apply_open_field(cx);
         }
+        self.left_to = None;
         self.set_filter_open(Some(col), cx);
         self.filter_field.update(cx, |s, cx| {
             s.set_placeholder(hint, window, cx);
@@ -515,6 +516,27 @@ impl ResultsPane {
         if focused && !self.model.read(cx).pane_closed() {
             self.table.read(cx).focus_handle(cx).focus(window, cx);
         }
+    }
+
+    /// Down in a field: closes it and marks a cell of its column in the first row in view, so the
+    /// grid's keys have a place to start from.
+    pub(super) fn leave_to_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_filter_column(cx);
+        self.close_filter_field(window, cx);
+        let row = self.table.read(cx).visible_range().rows().start;
+        if let Some(col) = open.and_then(|data| self.table_col(data + 1, cx)) {
+            self.mark_left(row, col, cx);
+        }
+    }
+
+    /// Marks the cell of table column `col` in `row`, or in the last row before it.
+    pub(super) fn mark_left(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
+        self.left_to = self.table.update(cx, |t, cx| {
+            let row = row.min(t.delegate().rows_count(cx).checked_sub(1)?);
+            t.set_selected_cell(row, col, cx);
+            t.scroll_to_row(row, cx);
+            Some((row, col))
+        });
     }
 
     fn set_filter_open(&mut self, col: Option<usize>, cx: &mut Context<Self>) {

@@ -1091,6 +1091,8 @@ pub struct ResultsPane {
     field_return: Option<column_filter::FieldReturn>,
     /// The field whose Enter was refused over loaded rows.
     refused_field: Option<column_filter::RefusedField>,
+    /// The cell, row and table column, that Down in a field marked; None once a field opens.
+    left_to: Option<(usize, usize)>,
     /// Whether the shown result's fields asked the database at the last sync.
     built_browses: bool,
     /// Takes the keys while neither the grid nor the WHERE bar can.
@@ -1291,6 +1293,7 @@ impl ResultsPane {
             filter_field,
             field_return: None,
             refused_field: None,
+            left_to: None,
             built_browses: false,
             keys: cx.focus_handle(),
             cell_editor,
@@ -3211,6 +3214,9 @@ impl ResultsPane {
         let mark = key.and_then(|(_, ix, ..)| filter_mark(self.model.read(cx), ix));
         let refiltered = std::mem::replace(&mut self.built_mark, mark) != mark && !switched;
         if refiltered {
+            let marked = self.table.read(cx).selection();
+            let left_to = self.left_to.take();
+            let left_to = left_to.filter(|&(row, col)| marked == TableSelection::Cell(row, col));
             self.close_grid_menu(window, cx);
             self.drop_editor(window, cx);
             self.drop_record_edit(window, cx);
@@ -3220,6 +3226,10 @@ impl ResultsPane {
                 t.delegate_mut().editing = None;
                 t.clear_selection(cx);
             });
+            // The text Down applied shows other rows, so its cell is marked again from the top.
+            if let Some((_, col)) = left_to {
+                self.mark_left(0, col, cx);
+            }
             let y = f32::from(self.scroll_handle.offset().y);
             self.model.update(cx, |m, _| m.hold_auto_load(y));
         }
@@ -5133,7 +5143,7 @@ impl Render for ResultsPane {
                 this.revert_filter(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FilterToGrid, window, cx| {
-                this.close_filter_field(window, cx);
+                this.leave_to_grid(window, cx);
             }))
             .on_action(|_: &FilterStay, _, _| {})
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {

@@ -93,6 +93,9 @@ fn tab_escape_and_down(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(open_field(cx, &o), None);
     assert!(grid_focused(cx, &o));
+    assert_eq!(selection(cx, &o), TableSelection::Cell(0, 1), "its column");
+    cx.simulate_keystrokes(o.win, "down");
+    assert_eq!(selection(cx, &o), TableSelection::Cell(1, 1));
     assert_eq!(
         label_of(cx, o.win, (FIELD, 0usize)).as_deref(),
         Some("Filter id: <=25, not applied yet")

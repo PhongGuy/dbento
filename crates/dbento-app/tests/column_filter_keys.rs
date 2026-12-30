@@ -1,7 +1,7 @@
 //! Keys in the filter row over loaded rows: they filter at once, without waiting for a rest.
 use crate::support::filter::{FIELD, editing, grid_focused, open_field, pane, selection, typed};
 use crate::support::loaded_filter::{queried, rest, shown};
-use crate::support::{click_id, label_of, opened, present};
+use crate::support::{MANY, click_id, label_of, opened, present, resize};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::table::TableSelection;
 
@@ -61,6 +61,54 @@ fn enter_tab_escape_and_down(cx: &mut TestAppContext) {
     assert!(grid_focused(cx, &o));
     rest(cx);
     assert_eq!(shown(cx, &o), 1);
+}
+
+#[gpui_kit::test]
+fn down_marks_a_cell_in_the_fields_column(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let down = |cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(o.win, "down");
+        cx.run_until_parked();
+        selection(cx, &o)
+    };
+    click_id(cx, o.win, (FIELD, 1usize));
+    assert_eq!(down(cx), TableSelection::Cell(0, 2));
+    assert_eq!(down(cx), TableSelection::Cell(1, 2), "the grid's own Down");
+    // Down applies the text, and the rows it finds have the mark as well.
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "bob");
+    assert_eq!(down(cx), TableSelection::Cell(0, 2));
+    assert_eq!(shown(cx, &o), 1);
+    // Back in the field, the mark goes with the rows it was on.
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_keystrokes(o.win, "secondary-a delete");
+    rest(cx);
+    assert_eq!(
+        (shown(cx, &o), selection(cx, &o)),
+        (3, TableSelection::None)
+    );
+    // No row, no cell.
+    cx.simulate_input(o.win, "nowhere");
+    assert_eq!(down(cx), TableSelection::None);
+}
+
+#[gpui_kit::test]
+fn down_marks_a_row_in_view(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, &MANY.replace("5000", "500"));
+    o.idle(cx);
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    table.update(cx, |t, cx| t.scroll_to_row(300, cx));
+    resize(cx, &o, 1_280.);
+    let seen =
+        |cx: &mut TestAppContext| table.read_with(cx, |t, _| t.visible_range().rows().clone());
+    assert!(seen(cx).start > 0, "scrolled");
+    click_id(cx, o.win, (FIELD, 0usize));
+    cx.simulate_keystrokes(o.win, "down");
+    let TableSelection::Cell(row, 1) = selection(cx, &o) else {
+        panic!("{:?}", selection(cx, &o));
+    };
+    assert!(seen(cx).contains(&row), "row {row} of {:?}", seen(cx));
 }
 
 #[gpui_kit::test]

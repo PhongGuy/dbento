@@ -1192,9 +1192,9 @@ impl ResultsDelegate {
             return base.child(layer).into_any_element();
         };
         let blank = text.trim().is_empty();
-        // The open field is still being typed in; a mistake has words of its own.
-        let pending =
-            error.is_none() && filter.open != Some(data) && m.field_pending(self.stmt, data);
+        let live = self.is_live(data, window, cx);
+        // The focused field is still being typed in; a mistake has words of its own.
+        let pending = error.is_none() && !live && m.field_pending(self.stmt, data);
         let applied = m.loaded_applied(self.stmt, data);
         let loaded = !m.asks_database(self.stmt);
         let label = field_label(info.name(), loaded, text, error, pending, applied);
@@ -1207,7 +1207,6 @@ impl ResultsDelegate {
             Some(_) => theme.danger,
         };
         let numeric = numeric_column(info);
-        let live = self.is_live(data, window, cx);
         let opener = Rc::clone(&filter.opener);
         let menu_opener = Rc::clone(&filter.opener);
         let menu_target = Rc::clone(&self.menu_target);
