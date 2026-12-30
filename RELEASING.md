@@ -4,7 +4,7 @@
 
 A release is a `v<version>` tag. Pushing it runs `.github/workflows/release.yml`, which checks that the tag matches the workspace version, builds the five targets (Linux x86_64 and arm64, Windows x64, macOS Apple silicon and Intel), adds a copy of every package and archive under a name without the version (such as `Dbento_aarch64.dmg`, which the README links through `/releases/latest/download/`), writes one `SHA256SUMS` over every package and archive, writes the update manifest `latest.json`, signs it, attests every file and drafts a GitHub release. A secret-free `notes` job writes the draft body and `notes.json`, the in-app release notes of the last 20 releases built from the published bodies; `notes.json` is uploaded with the release, listed in `SHA256SUMS`, attested, and named by the signed manifest. The draft's notes come from `packaging/release-notes.md`, with the version filled in and a What's Changed section taken from GitHub's generated notes since the previous tag, which group the merged pull requests by label through `.github/release.yml`; `scripts/release-notes.sh v<version>` prints the same notes locally with an authenticated `gh`. A human reviews the draft and publishes it. Nothing is published automatically.
 
-The macOS and Windows legs of the workflow have not yet run on real runners. Their artifact names, ad-hoc signing and runner tools are taken from the scripts and are unconfirmed until the first rehearsal below has passed.
+All five targets, macOS and Windows included, have built on GitHub's runners for every release since 0.1.0. The workflow builds and packages the macOS and Windows files but does not start the apps in them.
 
 ## Who acts
 
@@ -85,11 +85,11 @@ gh run watch <id> --exit-status
 
 The `release-<version>` artifact of the run holds every file plus `SHA256SUMS`. Download it with `gh run download <id> -n release-<version>` and run `sha256sum -c SHA256SUMS` there.
 
-The platform tokens are `linux`, `windows`, `macos-arm64` and `macos-intel`. The default leaves out `macos-intel`, because every macOS minute bills 10x; add it when the Intel leg needs checking. A real release must build all four tokens, and the guard refuses a subset unless `dry_run` is set.
+The platform tokens are `linux`, `windows`, `macos-arm64` and `macos-intel`. The default leaves out `macos-intel`, the slowest build by far; add it when the Intel leg needs checking. A real release must build all four tokens, and the guard refuses a subset unless `dry_run` is set.
 
 ## Tagging
 
-1. Set `[workspace.package] version` in `Cargo.toml` and commit.
+1. Set `[workspace.package] version` in `Cargo.toml` and the same version in `crates/dbento-core/tests/smoke.rs`, let `cargo metadata` update both lock files (the root one and `tools/dbento-pilot/Cargo.lock`), and commit.
 2. Once that commit is on `master`, wait for its CI run to pass. The version bump starts one; if the commit you tag changed no manifest, start it with `gh workflow run ci.yml --ref master`. The Windows job is the only place that compiles and tests the updater's Windows code (the NSIS hand-off and the CLI's self-replace), so a green run on that commit is the whole check.
 
    ```sh
@@ -143,14 +143,20 @@ The guard fails on a tag that does not match the workspace version, before any b
 
 On macOS, move `Dbento.app` to `/Applications` before the first launch, then run `xattr -dr com.apple.quarantine /Applications/Dbento.app`. Launching from the download folder runs the app from a temporary translocated path, and the MCP connect command the app shows would name that path; from `/Applications` it names a stable one.
 
-The AppImage cannot put its inner `dbento` on `PATH`, so AppImage users also take the CLI archive for their architecture to get `dbento`. The `.deb` installs `dbento` next to the app. The `.dmg` and the Windows installer are built to bundle it too; the first rehearsal is what confirms it.
+The AppImage cannot put its inner `dbento` on `PATH`, so AppImage users also take the CLI archive for their architecture to get `dbento`. The `.deb` installs `dbento` next to the app. The `.dmg` and the Windows installer bundle it too.
 
 ## Actions minutes
 
-Each job is billed in whole minutes; Windows bills 2x and macOS 10x. No release run has been measured yet, so every figure below is ASSUMED until the first rehearsal records real ones:
+The repository is public, so GitHub's standard runners are free and a run costs only time. The build jobs run side by side, and in the releases 0.6.0 to 0.9.0 they took:
 
-- ASSUMED: a CI run on `master` is about 20 to 30 billed minutes.
-- ASSUMED: a full release is about 560: Linux about 60, Windows 30 x 2, macOS 2 x 22 x 10.
-- ASSUMED: the default `linux,windows,macos-arm64` rehearsal is about 340.
+| Build | Minutes |
+| --- | --- |
+| Linux x86_64 | 33 to 39 |
+| Linux arm64 | 20 to 30 |
+| Windows x64 | 35 to 38 |
+| macOS Apple silicon | 35 to 39 |
+| macOS Intel | 68 to 86 |
 
-Every job's `timeout-minutes` caps what a hung run can cost: `guard` 5, `build` 150, `notes` 10, `checksums` 45, `attest` 15, `draft` 30, and the CI `gate` and `pilot` 120 each. Release jobs restore no cache, so every build compiles from scratch.
+The macOS Intel build decides how long a release takes. After it, `checksums` takes about a minute, and the run then waits for the approval.
+
+Every job's `timeout-minutes` caps how long a hung run can last: `guard` 5, `build` 150, `notes` 10, `checksums` 45, `attest` 15, `draft` 30, and the CI `gate` and `pilot` 120 each. Release jobs restore no cache, so every build compiles from scratch.

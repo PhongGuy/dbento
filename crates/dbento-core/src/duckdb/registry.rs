@@ -110,9 +110,9 @@ fn open_by(
             path: path.to_owned(),
         });
     }
-    let key = path.canonicalize().map_err(|e| ConnectError::Open {
-        message: format!("{}: {e}", path.display()),
-    })?;
+    let key = path
+        .canonicalize()
+        .map_err(|e| ConnectError::open(format!("{}: {e}", path.display())))?;
     // One lock across lookup and open: two sessions racing on a new file get one instance.
     let mut open = open_files();
     let before = live_id(&key);
@@ -197,9 +197,7 @@ fn config(mode: Mode) -> Result<Config, ConnectError> {
             .and_then(|c| c.enable_external_access(false))
             .and_then(|c| c.with("lock_configuration", "true")),
     };
-    cfg.map_err(|e| ConnectError::Open {
-        message: e.to_string(),
-    })
+    cfg.map_err(|e| ConnectError::open(e.to_string()))
 }
 
 /// DuckDB's home and extension directory, created if missing.
@@ -207,9 +205,8 @@ fn home_dir() -> Result<PathBuf, ConnectError> {
     let dir = dirs::cache_dir()
         .map(|d| d.join("dbento").join("duckdb"))
         .unwrap_or_else(|| std::env::temp_dir().join("dbento-duckdb"));
-    std::fs::create_dir_all(&dir).map_err(|e| ConnectError::Open {
-        message: format!("{}: {e}", dir.display()),
-    })?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| ConnectError::open(format!("{}: {e}", dir.display())))?;
     Ok(dir)
 }
 
@@ -236,18 +233,14 @@ fn second_name(path: &Path, first: &Path) -> ConnectError {
     } else {
         format!("`{name}` is the same file as `{first}`, which is already open here.")
     };
-    ConnectError::Open {
-        message: format!("{what} Use that connection, or close it first."),
-    }
+    ConnectError::open(format!("{what} Use that connection, or close it first."))
 }
 
 fn replaced(path: &Path) -> ConnectError {
     let name = file_name(path);
-    ConnectError::Open {
-        message: format!(
-            "`{name}` was replaced by another file while it was open here. Disconnect it, then open it again."
-        ),
-    }
+    ConnectError::open(format!(
+        "`{name}` was replaced by another file while it was open here. Disconnect it, then open it again."
+    ))
 }
 
 fn conflict(path: &Path, held: Mode) -> ConnectError {
@@ -264,13 +257,13 @@ fn conflict(path: &Path, held: Mode) -> ConnectError {
             )
         }
     };
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 fn open_error(path: &Path, e: &::duckdb::Error) -> ConnectError {
     let text = e.to_string();
     let message = lock_message(path, &text).unwrap_or(text);
-    ConnectError::Open { message }
+    ConnectError::open(message)
 }
 
 /// DuckDB's cross-process lock texts as Dbento's message; None for any other text.

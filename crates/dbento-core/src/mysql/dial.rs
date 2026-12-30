@@ -142,7 +142,7 @@ impl MyDial {
             Via::Proxy { route, host, port } => {
                 let tcp = route.connect(host, *port).await.map_err(Dialed::Route)?;
                 tcp.set_nodelay(true).ok();
-                let wrap: Wrap = |message| ConnectError::Open { message };
+                let wrap: Wrap = |message| ConnectError::open(message);
                 (DbStream::Tcp(tcp), host, wrap)
             }
         };

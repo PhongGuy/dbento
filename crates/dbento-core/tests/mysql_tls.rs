@@ -140,7 +140,7 @@ async fn tls_on(flavor: MyFlavor) {
         );
     }
     match connect(&ws, conn("nocert"), None, with_ca(conn("nocert"))).await {
-        Err(ConnectError::Open { message }) => assert!(message.contains("1045"), "{message}"),
+        Err(ConnectError::Open { message, .. }) => assert!(message.contains("1045"), "{message}"),
         other => panic!("{flavor:?}: {:?}", other.err()),
     }
     assert!(

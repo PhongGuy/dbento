@@ -170,7 +170,9 @@ async fn proxy_failures_in_front_of_ssh_stay_proxy_errors() {
         .port();
     let t = via_proxy(None, BASTION, 22, "http", dead, "");
     match open(&t, "pw", true).await {
-        Err(ConnectError::ProxyConnect { address, message }) => {
+        Err(ConnectError::ProxyConnect {
+            address, message, ..
+        }) => {
             assert_eq!(address, format!("127.0.0.1:{dead}"));
             assert!(
                 message.starts_with(&format!("while dialling the SSH server {BASTION}:22: ")),

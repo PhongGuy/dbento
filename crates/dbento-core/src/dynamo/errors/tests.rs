@@ -11,7 +11,7 @@ use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
 use crate::dynamo::statement::Kind;
-use crate::session::{ConnectError, ExecuteError, WriteFate};
+use crate::session::{ConnectError, ConnectReason, ExecuteError, WriteFate};
 
 fn insert() -> StatementRequest<'static> {
     StatementRequest {
@@ -257,7 +257,7 @@ async fn an_auth_failure_names_its_code_and_never_the_secret() {
         )])
         .await
         {
-            Some(ConnectError::Open { message }) => {
+            Some(ConnectError::Open { message, .. }) => {
                 assert!(
                     message.contains(code) && message.contains(TARGET),
                     "{message}"
@@ -273,6 +273,16 @@ async fn an_auth_failure_names_its_code_and_never_the_secret() {
 }
 
 #[tokio::test]
+async fn each_code_names_its_cause() {
+    let auth = AUTH.map(|code| (code, ConnectReason::LoginRefused));
+    let other = [("ValidationException", ConnectReason::Other)];
+    for (code, cause) in auth.into_iter().chain(other) {
+        let e = ping(vec![Reply::error(400, aws_error(code, "no"))]).await;
+        assert_eq!(e.map(|e| e.cause()), Some(cause), "{code}");
+    }
+}
+
+#[tokio::test]
 async fn access_denied_on_the_ping_is_no_connect_error() {
     let denied = Reply::error(400, aws_error("AccessDeniedException", "not authorized"));
     assert!(ping(vec![denied]).await.is_none());
@@ -282,14 +292,14 @@ async fn access_denied_on_the_ping_is_no_connect_error() {
 async fn an_html_reply_or_no_reply_names_the_endpoint() {
     let html = || Reply::error(500, "<html>boom</html>");
     match ping(vec![html(), html(), html()]).await {
-        Some(ConnectError::Open { message }) => assert!(
+        Some(ConnectError::Open { message, .. }) => assert!(
             message.contains(TARGET) && message.contains("HTTP 500"),
             "{message}"
         ),
         other => panic!("{other:?}"),
     }
     match ping(vec![]).await {
-        Some(ConnectError::Open { message }) => {
+        Some(ConnectError::Open { message, .. }) => {
             assert!(message.contains("cannot reach the endpoint"), "{message}")
         }
         other => panic!("{other:?}"),
@@ -301,7 +311,7 @@ fn a_failure_before_sending_is_other_and_not_unreachable() {
     let e: CallError<aws_sdk_dynamodb::operation::list_tables::ListTablesError> =
         SdkError::construction_failure("the request could not be built").into();
     match connect_error(e, TARGET, &auth_hint(STATIC_SOURCE)) {
-        Some(ConnectError::Open { message }) => {
+        Some(ConnectError::Open { message, .. }) => {
             assert!(
                 message.starts_with(TARGET) && message.contains("could not be built"),
                 "{message}"
@@ -321,7 +331,7 @@ async fn a_ping_that_times_out_in_dispatch_reports_the_timeout() {
         .await
         .expect_err("an error");
     match connect_error(e, TARGET, &auth_hint(STATIC_SOURCE)) {
-        Some(ConnectError::Open { message }) => assert!(
+        Some(ConnectError::Open { message, .. }) => assert!(
             message.contains(TARGET) && message.contains("timeout"),
             "{message}"
         ),
@@ -410,7 +420,7 @@ async fn an_auth_refusal_at_connect_names_the_credential_source() {
         TARGET,
         &crate::aws::identity::auth_hint("profile `dev`"),
     ) {
-        Some(ConnectError::Open { message }) => assert!(
+        Some(ConnectError::Open { message, .. }) => assert!(
             message.contains("check the credentials from profile `dev`")
                 && !message.contains("access_key_id"),
             "{message}"
