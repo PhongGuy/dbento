@@ -1,6 +1,8 @@
 //! The icon side bar: one table of entries, drawn as buttons that share one Tab stop. The shell
 //! tells it what is open and acts on the entry it says was used.
 
+pub mod card;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::scroll::ScrollbarAxis;
