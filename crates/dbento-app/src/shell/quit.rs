@@ -76,10 +76,16 @@ impl Shell {
     }
 
     /// Writes any state change no writer has reached yet, for a window about to close, which may
-    /// end the process before a background write lands.
-    pub(super) fn flush_saved(&self) {
+    /// end the process before a background write lands, or for one about to read the file.
+    /// Whether the file has them all.
+    pub(super) fn flush_saved(&self) -> bool {
         let state = Arc::clone(&self.state_file);
-        run_bounded(vec![Box::new(move || save_state(&state))], WRITE_LIMIT);
+        let (written, ended) = mpsc::channel();
+        let job: Job = Box::new(move || match state.write() {
+            Ok(()) => drop(written.send(())),
+            Err(e) => report(&format!("cannot save the app state: {e}")),
+        });
+        run_bounded(vec![job], WRITE_LIMIT) && ended.try_recv().is_ok()
     }
 
     fn texts(&self, cx: &App) -> Vec<TabText> {

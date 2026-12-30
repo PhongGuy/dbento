@@ -1,0 +1,446 @@
+//! Two Dbento windows on one workspace: a tab the other has open is not opened, listed or
+//! discarded here, and stays in the saved session. A claim the test holds is the other process.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::support::{click_id, label_of, present, services, start, wait_real};
+use dbento_app::app::{AppPaths, LeftOutTab, SavedState, TabState, WorkspaceSession};
+use dbento_app::drafts::claim::{Claim, DraftOwner};
+use dbento_app::drafts::{Draft, Drafts};
+use dbento_app::launch::Target;
+use dbento_app::palette::PaletteCommand;
+use dbento_app::persist::{load_json, save_json};
+use dbento_app::session_share::{
+    cannot_tell, in_use, keep_others, kept_changed, kept_in_use, listed_ids, only_mine, state_at,
+};
+use dbento_app::shell::Shell;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+
+const LITE: &str = "[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+const DISCARD: &str = "discard-left-tabs";
+
+fn tab(conn: &str, draft: &str) -> TabState {
+    TabState {
+        connection: conn.into(),
+        draft: draft.into(),
+        ..Default::default()
+    }
+}
+fn closed(conn: &str, draft: &str) -> LeftOutTab {
+    LeftOutTab {
+        tab: tab(conn, draft),
+        told: true,
+    }
+}
+fn session(tabs: Vec<TabState>, active: Option<usize>, left: Vec<LeftOutTab>) -> WorkspaceSession {
+    WorkspaceSession {
+        workspace: "/ws".into(),
+        tabs,
+        active,
+        left_out: left,
+        ..Default::default()
+    }
+}
+fn ids(s: &WorkspaceSession) -> (Vec<&str>, Vec<&str>) {
+    let tabs = s.tabs.iter().map(|t| t.draft.as_str());
+    let left = s.left_out.iter().map(|l| l.tab.draft.as_str());
+    (tabs.collect(), left.collect())
+}
+
+/// A workspace, the app's state folder, and the other window's hold on the drafts.
+struct Disk {
+    dir: tempfile::TempDir,
+    files: tempfile::TempDir,
+    other: Drafts,
+}
+/// A workspace declaring `lite` whose saved session has `tabs`, the last one active, each with
+/// the draft "SELECT '<id>'".
+fn disk(tabs: &[(&str, &str)]) -> Disk {
+    let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n{LITE}"),
+    )
+    .unwrap();
+    let folder = AppPaths::in_dir(files.path()).drafts;
+    let other = Drafts::with_owner(folder, Arc::new(DraftOwner::default()));
+    let d = Disk { dir, files, other };
+    for (conn, id) in tabs {
+        d.write(conn, id, &format!("SELECT '{id}'"));
+    }
+    let tabs: Vec<_> = tabs.iter().map(|(conn, id)| tab(conn, id)).collect();
+    d.change(|s| {
+        s.active = tabs.len().checked_sub(1);
+        s.tabs = tabs;
+    });
+    d
+}
+impl Disk {
+    fn root(&self) -> PathBuf {
+        std::fs::canonicalize(self.dir.path()).unwrap()
+    }
+    fn state(&self) -> PathBuf {
+        AppPaths::in_dir(self.files.path()).state
+    }
+    fn saved(&self) -> WorkspaceSession {
+        let s: SavedState = load_json(&self.state()).value;
+        s.session(&self.root()).cloned().unwrap_or_default()
+    }
+    // Changes the saved session as another window's save does.
+    fn change(&self, f: impl FnOnce(&mut WorkspaceSession)) {
+        let mut s: SavedState = load_json(&self.state()).value;
+        let mut session = self.saved();
+        session.workspace = self.root();
+        f(&mut session);
+        s.put_session(session);
+        save_json(&self.state(), &s).unwrap();
+    }
+    fn write(&self, conn: &str, id: &str, sql: &str) {
+        let mut d = Draft::new(id, &self.root(), conn, None, sql);
+        // Two drafts of one millisecond would look unchanged.
+        d.saved_at_ms += self.other.saved_at_ms(id).map_or(0, |_| 1000);
+        self.other.write(&d).unwrap();
+    }
+    fn has(&self, id: &str) -> bool {
+        self.other.path_of(id).unwrap().exists()
+    }
+    fn hold(&self, id: &str) -> Claim {
+        let claim = self.other.claim(id);
+        assert!(matches!(claim, Claim::Held(_)), "{id} is free to take");
+        claim
+    }
+    fn launch(&self, cx: &mut TestAppContext) -> App {
+        crate::support::init(cx);
+        crate::support::init_tokio(cx);
+        let target = Some(Target::Workspace(self.dir.path().into()));
+        let (win, shell) = start(cx, services(self.files.path()), target).unwrap();
+        assert!(present(cx, win, "connection-list"), "the workspace opens");
+        App { win, shell }
+    }
+}
+
+struct App {
+    win: AnyWindowHandle,
+    shell: Entity<Shell>,
+}
+impl App {
+    fn act(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Shell, &mut gpui_kit::Window, &mut gpui_kit::Context<Shell>),
+    ) {
+        cx.update_window(self.win, |_, w, cx| {
+            self.shell.update(cx, |s, cx| f(s, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    fn sqls(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.shell.read_with(cx, |s, cx| {
+            s.tabs().iter().map(|t| t.read(cx).sql(cx)).collect()
+        })
+    }
+    fn active(&self, cx: &mut TestAppContext) -> Option<usize> {
+        self.shell.read_with(cx, |s, _| s.active())
+    }
+    fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
+        label_of(cx, self.win, "notice")
+    }
+    fn discard(&self, cx: &mut TestAppContext) {
+        self.act(cx, |s, w, cx| {
+            s.run_palette_command(PaletteCommand::DiscardLeftTabs, w, cx)
+        });
+    }
+    fn new_tab(&self, cx: &mut TestAppContext) {
+        self.act(cx, |s, w, cx| s.open_connection_named("lite", w, cx));
+    }
+}
+fn pass(cx: &mut TestAppContext, ms: u64) {
+    for _ in 0..ms / 250 {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+}
+
+#[test]
+fn a_session_is_cut_down_to_the_tabs_a_window_has() {
+    let tabs = vec![tab("a", "d0"), tab("a", "d1"), tab("a", "d2")];
+    let s = session(tabs, Some(2), vec![closed("b", "d3"), closed("b", "d4")]);
+    let mine = only_mine(&s, |id| id != "d0" && id != "d3");
+    assert_eq!(ids(&mine), (vec!["d1", "d2"], vec!["d4"]));
+    assert_eq!(mine.active, Some(1), "still d2");
+    assert_eq!(only_mine(&s, |id| id != "d2").active, None);
+    let orphan = Draft::new("d9", Path::new("/ws"), "a", None, "x");
+    let known = Draft::new("d1", Path::new("/ws"), "a", None, "x");
+    assert_eq!(
+        listed_ids(Some(&s), &[orphan, known]),
+        ["d0", "d1", "d2", "d3", "d4", "d9"]
+    );
+}
+
+#[test]
+fn a_save_keeps_what_another_window_saved_and_drops_what_this_one_closed() {
+    let old = session(
+        vec![tab("a", "theirs"), tab("a", "mine"), tab("a", "shut")],
+        Some(0),
+        vec![closed("b", "left"), closed("b", "gone")],
+    );
+    let mut ours = session(vec![tab("a", "new"), tab("a", "mine")], Some(1), vec![]);
+    let claimed = ["new", "mine", "shut", "gone"].map(String::from).into();
+    keep_others(&mut ours, Some(&old), &claimed);
+    assert_eq!(ids(&ours), (vec!["new", "mine", "theirs"], vec!["left"]));
+    assert_eq!(ours.active, Some(1));
+    let mut none = session(vec![], None, vec![]);
+    keep_others(&mut none, Some(&old), &claimed);
+    assert_eq!((ids(&none).0, none.active), (vec!["theirs"], Some(0)));
+    let mut listed = session(vec![tab("a", "theirs")], Some(0), vec![]);
+    keep_others(&mut listed, Some(&old), &claimed);
+    assert_eq!(ids(&listed).0, ["theirs"], "listed once");
+}
+
+#[test]
+fn the_notices_read_right_for_one_tab_and_for_many() {
+    let says = |t: Option<String>| t.unwrap_or_default();
+    assert_eq!(
+        (in_use(0), kept_in_use(0), kept_changed(0)),
+        (None, None, None)
+    );
+    assert_eq!(
+        says(in_use(1)),
+        "1 tab is open in another Dbento window, so it was not opened here."
+    );
+    assert_eq!(
+        says(in_use(2)),
+        "2 tabs are open in another Dbento window, so they were not opened here."
+    );
+    assert_eq!(
+        says(kept_in_use(1)),
+        "1 tab is open in another Dbento window and was kept."
+    );
+    assert_eq!(
+        says(kept_in_use(2)),
+        "2 tabs are open in another Dbento window and were kept."
+    );
+    assert_eq!(
+        says(kept_changed(1)),
+        "1 tab was changed in another Dbento window and was kept."
+    );
+    assert_eq!(
+        says(kept_changed(2)),
+        "2 tabs were changed in another Dbento window and were kept."
+    );
+    assert!(cannot_tell(1).ends_with("window uses it."));
+    assert!(cannot_tell(2).ends_with("window uses them."));
+}
+
+#[gpui_kit::test]
+fn a_tab_another_window_has_open_is_not_listed_as_left_closed(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0")]);
+    let _other = d.hold("d0");
+    let a = d.launch(cx);
+    assert_eq!(a.notice(cx), None);
+    a.discard(cx);
+    assert!(!present(cx, a.win, DISCARD), "nothing is offered");
+    assert!(d.has("d0"));
+}
+
+#[gpui_kit::test]
+fn a_tab_in_use_is_not_opened_and_stays_in_the_session(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1"), ("lite", "d2")]);
+    let _other = d.hold("d0");
+    let a = d.launch(cx);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'", "SELECT 'd2'"]);
+    assert_eq!(a.active(cx), Some(1), "the saved active tab");
+    a.new_tab(cx);
+    let mine = a.shell.read_with(cx, |s, cx| {
+        let id = s.tabs()[2].read(cx).draft_id().map(str::to_owned);
+        id.unwrap()
+    });
+    let saved = d.saved();
+    assert_eq!(ids(&saved).0, ["d1", "d2", &mine, "d0"]);
+    assert_eq!(saved.active, Some(2));
+    pass(cx, 4000);
+    assert_eq!(
+        a.notice(cx).as_deref(),
+        Some("1 tab is open in another Dbento window, so it was not opened here.")
+    );
+    assert_eq!(a.sqls(cx).len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_tab_given_up_soon_opens_with_its_newest_text_and_takes_no_focus(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    let focus = cx.update_window(a.win, |_, w, cx| w.focused(cx)).unwrap();
+    assert!(focus.is_some());
+    pass(cx, 1000);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'"]);
+    d.write("lite", "d0", "SELECT 'newest'");
+    drop(other);
+    pass(cx, 250);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'", "SELECT 'newest'"]);
+    assert_eq!(a.active(cx), Some(0));
+    let now = cx.update_window(a.win, |_, w, cx| w.focused(cx)).unwrap();
+    assert_eq!(now, focus);
+    pass(cx, 4000);
+    assert_eq!(a.notice(cx), None, "nothing is in use any more");
+    assert_eq!(ids(&d.saved()).0, ["d1", "d0"]);
+}
+
+#[gpui_kit::test]
+fn a_window_reopened_while_the_old_one_closes_gets_its_active_tab_back(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let other = [d.hold("d0"), d.hold("d1")];
+    let a = d.launch(cx);
+    assert!(a.sqls(cx).is_empty());
+    drop(other);
+    pass(cx, 250);
+    assert_eq!(a.sqls(cx), ["SELECT 'd0'", "SELECT 'd1'"]);
+    assert_eq!(a.active(cx), Some(1));
+}
+
+#[gpui_kit::test]
+fn the_wait_for_a_tab_ends_with_its_workspace(cx: &mut TestAppContext) {
+    let (d, next) = (disk(&[("lite", "d0")]), disk(&[]));
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    let dir = next.dir.path().to_path_buf();
+    a.act(cx, |s, w, cx| s.switch_workspace(dir, w, cx));
+    drop(other);
+    pass(cx, 5000);
+    assert!(a.sqls(cx).is_empty());
+    assert_eq!(a.notice(cx), None);
+    assert_eq!(ids(&d.saved()).0, ["d0"]);
+}
+
+#[gpui_kit::test]
+fn a_tab_given_up_opens_only_once_no_question_is_on_screen(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1"), ("orders", "d2")]);
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    a.discard(cx);
+    assert!(present(cx, a.win, DISCARD));
+    drop(other);
+    pass(cx, 6000);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'"]);
+    click_id(cx, a.win, "keep-left-tabs");
+    // The answered dialog stays mounted for a moment.
+    pass(cx, 1000);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'", "SELECT 'd0'"]);
+}
+
+#[gpui_kit::test]
+fn a_closing_window_opens_no_tab_that_is_given_up(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    let closed = cx
+        .update_window(a.win, |_, w, cx| {
+            a.shell.update(cx, |s, cx| s.request_close(w, cx))
+        })
+        .unwrap();
+    assert!(!closed, "a session is waited for");
+    drop(other);
+    cx.executor().advance_clock(Duration::from_millis(250));
+    let open = a.shell.read_with(cx, |s, _| s.tabs().len());
+    assert_eq!(open, 1);
+    assert_eq!(ids(&d.saved()).0, ["d1", "d0"]);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_state_file_that_cannot_be_written_costs_no_tab_on_a_switch_back(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (d, next) = (disk(&[("lite", "d0")]), disk(&[]));
+    let a = d.launch(cx);
+    let mode = |m| {
+        let to = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(d.files.path(), to).unwrap();
+    };
+    mode(0o500);
+    a.new_tab(cx);
+    for to in [&next, &d] {
+        let dir = to.dir.path().to_path_buf();
+        a.act(cx, |s, w, cx| s.switch_workspace(dir, w, cx));
+    }
+    let open = a.sqls(cx).len();
+    mode(0o700);
+    assert_eq!(open, 2);
+}
+
+#[test]
+fn a_state_file_that_cannot_be_read_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    assert!(state_at(&path).is_none());
+    std::fs::write(&path, "{").unwrap();
+    assert!(state_at(&path).is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    std::fs::write(&path, "{}").unwrap();
+    assert_eq!(state_at(&path), Some(SavedState::default()));
+}
+
+#[gpui_kit::test]
+fn a_tab_closed_here_stays_closed_while_the_others_are_kept(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let _other = d.hold("d1");
+    let a = d.launch(cx);
+    d.change(|s| s.tabs.push(tab("lite", "d2")));
+    a.act(cx, |s, w, cx| s.close_tabs_except(None, w, cx));
+    if present(cx, a.win, "discard-close") {
+        click_id(cx, a.win, "discard-close");
+    }
+    assert!(a.sqls(cx).is_empty());
+    assert_eq!(ids(&d.saved()).0, ["d1", "d2"]);
+    assert!(!d.has("d0"));
+}
+
+#[gpui_kit::test]
+fn a_tab_another_window_took_while_this_one_was_elsewhere_keeps_its_entry(cx: &mut TestAppContext) {
+    let (d, next) = (disk(&[("lite", "d0"), ("lite", "d1")]), disk(&[]));
+    let a = d.launch(cx);
+    let go = |cx: &mut TestAppContext, to: &Disk| {
+        let dir = to.dir.path().to_path_buf();
+        a.act(cx, |s, w, cx| s.switch_workspace(dir, w, cx));
+    };
+    go(cx, &next);
+    wait_real(cx, "the tab to be given up", |cx| {
+        present(cx, a.win, "connection-list");
+        matches!(d.other.claim("d0"), Claim::Held(_))
+    });
+    let _other = d.hold("d0");
+    go(cx, &d);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'"]);
+    a.new_tab(cx);
+    let saved = d.saved();
+    assert!(ids(&saved).0.contains(&"d0"), "{:?}", ids(&saved));
+}
+
+#[gpui_kit::test]
+fn a_new_tab_is_claimed_and_given_up_when_it_closes(cx: &mut TestAppContext) {
+    let d = disk(&[]);
+    let a = d.launch(cx);
+    a.new_tab(cx);
+    let id = a.shell.read_with(cx, |s, cx| {
+        let id = s.tabs()[0].read(cx).draft_id().map(str::to_owned);
+        id.unwrap()
+    });
+    assert!(matches!(d.other.claim(&id), Claim::Busy));
+    a.act(cx, |s, w, cx| s.close_tab_at(0, w, cx));
+    wait_real(cx, "the tab to be given up", |cx| {
+        present(cx, a.win, "connection-list");
+        matches!(d.other.claim(&id), Claim::Held(_))
+    });
+}
+
+#[gpui_kit::test]
+fn a_start_deletes_lock_files_a_crash_left(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let lock = AppPaths::in_dir(d.files.path()).drafts.join("old.lock");
+    std::fs::write(&lock, "").unwrap();
+    d.launch(cx);
+    wait_real(cx, "the sweep", |_| !lock.exists());
+}

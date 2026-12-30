@@ -86,6 +86,7 @@ pub mod run_target;
 pub mod runner;
 pub mod schema_tree;
 pub mod scroll;
+pub mod session_share;
 pub mod settings;
 pub mod settings_dialog;
 pub mod settings_index;
