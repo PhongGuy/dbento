@@ -57,7 +57,7 @@ fn only_the_rest_is_sent(cx: &mut TestAppContext, fx: &TeamFx, s: &TeamStarted) 
     wait_view(cx, s, "synced", |v| {
         v.state == SyncState::Synced && !v.waiting
     });
-    assert_eq!(fx.origin_show(OWN), None);
+    assert_eq!(fx.origin_show(OWN), None, "it was sent");
     let note = std::fs::read_to_string(fx.ws.join(NOTE)).unwrap();
     assert!(note.contains("? queries/next/private/"), "{note:?}");
 }
@@ -98,8 +98,9 @@ fn refused(
     );
     let after = std::fs::read_to_string(fx.ws.join("dbento.toml")).unwrap();
     assert_eq!(after, before, "dbento.toml");
-    assert!(fx.ws.join("queries/lite/private/own.sql").exists());
-    assert!(!fx.ws.join("queries/next").exists());
+    let there = |rel: &str| fx.ws.join(rel).exists();
+    assert!(there("queries/lite/private/own.sql"), "the query is gone");
+    assert!(!there("queries/next"), "the folder has moved");
     std::fs::remove_dir(&blocked).unwrap();
 }
 

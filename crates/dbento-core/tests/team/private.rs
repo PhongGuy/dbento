@@ -60,7 +60,7 @@ pub(crate) fn held(sb: &Sandbox, w: &Path) -> Vec<String> {
 #[track_caller]
 fn stays(sb: &Sandbox, w: &Path, paths: &[&str]) {
     synced(sb, w);
-    assert_eq!(held(sb, w), paths);
+    assert_eq!(held(sb, w), paths, "asked about");
     for path in paths {
         assert!(!has(sb, &[path]), "{path} was sent");
         let id = sb.git(w, &["hash-object", "--", path]);
@@ -73,7 +73,7 @@ fn reads(sb: &Sandbox, w: &Path) {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let reader = binding(w).with_role(Role::Read);
     let got = sync_once(&reader, "plk_testtoken123", &paths, &sb.options());
-    assert_eq!(got.unwrap(), SyncOutcome::ReadOnly);
+    assert_eq!(got.unwrap(), SyncOutcome::ReadOnly, "a reader");
 }
 
 #[test]
