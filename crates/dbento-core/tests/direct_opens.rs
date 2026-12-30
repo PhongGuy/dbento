@@ -98,8 +98,8 @@ const ALLOWED: [(&str, usize, &str); 49] = [
     ("dbento-core/src/git/lock.rs", 1, LOCK),
     (
         "dbento-core/src/git/private.rs",
-        3,
-        "the note in the git dir, its new copy and the folder",
+        4,
+        "the note in the git dir, its new copy and the folder, and a list of paths in a new file",
     ),
     (
         "dbento-core/src/git/rules.rs",
