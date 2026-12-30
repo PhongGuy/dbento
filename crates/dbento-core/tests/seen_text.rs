@@ -1,7 +1,9 @@
 //! The connection list the app remembers per workspace, and reading it back.
 use dbento_core::{
-    RenameMatch, SEEN_TEXT_MAX, SecretKey, Workspace, secret_renames, seen_text, seen_workspace,
+    RenameMatch, SEEN_TEXT_MAX, SecretKey, Workspace, clean_seen, secret_renames, seen_text,
+    seen_workspace,
 };
+use dbento_testkit::{canary_toml, holds_canary};
 use std::path::{Path, PathBuf};
 
 fn at(dir: &str, text: &str) -> Workspace {
@@ -36,16 +38,38 @@ fn a_comment_is_dropped_and_every_connection_kept() {
     let ws = at("/w", &text);
     let seen = seen_text(&ws).expect("a small valid file has a snapshot");
     assert!(!seen.contains(FAKE), "{seen}");
-    assert!(
-        seen.contains("[folders.team]") && seen.contains("red"),
-        "{seen}"
-    );
+    for left_out in ["folders", "color"] {
+        assert!(!seen.contains(left_out), "{seen}");
+    }
     let back = seen_workspace(&seen, &ws).expect("the snapshot validates");
     assert_eq!(names(&back), ["a", "b"]);
     for (was, now) in ws.connections().iter().zip(back.connections()) {
         assert!(was.same_session(now), "{}", was.name());
         assert!(was.differing_keys(now).is_empty(), "{}", was.name());
     }
+}
+
+#[test]
+fn the_snapshot_holds_no_flagged_value() {
+    let ws = at("/w", &canary_toml(9));
+    let seen = seen_text(&ws).unwrap();
+    assert!(
+        seen.contains("(withheld)") && !holds_canary(&seen),
+        "{seen}"
+    );
+    let back = seen_workspace(&seen, &ws).expect("the snapshot validates");
+    assert_eq!(names(&back), names(&ws));
+}
+
+#[test]
+fn a_stored_list_is_cleaned_as_a_new_one_is_written() {
+    let text = canary_toml(9);
+    let seen = seen_text(&at("/w", &text)).unwrap();
+    assert_eq!(clean_seen(&text), Some(seen.clone()));
+    assert_eq!(clean_seen(&seen), Some(seen), "a clean one stays as it is");
+    assert_eq!(clean_seen("dbento = 1\n[connections.\n"), None);
+    let big = format!("dbento = 1\nnote = \"{}\"\n", "x".repeat(SEEN_TEXT_MAX));
+    assert_eq!(clean_seen(&big), None);
 }
 
 #[test]
