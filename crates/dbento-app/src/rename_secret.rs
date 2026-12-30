@@ -483,11 +483,22 @@ pub struct Checked {
     pub moves: Vec<Probed>,
     /// Old names that hold secrets some new connection could use, but not known which; sorted.
     pub left: Vec<String>,
+    /// The look-alikes whose secrets could not be read.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// Old names, sorted, that may hold secrets, and the first reason they could not be read.
+#[derive(Debug)]
+pub struct Unchecked {
+    /// The old names.
+    pub names: Vec<String>,
+    /// Why.
+    pub why: SecretError,
 }
 
 /// Binds each pair's `tls_ca` keys, probes it and settles the ambiguous withheld groups, whose
 /// pairs share a name. A pair it can't settle is no move; one that can't be read says so in
-/// `held`, unless it is ambiguous.
+/// `held`, or in `unchecked` when it is ambiguous.
 pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>) -> Checked {
     let entries = ReadOnce::new(store);
     let probed: Vec<Probed> = pairs
@@ -515,6 +526,7 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
         return Checked {
             moves: probed,
             left: Vec::new(),
+            unchecked: None,
         };
     }
     let proven = proven(&entries, &probed);
@@ -524,18 +536,23 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
             !ambiguous[i] || (proven[i] && !(0..probed.len()).any(rival))
         })
         .collect();
-    let left = left_behind(&probed, &settled);
+    let (left, unchecked) = left_behind(&probed, &settled);
     let moves = probed
         .into_iter()
         .zip(settled)
         .filter_map(|(p, settled)| settled.then_some(p))
         .collect();
-    Checked { moves, left }
+    Checked {
+        moves,
+        left,
+        unchecked,
+    }
 }
 
 /// The old names that hold something a new connection lacks, where neither of the two has a
-/// settled rename. A name whose every candidate went to another was removed, not renamed.
-fn left_behind(probed: &[Probed], settled: &[bool]) -> Vec<String> {
+/// settled rename, and those that may, since they could not be read. A name whose every candidate
+/// went to another was removed, not renamed.
+fn left_behind(probed: &[Probed], settled: &[bool]) -> (Vec<String>, Option<Unchecked>) {
     let known = |p: &Probed| {
         probed.iter().zip(settled).any(|(other, settled)| {
             *settled && (other.rename.from == p.rename.from || other.rename.to == p.rename.to)
@@ -547,24 +564,49 @@ fn left_behind(probed: &[Probed], settled: &[bool]) -> Vec<String> {
         .filter(|p| holds(p) && !known(p))
         .map(|p| p.rename.from.clone())
         .collect();
-    left.into_iter().collect()
+    let failed = probed.iter().filter(|p| !known(p));
+    let (names, mut errors): (BTreeSet<String>, Vec<SecretError>) = failed
+        .filter(|p| !left.contains(&p.rename.from))
+        .filter_map(|p| Some((p.rename.from.clone(), p.held.as_ref().err()?.clone())))
+        .unzip();
+    let unchecked = (!errors.is_empty()).then(|| Unchecked {
+        names: names.into_iter().collect(),
+        why: errors.swap_remove(0),
+    });
+    (left.into_iter().collect(), unchecked)
 }
 
 /// The notice for old names whose secrets stay because their connections look alike: `left` hold
-/// some, `crowded` were not looked at. None when there are neither.
-pub fn left_behind_text(left: &[String], crowded: &[String]) -> Option<String> {
+/// some, `unchecked` could not be read, `crowded` were not looked at. None when there are none.
+pub fn left_behind_text(
+    left: &[String],
+    unchecked: Option<&Unchecked>,
+    crowded: &[String],
+) -> Option<String> {
     let mut said = Vec::new();
     if !left.is_empty() {
         said.push(format!(
             "Secrets saved for {} stay under the old names: with their logins withheld, the \
-             renamed connections look alike, so Dbento can't tell which is which. Save the \
+             old and new connections look alike, so Dbento can't tell which is which. Save the \
              passwords again for the new connections in Edit connection.",
             some_names(left)
         ));
     }
+    if let Some(Unchecked { names, why }) = unchecked {
+        let first = if matches!(why, SecretError::TlsCaUnreadable { .. }) {
+            " Make the tls_ca file readable first."
+        } else {
+            ""
+        };
+        said.push(format!(
+            "Dbento couldn't check the secrets saved for {}: {why}.{first} If there were any, \
+             save them again for the new connections in Edit connection.",
+            some_names(names)
+        ));
+    }
     if !crowded.is_empty() {
         said.push(format!(
-            "Dbento didn't look for secrets saved for {}: too many renamed connections look \
+            "Dbento didn't look for secrets saved for {}: too many connections look \
              alike. If there were any, save them again for the new connections in Edit connection.",
             some_names(crowded)
         ));

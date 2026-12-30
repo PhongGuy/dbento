@@ -5464,7 +5464,9 @@ impl Shell {
                     (probe_all(&*probing, pairs), crowded)
                 })
                 .await;
-            if let Some(detail) = left_behind_text(&checked.left, &crowded) {
+            if let Some(detail) =
+                left_behind_text(&checked.left, checked.unchecked.as_ref(), &crowded)
+            {
                 let _ = cx.update(|w, cx| show_error("Passwords not moved", detail, w, cx));
             }
             let mut lines = Vec::new();

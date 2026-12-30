@@ -1818,20 +1818,61 @@ fn an_old_name_whose_only_candidate_went_to_another_is_not_named() {
 }
 
 #[test]
+fn look_alikes_that_cannot_be_read_are_named_with_the_reason() {
+    let (_d, home) = temp_home();
+    let two = |a: &str, b: &str| {
+        at_w(&format!(
+            "{}{}",
+            bastioned(a, "alice:x", "d"),
+            bastioned(b, "bob:y", "d")
+        ))
+    };
+    let (old, new) = (two("a", "b"), two("c", "e"));
+    let said = |fails: SecretError| {
+        let store = Broken {
+            inner: MemoryStore::new(),
+            get: Some(fails),
+            set_fails: false,
+        };
+        let all = probe_all(&store, stored(&old, &new, &home));
+        assert!(all.moves.is_empty() && all.left.is_empty(), "{all:?}");
+        left_behind_text(&all.left, all.unchecked.as_ref(), &[])
+    };
+    assert_eq!(
+        said(locked()).unwrap(),
+        format!(
+            "Dbento couldn't check the secrets saved for a and b: {}. If there were any, save them again for the new connections in Edit connection.",
+            locked()
+        )
+    );
+    assert_eq!(said(unavailable()), None, "no keychain is no error");
+    let ca = SecretError::TlsCaUnreadable {
+        connection: "c".into(),
+        path: "/w/ca.pem".into(),
+        reason: "gone".into(),
+    };
+    assert!(
+        said(ca)
+            .unwrap()
+            .contains("gone. Make the tls_ca file readable first. If")
+    );
+}
+
+#[test]
 fn the_left_behind_notice_names_at_most_ten() {
     let names = |n: usize| (0..n).map(|i| format!("c{i:02}")).collect::<Vec<_>>();
-    assert_eq!(left_behind_text(&[], &[]), None);
+    assert_eq!(left_behind_text(&[], None, &[]), None);
     assert_eq!(
-        left_behind_text(&["a".into(), "b".into()], &[]).unwrap(),
-        "Secrets saved for a and b stay under the old names: with their logins withheld, the renamed connections look alike, so Dbento can't tell which is which. Save the passwords again for the new connections in Edit connection."
+        left_behind_text(&["a".into(), "b".into()], None, &[]).unwrap(),
+        "Secrets saved for a and b stay under the old names: with their logins withheld, the old and new connections look alike, so Dbento can't tell which is which. Save the passwords again for the new connections in Edit connection."
     );
-    let crowded = left_behind_text(&[], &names(12)).unwrap();
+    let crowded = left_behind_text(&[], None, &names(12)).unwrap();
     assert!(
         crowded.starts_with("Dbento didn't look for secrets saved for c00, ")
-            && crowded.contains("c09 and 2 more: too many renamed connections look alike."),
+            && crowded.contains("c09 and 2 more: too many connections look alike."),
         "{crowded}"
     );
-    let both = left_behind_text(&["a".into()], &names(1)).unwrap();
+    let both = left_behind_text(&["a".into()], None, &names(1)).unwrap();
     assert!(
         both.contains("for a stay") && both.contains("for c00:"),
         "{both}"
