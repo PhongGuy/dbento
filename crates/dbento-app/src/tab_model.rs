@@ -3747,6 +3747,8 @@ impl TabModel {
             }
             Discard::FilterLoaded(stmt, col, text) => {
                 self.type_loaded(*stmt, *col, text, cx);
+                // Enter asked, so it does not wait for the typing to rest.
+                self.apply_loaded(*stmt, cx);
             }
             Discard::Rerun(raise) => {
                 if *raise {
