@@ -300,7 +300,14 @@ fn a_window_that_closes_at_once_forgets_every_secret(cx: &mut TestAppContext) {
             s.shell.update(cx, |sh, cx| sh.request_close(w, cx))
         })
         .unwrap();
-    assert!(closes, "nothing is left to wait for");
+    assert!(!closes, "it asks first");
+    cx.run_until_parked();
+    assert_eq!(texts(cx, &inputs), vec!["Q9z"; 9], "until the answer");
+    click_id(cx, s.win, "discard-close");
+    assert!(
+        cx.update(|cx| cx.windows().is_empty()),
+        "nothing is left to wait for"
+    );
     assert_empty(cx, &inputs, "after the close");
 }
 
@@ -313,8 +320,7 @@ fn a_window_that_waits_for_a_session_takes_the_dialog_away(cx: &mut TestAppConte
         .update_window(o.win, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.try_find("conn-dialog").is_some(), "open before the close");
-            let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
-            assert!(!closes, "the open tab's session closes first");
+            o.shell.update(cx, |sh, cx| sh.close_unasked(w, cx));
             w.render_frame(cx);
             assert!(w.try_find("conn-dialog").is_none(), "gone while it waits");
             // Nothing typed now may land in a form that nobody clears any more.
@@ -338,8 +344,7 @@ fn a_question_over_the_dialog_goes_with_it(cx: &mut TestAppContext) {
     click_id(cx, o.win, "conn-delete");
     assert!(present(cx, o.win, "delete-ok"), "Delete tun?");
     cx.update_window(o.win, |_, w, cx| {
-        let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
-        assert!(!closes, "the open tab's session closes first");
+        o.shell.update(cx, |sh, cx| sh.close_unasked(w, cx));
         w.render_frame(cx);
         assert!(w.try_find("delete-ok").is_none(), "the question is gone");
         assert!(w.try_find("conn-dialog").is_none(), "and so is the form");

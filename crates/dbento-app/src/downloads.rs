@@ -259,6 +259,14 @@ impl Downloads {
         self.live().map(|i| file_name(&i.req.dest)).collect()
     }
 
+    /// The ids and file names of the downloads still connecting or running.
+    pub fn running_files(&self) -> Vec<(DownloadId, String)> {
+        let live = |id: DownloadId| self.item(id).filter(|i| i.state.is_live());
+        (0..self.items.len())
+            .filter_map(|id| Some((id, file_name(&live(id)?.req.dest))))
+            .collect()
+    }
+
     /// Cancels every running download; the returned wait ends once each has stopped.
     pub fn close_all(&mut self, cx: &mut Context<Self>) -> DownloadsClosing {
         let ids: Vec<DownloadId> = (0..self.items.len())

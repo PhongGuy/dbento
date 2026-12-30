@@ -16,6 +16,7 @@ mod animator;
 mod appearance;
 mod approvals;
 mod approvals_panel;
+mod at_stake;
 mod bench_driver;
 mod bridge;
 mod browse_columns_held;
