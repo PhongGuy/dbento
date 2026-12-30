@@ -82,8 +82,8 @@ const ALLOWED: [(&str, usize, &str); 49] = [
     ),
     (
         "dbento-core/src/git/commit.rs",
-        2,
-        "git's own index file, copied to a new folder",
+        3,
+        "git's own index file, copied to a new folder, and a list of paths in a new file",
     ),
     (
         "dbento-core/src/git/land.rs",
@@ -92,7 +92,7 @@ const ALLOWED: [(&str, usize, &str); 49] = [
     ),
     (
         "dbento-core/src/git/left_out.rs",
-        1,
+        2,
         "the exclude file in the git dir",
     ),
     ("dbento-core/src/git/lock.rs", 1, LOCK),

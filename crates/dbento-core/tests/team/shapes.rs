@@ -577,7 +577,7 @@ mod unix {
             synced(&sb, &w);
             link_away(&sb, &w, at);
             let why = format!(
-                "{at} is a link. Replace it with a copy of the file it points to, then sync \
+                "{at} is a link. Replace it with a copy of what it points to, then sync \
                  again. Nothing was synced."
             );
             refused(&sb, &w, &why);

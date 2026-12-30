@@ -5,8 +5,9 @@ use crate::support::{Sandbox, read, saved, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, ApiError, FolderSync, FolderSyncError, JoinError, MemoryTokenStore, Resolution,
-    ServerUrl, Settle, SyncOutcome, TeamAccount, TeamFile, TeamResolveError as ResolveError,
-    TokenStore, file_look, repo_lock, team_join, team_resolve, team_sync, unpushed,
+    ServerUrl, Settle, SyncError, SyncOutcome, TeamAccount, TeamFile,
+    TeamResolveError as ResolveError, TokenStore, file_look, repo_lock, team_bring_back, team_join,
+    team_resolve, team_sync, unpushed,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -242,6 +243,104 @@ async fn join_takes_over_a_folder_already_cloned_and_refuses_a_bound_one() {
     );
     let err = e.join("acme/shared", e.ws.clone()).await.unwrap_err();
     assert!(matches!(err, JoinError::AlreadyBound(_)), "{err:?}");
+}
+
+const THEIRS: &str = "# the team's own\r\nqueries/private/\n*.db";
+
+impl Env {
+    /// A clone of the team's workspace that nobody syncs, as after leaving the team.
+    fn half(&self) -> PathBuf {
+        let url = format!("file://{}", self.bare.display());
+        let args = ["clone", "-q", "-b", "main", &url, "half"];
+        self.sb.git(self.sb.path(), &args);
+        self.sb.path().join("half")
+    }
+}
+
+#[tokio::test]
+async fn joining_again_without_the_team_s_gitignore_asks_about_it() {
+    let mut e = joined().await;
+    e.sb.teammate(&e.mate, ".gitignore", Some(THEIRS));
+    let half = e.half();
+    std::fs::remove_file(half.join(".gitignore")).unwrap();
+    write(&half, "queries/private/own.sql", "my own\n");
+    e.join("acme/shared", half.clone()).await.unwrap();
+    assert_eq!(read(&half, ".gitignore"), None, "rules nobody chose");
+    e.ws = half.clone();
+    let asked = e.sync().await.unwrap_err();
+    let FolderSyncError::Sync(SyncError::Unconfirmed { deletes, .. }) = &asked else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(deletes.paths(), [".gitignore"]);
+    assert_eq!(deletes.follows(), ["queries/private/own.sql"]);
+    let (paths, opts) = (e.paths.clone(), e.sb.options());
+    let back = blocking(move || team_bring_back(&paths, &half, &opts)).await;
+    assert_eq!(back.unwrap().paths, [".gitignore"]);
+    let there = std::fs::read(e.ws.join(".gitignore")).unwrap();
+    assert_eq!(there, THEIRS.as_bytes());
+    e.sync().await.unwrap();
+    assert_eq!(e.origin_show(".gitignore"), THEIRS);
+}
+
+#[tokio::test]
+async fn joining_again_behind_a_team_that_has_a_gitignore_by_now_gets_that() {
+    let mut e = joined().await;
+    let half = e.half();
+    e.sb.teammate(&e.mate, ".gitignore", Some(THEIRS));
+    e.sb.git(&half, &["fetch", "-q"]);
+    e.join("acme/shared", half.clone()).await.unwrap();
+    assert_eq!(read(&half, ".gitignore"), None);
+    e.ws = half;
+    e.sync().await.unwrap();
+    let there = std::fs::read(e.ws.join(".gitignore")).unwrap();
+    assert_eq!(there, THEIRS.as_bytes());
+    assert_eq!(e.origin_show(".gitignore"), THEIRS);
+}
+
+#[tokio::test]
+async fn joining_again_before_the_team_s_first_gitignore_is_fetched_replaces_it_nowhere() {
+    let mut e = joined().await;
+    let half = e.half();
+    e.sb.teammate(&e.mate, ".gitignore", Some(THEIRS));
+    e.join("acme/shared", half.clone()).await.unwrap();
+    e.ws = half;
+    let done = e.sync().await.unwrap();
+    let SyncOutcome::Conflicted(files) = &done.outcome else {
+        panic!("replaced without a word: {:?}", done.outcome)
+    };
+    let files: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(files, [".gitignore"]);
+    e.sync().await.unwrap();
+    assert_eq!(e.origin_show(".gitignore"), THEIRS);
+    let there = std::fs::read(e.ws.join(".gitignore")).unwrap();
+    assert_eq!(there, THEIRS.as_bytes());
+}
+
+#[tokio::test]
+async fn joining_again_leaves_a_gitignore_that_is_a_link() {
+    let e = joined().await;
+    let half = e.half();
+    std::os::unix::fs::symlink("/nowhere", half.join(".gitignore")).unwrap();
+    e.join("acme/shared", half.clone()).await.unwrap();
+    assert!(half.join(".gitignore").is_symlink());
+    assert_eq!(e.sb.git(&half, &["log", "origin/main.."]), "");
+}
+
+#[tokio::test]
+async fn a_reader_who_joins_again_without_the_gitignore_gets_no_commit() {
+    let e = joined().await;
+    e.sb.teammate(&e.mate, ".gitignore", Some(THEIRS));
+    list(&e.s, &e.bare, "read").await;
+    let half = e.half();
+    std::fs::remove_file(half.join(".gitignore")).unwrap();
+    e.join("acme/shared", half.clone()).await.unwrap();
+    assert_eq!(read(&half, ".gitignore"), None);
+    assert!(
+        read(&half, ".git/info/exclude")
+            .unwrap()
+            .contains("*.sqlite")
+    );
+    assert_eq!(e.sb.git(&half, &["log", "origin/main.."]), "");
 }
 
 #[tokio::test]
