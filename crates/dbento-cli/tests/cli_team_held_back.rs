@@ -1,7 +1,7 @@
 //! `dbento team` asks about the files that a rule kept here until it went, and takes the answers.
 
 use std::io::{BufRead as _, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -185,9 +185,8 @@ fn until(lines: &Receiver<String>, part: &str) -> Vec<String> {
     out
 }
 
-#[tokio::test]
-async fn watch_asks_whenever_the_files_are_others() {
-    let e = asking().await;
+/// `sync --watch` on the workspace, and the lines it prints.
+fn watching(e: &Env) -> (Child, Receiver<String>) {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin("dbento"));
     command
         .env("DBENTO_STATE_DIR", &e.state)
@@ -209,6 +208,34 @@ async fn watch_asks_whenever_the_files_are_others() {
             let _ = tx.send(line);
         }
     });
+    (child, lines)
+}
+
+#[tokio::test]
+async fn watch_tells_once_that_a_yes_is_not_sent_yet() {
+    let (e, away, _) = unsent().await;
+    let (mut child, lines) = watching(&e);
+    let there = e.bare.clone();
+    let said = tokio::task::spawn_blocking(move || {
+        let first = until(&lines, "to keep it here instead");
+        // It tries again all the while.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(&away, &there).unwrap();
+        [first, until(&lines, "synced")].concat()
+    });
+    let said = said.await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let said = said.unwrap();
+    let told = said.iter().filter(|l| l.contains("not sent yet"));
+    assert_eq!(told.count(), 1, "{said:?}");
+    assert_eq!(e.origin_show(OWN), "my own\n");
+}
+
+#[tokio::test]
+async fn watch_asks_whenever_the_files_are_others() {
+    let e = asking().await;
+    let (mut child, lines) = watching(&e);
     let is_question = |l: &&String| l.contains("for now");
     let first = tokio::task::spawn_blocking(move || {
         let first = until(&lines, "--share");
