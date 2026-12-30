@@ -422,44 +422,57 @@ fn a_form_kept_while_another_tab_was_shown_is_asked_about(cx: &mut TestAppContex
     assert_eq!((staged(cx, &o), inspected(cx, &o)), (0, None));
 }
 
+/// The table's own SQL is asked for over the rows it already gave, so they are its rows again and
+/// take edits. Only the filter over them stands in the way, since it moves them.
 #[gpui_kit::test]
 fn a_filtered_result_opens_no_editor(cx: &mut TestAppContext) {
-    let o = clicked(cx, "");
-    edit_sql(cx, &o);
-    let m = o.model(cx);
-    narrow(cx, &m, 0, 1, "=a");
-    assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 2, w, cx)));
-    let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
-    let opens = cx.update_window(o.win, |_, w, cx| {
-        form.update(cx, |f, cx| f.begin_edit(1, w, cx))
-    });
-    assert!(!opens.unwrap(), "nor the record view");
+    for filtered in [false, true] {
+        let o = clicked(cx, "");
+        let m = o.model(cx);
+        let table = m.read_with(cx, |m, _| m.browse().cloned().unwrap());
+        edit_sql(cx, &o);
+        if filtered {
+            narrow(cx, &m, 0, 1, "=a");
+        }
+        let opens = on_pane(cx, &o, |p, w, cx| {
+            m.update(cx, |m, cx| m.set_browse(table, cx));
+            let cell = p.begin_edit(0, 2, w, cx);
+            p.finish_edit(false, false, w, cx);
+            let form = p.record_form().clone();
+            (cell, form.update(cx, |f, cx| f.begin_edit(1, w, cx)))
+        });
+        assert_eq!(opens, (!filtered, !filtered), "filtered: {filtered}");
+    }
 }
 
-/// Edits belong to result 0 of a browse. Another result filters beside it and takes none.
+/// A run of more than one result is no browse, so none of them takes edits, filtered or not.
 #[gpui_kit::test]
-fn a_filter_on_a_later_result_opens_no_editor_there(cx: &mut TestAppContext) {
+fn no_result_of_a_script_opens_an_editor(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     o.run(cx, "SELECT 1 AS a; SELECT 1 AS a UNION SELECT 2;");
     o.idle(cx);
     let m = o.model(cx);
     assert_eq!(m.read_with(cx, |m, _| m.results().len()), 2);
-    narrow(cx, &m, 1, 0, "=2");
-    let rows = m.read_with(cx, |m, _| {
-        [0, 1].map(|ix: usize| m.results()[ix].store.shown())
-    });
-    assert_eq!(rows, [1, 1], "the first result keeps its rows");
-    for stmt in [0, 1] {
-        let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
-        let opens = cx.update_window(o.win, |_, w, cx| {
-            form.update(cx, |f, cx| {
-                f.show(stmt, 0, w, cx);
-                f.begin_edit(0, w, cx)
-            })
-        });
-        assert!(!opens.unwrap(), "result {stmt}");
+    for filtered in [false, true] {
+        if filtered {
+            narrow(cx, &m, 1, 0, "=2");
+            let rows = m.read_with(cx, |m, _| {
+                [0, 1].map(|ix: usize| m.results()[ix].store.shown())
+            });
+            assert_eq!(rows, [1, 1], "the first result keeps its rows");
+        }
+        for stmt in [0, 1] {
+            let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
+            let opens = cx.update_window(o.win, |_, w, cx| {
+                form.update(cx, |f, cx| {
+                    f.show(stmt, 0, w, cx);
+                    f.begin_edit(0, w, cx)
+                })
+            });
+            assert!(!opens.unwrap(), "result {stmt}, filtered: {filtered}");
+        }
+        assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 1, w, cx)));
     }
-    assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 1, w, cx)));
 }
 
 /// Down in a browsed table's field marks a cell, which closes an editor open on another one.

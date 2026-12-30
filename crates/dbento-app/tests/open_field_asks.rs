@@ -38,17 +38,17 @@ fn act<R>(
     cx.run_until_parked();
     done
 }
-fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
+pub(crate) fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
     (o.shell).read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
 }
 fn zz() -> Option<(usize, String)> {
     Some((2, "zz".to_owned()))
 }
-fn notice(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn notice(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "notice")
 }
 // What the question on screen says.
-fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "confirm-detail")
 }
 fn asks(cx: &mut TestAppContext, o: &Opened, title: &str, detail: &str, what: &str) {
@@ -438,7 +438,7 @@ fn undo_names_what_frees_a_field_on_a_deleted_row(cx: &mut TestAppContext) {
 }
 
 // Opens the first row's `name` and types `text` over it; none leaves it as it was.
-fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
+pub(crate) fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
     let pane = pane(cx, o);
     cx.update_window(o.win, |_, w, cx| {
         assert!(pane.update(cx, |p, cx| p.begin_edit(0, 2, w, cx)), "opens");
@@ -451,14 +451,14 @@ fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
     cx.run_until_parked();
 }
 // The same over a table whose SQL is edited then, so the cell can be staged no more.
-fn stuck_cell(cx: &mut TestAppContext, text: Option<&str>) -> Opened {
+pub(crate) fn stuck_cell(cx: &mut TestAppContext, text: Option<&str>) -> Opened {
     let o = clicked(cx, "");
     open_cell(cx, &o, text);
     o.model(cx).update(cx, |m, cx| m.request_clear_browse(cx));
     cx.run_until_parked();
     o
 }
-fn cell_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn cell_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     pane(cx, o).read_with(cx, |p, cx| {
         p.editing()?;
         Some(p.cell_editor().read(cx).value().to_string())
