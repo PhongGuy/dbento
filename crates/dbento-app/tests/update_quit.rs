@@ -344,7 +344,7 @@ impl ArmedApp {
     }
 }
 
-fn open_window(cx: &mut TestAppContext) -> (tempfile::TempDir, gpui_kit::AnyWindowHandle) {
+fn show_window(cx: &mut TestAppContext) -> (tempfile::TempDir, gpui_kit::AnyWindowHandle) {
     let files = tempfile::tempdir().unwrap();
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
@@ -355,7 +355,7 @@ fn open_window(cx: &mut TestAppContext) -> (tempfile::TempDir, gpui_kit::AnyWind
 #[gpui_kit::test]
 fn a_quit_with_the_window_open_installs_without_a_restart(cx: &mut TestAppContext) {
     let old = ArmedApp::armed(cx);
-    let _open = open_window(cx);
+    let _open = show_window(cx);
     cx.quit();
     assert_eq!(old.installed(), NEW);
     assert_eq!(old.files(), 1);
@@ -366,7 +366,7 @@ fn a_quit_with_the_window_open_installs_without_a_restart(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn a_quit_after_the_window_closed_installs_and_restarts(cx: &mut TestAppContext) {
     let old = ArmedApp::armed(cx);
-    let (_files, win) = open_window(cx);
+    let (_files, win) = show_window(cx);
     cx.update_window(win, |_, w, _| w.remove_window()).unwrap();
     cx.quit();
     assert_eq!(old.installed(), NEW);
@@ -384,7 +384,7 @@ fn the_windows_installer_is_discarded_while_a_window_is_open(cx: &mut TestAppCon
     let s = stages(InstallKind::WindowsNsis, "nsis", dir.path());
     let old = ArmedApp::over(cx, dir, s);
     assert_eq!(old.files(), 1);
-    let _open = open_window(cx);
+    let _open = show_window(cx);
     cx.quit();
     assert!(
         calls(&old.launched).is_empty(),
@@ -400,7 +400,7 @@ fn the_windows_installer_starts_once_the_window_is_closed(cx: &mut TestAppContex
     let dir = tempfile::tempdir().unwrap();
     let s = stages(InstallKind::WindowsNsis, "nsis", dir.path());
     let old = ArmedApp::over(cx, dir, s);
-    let (_files, win) = open_window(cx);
+    let (_files, win) = show_window(cx);
     cx.update_window(win, |_, w, _| w.remove_window()).unwrap();
     cx.quit();
     let setup = old.dir.path().join("dbento-update-99.0.0-setup.exe");
@@ -587,7 +587,7 @@ fn staging_a_release_first_removes_what_an_earlier_one_left() {
 /// The macOS side, which runs the same code on any Unix.
 #[cfg(unix)]
 mod bundle {
-    use super::{ArmedApp, armed, block_on, calls, open_window, served};
+    use super::{ArmedApp, armed, block_on, calls, served, show_window};
     use crate::update_arm::{phase, prepare, rig_with};
     use dbento_app::updates::{self, InstallPhase, Stager};
     use dbento_core::update::{InstallKind, Relaunch};
@@ -656,7 +656,7 @@ mod bundle {
         assert_eq!(there.len(), 2, "the archive is still there: {there:?}");
         assert_eq!(says(&bundle), "old app");
         let armed_app = ArmedApp::over(cx, dir, s);
-        let _open = open_window(cx);
+        let _open = show_window(cx);
         cx.quit();
         assert_eq!(says(&bundle), "new app");
         assert!(calls(&armed_app.launched).is_empty(), "it started again");

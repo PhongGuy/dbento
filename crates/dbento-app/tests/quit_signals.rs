@@ -271,13 +271,18 @@ fn armed_until(signals: &[&str]) -> (Option<i32>, Vec<u8>, Option<String>) {
 #[test]
 fn a_signal_installs_an_armed_release_and_starts_nothing() {
     let new = crate::update_quit::NEW.to_vec();
-    for (signals, code) in [
-        (&["TERM"][..], 143),
-        (&["HUP"], 129),
-        (&["TERM", "HUP"], 143),
+    // Two signals sent together may arrive in either order, and the first gives the code.
+    for (signals, codes) in [
+        (&["TERM"][..], &[143][..]),
+        (&["HUP"], &[129]),
+        (&["TERM", "HUP"], &[143, 129]),
     ] {
-        let expected = (Some(code), new.clone(), None);
-        assert_eq!(armed_until(signals), expected, "{signals:?}");
+        let (code, installed, launched) = armed_until(signals);
+        assert!(
+            code.is_some_and(|c| codes.contains(&c)),
+            "{signals:?}: {code:?}"
+        );
+        assert_eq!((installed, launched), (new.clone(), None), "{signals:?}");
     }
 }
 
