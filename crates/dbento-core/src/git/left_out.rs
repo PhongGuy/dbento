@@ -533,7 +533,7 @@ pub(crate) fn left_out(
 /// The saved queries that git does not hold and that stay here by nothing but the name of a folder,
 /// which one of Dbento's own patterns matches. What a line of the user's own hides is not among them.
 /// Asks git nothing while there is no such folder.
-pub(super) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+pub(crate) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
     let mut below = Below::default();
     if missing_or_readable(&dir.join(QUERIES)) {
         below.look(dir, QUERIES.into());
