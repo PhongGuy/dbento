@@ -124,8 +124,10 @@ impl TabModel {
         if self.loaded_column(stmt, col).is_none() {
             return false;
         }
+        // Going back to the applied text moves no row.
+        let moves = self.loaded_applied(stmt, col).unwrap_or_default() != text;
         let action = Discard::FilterLoaded(stmt, col, text.to_owned());
-        if self.typed_over(&action) && !self.ask_discard(action, cx) {
+        if moves && self.typed_over(&action) && !self.ask_discard(action, cx) {
             return false;
         }
         // The user went on to another result, so the first need not wait any longer.

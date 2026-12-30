@@ -75,9 +75,11 @@ pub struct OpenField {
     text: SharedString,
 }
 
-/// Says that the text typed in column `name` went with its rows, never what it was.
-pub(crate) fn say_dropped(name: &str, window: &mut Window, cx: &mut App) {
-    let text = format!("The text typed in \"{name}\" was dropped because its rows changed.");
+pub(crate) const ROWS_CHANGED: &str = "its rows changed";
+
+/// Says that the text typed in column `name` went because of `why`, never what it was.
+pub(crate) fn say_dropped(name: &str, why: &str, window: &mut Window, cx: &mut App) {
+    let text = format!("The text typed in \"{name}\" was dropped because {why}.");
     let kind = ui::NoticeKind::Warning;
     ui::notice(window, cx, ui::Notice { text, kind });
 }
@@ -281,7 +283,7 @@ impl RecordForm {
         if let Some(open) = &self.editing
             && self.editor.read(cx).value() != open.opened
         {
-            say_dropped(&open.name, window, cx);
+            say_dropped(&open.name, ROWS_CHANGED, window, cx);
         }
         self.finish_edit(false, window, cx);
     }

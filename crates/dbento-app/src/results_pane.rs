@@ -63,7 +63,7 @@ use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::{OpenField, RecordForm, held_line, say_dropped};
+use crate::record_form::{OpenField, ROWS_CHANGED, RecordForm, held_line, say_dropped};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, none_match, result_body,
@@ -1399,13 +1399,16 @@ impl ResultsPane {
         &self.record
     }
 
-    /// Record starts on the grid's selected row (0 when none) and finishes an open cell editor.
+    /// Record starts on the grid's selected row (0 when none) and finishes an open cell editor; one
+    /// that stays open keeps the grid, where it is drawn.
     pub fn set_view(&mut self, view: ResultView, window: &mut Window, cx: &mut Context<Self>) {
         // The active view stays as it is, on its row; Plan is never set, only shown.
         if view == self.view || view == ResultView::Plan {
             return;
         }
-        self.finish_edit(true, false, window, cx);
+        if !self.finish_edit(true, false, window, cx) {
+            return;
+        }
         self.close_filter_field(window, cx);
         self.record.update(cx, |f, cx| f.stage_open(window, cx));
         match view {
@@ -3110,10 +3113,10 @@ impl ResultsPane {
         }
     }
 
-    /// Closes the editor without staging, and says so when its text had changed. The dropped input
+    /// Closes the editor without staging, and says `why` when its text had changed. The dropped input
     /// is no longer rendered, so the grid takes its focus back, or arrows, F2, Delete and Ctrl+S
     /// would reach nothing.
-    fn drop_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_editor(&mut self, why: &str, window: &mut Window, cx: &mut Context<Self>) {
         let editor_focused = self
             .cell_editor
             .read(cx)
@@ -3123,7 +3126,7 @@ impl ResultsPane {
             return;
         }
         if self.cell_editor.read(cx).value() != self.cell_opened.1 {
-            say_dropped(&self.cell_opened.0, window, cx);
+            say_dropped(&self.cell_opened.0, why, window, cx);
         }
         self.note_cell(false, cx);
         if editor_focused {
@@ -3141,7 +3144,7 @@ impl ResultsPane {
             self.drop_record_edit(window, cx);
             self.follow_record_row(self.inserted, inserted, window, cx);
             self.inserted = inserted;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
                 t.delegate_mut().range = None;
@@ -3203,7 +3206,7 @@ impl ResultsPane {
             self.built = key;
             // The note belongs to the result it was raised on; a run or another result drops it.
             self.readonly = None;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.drop_record_edit(window, cx);
             let stmt = key.map_or(usize::MAX, |(_, ix, ..)| ix);
             self.table.update(cx, |t, cx| {
@@ -3237,7 +3240,7 @@ impl ResultsPane {
                     self.close_filter_field(window, cx);
                 }
                 self.forget_hidden_refusal(cx);
-                self.drop_editor(window, cx);
+                self.drop_editor("the shown columns changed", window, cx);
             }
             self.table.update(cx, |t, cx| {
                 if moved {
@@ -3253,7 +3256,7 @@ impl ResultsPane {
         let sort = key.and_then(|(_, ix, ..)| self.model.read(cx).results()[ix].store.local_sort());
         if sort != self.built_sort {
             self.built_sort = sort;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.drop_record_edit(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
@@ -3271,7 +3274,7 @@ impl ResultsPane {
             let left_to = self.left_to.take();
             let left_to = left_to.filter(|&(row, col)| marked == TableSelection::Cell(row, col));
             self.close_grid_menu(window, cx);
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.drop_record_edit(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;

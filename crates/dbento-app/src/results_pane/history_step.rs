@@ -7,6 +7,7 @@ use gpui_kit::{App, Context, Focusable as _, Window};
 use super::ResultsPane;
 use crate::grid::data_col;
 use crate::record_form::OpenField;
+use crate::staged::GridRow;
 use crate::ui;
 
 /// What an open editor's text waits for.
@@ -138,9 +139,20 @@ impl ResultsPane {
     // with what its text waits for.
     fn open_columns(&self, cx: &App) -> Vec<(String, Holds)> {
         // The cell editor only ever opens on the browse result, which is result 0.
-        let cell = self.editing.and_then(|(_, col)| data_col(col));
-        // A cell takes any text.
-        let cell = cell.map(|col| (0, col, Holds::Stages));
+        let cell = self
+            .editing
+            .and_then(|(row, col)| Some((row, data_col(col)?)));
+        // A cell takes any text, unless its row is to go.
+        let cell = cell.map(|(row, col)| {
+            let m = self.model.read(cx);
+            let deleted = matches!(m.grid_row(row), GridRow::Loaded(r) if m.edits().is_deleted(r));
+            let holds = if deleted {
+                Holds::Deleted
+            } else {
+                Holds::Stages
+            };
+            (0, col, holds)
+        });
         let fields = self.forms().filter_map(|form| {
             let form = form.read(cx);
             let holds = match form.stages(cx) {

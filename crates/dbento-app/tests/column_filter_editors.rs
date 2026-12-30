@@ -2,7 +2,7 @@
 //! that is no browsed table and an editor needs one that is, so they meet only where the SQL is
 //! edited under an open editor. The first letter asks then, and no text lands on another row.
 use crate::open_editors::{
-    T_SQL, clicked, field, inspected, staged, type_in_field, type_in_inspector,
+    T_SQL, clicked, field, inspected, inspector_form, staged, type_in_field, type_in_inspector,
 };
 use crate::support::filter::{FIELD, pane, selection, typed};
 use crate::support::loaded_filter::{narrow, rest, shown};
@@ -66,16 +66,33 @@ fn inspected_id(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Open {
     Cell,
+    /// Text that is no value of its column.
     Inspector,
+    /// Text that is one, which only the edited SQL keeps from being staged; the record's too.
+    InspectorValid,
     Record,
 }
-const OPEN: [Open; 3] = [Open::Cell, Open::Inspector, Open::Record];
+const OPEN: [Open; 4] = [
+    Open::Cell,
+    Open::Inspector,
+    Open::InspectorValid,
+    Open::Record,
+];
 
 fn open(cx: &mut TestAppContext, o: &Opened, what: Open) {
     match what {
         Open::Cell => type_in_cell(cx, o, 0),
         Open::Inspector => type_in_inspector(cx, o),
-        // Valid text, which only the edited SQL keeps from being staged.
+        Open::InspectorValid => {
+            type_in_inspector(cx, o);
+            let form = inspector_form(cx, o);
+            let editor = form.read_with(cx, |f, _| f.editor().clone());
+            cx.update_window(o.win, |_, w, cx| {
+                editor.update(cx, |e, cx| e.set_value("\\x0a", w, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
         Open::Record => type_in_field(cx, o, 1, "typed"),
     }
 }
@@ -94,7 +111,7 @@ fn text(cx: &mut TestAppContext, o: &Opened, what: Open) -> Option<(usize, Strin
             let (_, col) = p.editing()?;
             Some((col, p.cell_editor().read(cx).value().to_string()))
         }),
-        Open::Inspector => inspected(cx, o),
+        Open::Inspector | Open::InspectorValid => inspected(cx, o),
         Open::Record => field(cx, o),
     }
 }
@@ -128,7 +145,9 @@ fn the_first_letter_asks_about_open_text_and_keep_takes_it_back(cx: &mut TestApp
         assert_eq!(text(cx, &o, what), before, "{what:?}: the text is not");
         assert_eq!((shown(cx, &o), staged(cx, &o)), (2, 0), "{what:?}");
         assert_eq!(label_of(cx, o.win, "notice"), None, "{what:?}");
-        type_letter(cx, &o);
+        // The filter field has the keys again.
+        cx.simulate_input(o.win, "a");
+        cx.run_until_parked();
         assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{what:?}: again");
     }
 }
@@ -219,6 +238,13 @@ fn a_held_text_waits_for_an_editor_opened_meanwhile(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(o.win, "enter");
     cx.run_until_parked();
     assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "Enter asks");
+    click_id(cx, o.win, "discard-keep");
+    assert_eq!(typed(cx, &o), "a", "it stays typed");
+    cx.simulate_keystrokes(o.win, "escape");
+    rest(cx);
+    assert_eq!((typed(cx, &o), question(cx, &o)), (String::new(), None));
+    assert!(editing(cx, &o).is_some(), "taking it back moves no row");
+    type_letter(cx, &o);
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), text(cx, &o, Open::Cell)), (1, None));
@@ -251,6 +277,28 @@ fn a_text_never_entered_does_not_filter_by_itself(cx: &mut TestAppContext) {
             type_letter(cx, &o);
             assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{at}");
         }
+    }
+}
+
+/// Should a filter land under an editor all the same, the text goes with its rows and says so. No
+/// way in the app leads there, so the model is told that nothing is open.
+#[gpui_kit::test]
+fn a_filter_that_lands_unasked_drops_the_text_with_a_notice(cx: &mut TestAppContext) {
+    for what in [Open::Cell, Open::Inspector, Open::InspectorValid] {
+        let o = left_open(cx, what);
+        let view = match what {
+            Open::Cell => pane(cx, &o).entity_id(),
+            _ => inspector_form(cx, &o).entity_id(),
+        };
+        let m = o.model(cx);
+        m.update(cx, |m, _| m.note_editor(view, false));
+        narrow(cx, &m, 0, 1, "=a");
+        assert_eq!((shown(cx, &o), text(cx, &o, what)), (1, None), "{what:?}");
+        let says = label_of(cx, o.win, "notice").expect("a notice");
+        assert!(says.ends_with("its rows changed."), "{what:?}: {says}");
+        browse_again(cx, &o);
+        cx.simulate_keystrokes(o.win, "enter");
+        assert_eq!((staged(cx, &o), text(cx, &o, what)), (0, None), "{what:?}");
     }
 }
 
