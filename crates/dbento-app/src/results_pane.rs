@@ -1383,7 +1383,12 @@ impl ResultsPane {
                 let (stmt, row) = self.record.read(cx).shown();
                 (row < self.record_rows(stmt, cx)).then_some(row)
             }
-            ResultView::Grid => self.grid_row_selected(cx),
+            // The kit's selection is not bounded by the rows shown.
+            ResultView::Grid => {
+                let stmt = self.table.read(cx).delegate().stmt;
+                self.grid_row_selected(cx)
+                    .filter(|&row| row < self.record_rows(stmt, cx))
+            }
             ResultView::Plan => None,
         }
     }
@@ -2463,8 +2468,9 @@ impl ResultsPane {
 
     /// Exports the `picked` result to `path` as SQL INSERT into its single table, once its
     /// columns are named. A run or filter that replaced its rows while the dialog was open fails it
-    /// as it fails every format; one that replaces it while the columns are named drops it
-    /// silently, as Copy as INSERT does. A result with no table, or none of its columns, says so.
+    /// as it fails every format, and so does a filter that changes while the columns are named; a
+    /// run that starts then drops it silently, as Copy as INSERT does. A result with no table, or
+    /// none of its columns, says so.
     fn export_as_insert(
         &mut self,
         picked: Picked,
@@ -5185,7 +5191,7 @@ struct PlanKey {
 type RowLayout = (u64, Option<u64>, usize);
 
 /// The filter the shown rows of result `stmt` follow.
-fn filter_mark(m: &TabModel, stmt: usize) -> Option<u64> {
+pub(crate) fn filter_mark(m: &TabModel, stmt: usize) -> Option<u64> {
     m.results().get(stmt)?.store.filter_mark()
 }
 

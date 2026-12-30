@@ -466,7 +466,7 @@ impl ResultStore {
 
     /// The loaded row that shown row `row` reads under any column filter and local sort; None
     /// past the shown rows.
-    fn loaded_row(&self, row: u64) -> Option<u64> {
+    pub(crate) fn loaded_row(&self, row: u64) -> Option<u64> {
         if row >= self.shown() {
             return None;
         }

@@ -55,7 +55,7 @@ pub fn copy_text(store: &ResultStore, sel: TableSelection) -> Option<String> {
             let fields: Vec<String> = (0..store.shown())
                 .filter_map(|row| store.cell(row, col).map(field))
                 .collect();
-            Some(fields.join("\n"))
+            (!fields.is_empty()).then(|| fields.join("\n"))
         }
     }
 }

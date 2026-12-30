@@ -5,6 +5,7 @@ use crate::support::{
     MANY, Opened, click_id, grid_offset, grid_table, label_of, opened, present, wait_real,
 };
 use dbento_app::copy::copy_text;
+use dbento_app::grid_menu::{GridTarget, menu_sections};
 use dbento_app::results_pane::ResultView;
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
@@ -36,6 +37,30 @@ fn a_copy_holds_shown_rows_only(cx: &mut TestAppContext) {
         copied(cx, &o, "shift-end shift-right shift-right secondary-c"),
         "3\tJoanna\ty\n1\tann\tx",
         "every shown row, in the order shown"
+    );
+}
+
+#[gpui_kit::test]
+fn a_column_without_shown_rows_copies_nothing(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    let copies = |cx: &mut TestAppContext| {
+        m.read_with(cx, |m, cx| {
+            menu_sections(m, 0, GridTarget::Header(2), cx)
+                .into_iter()
+                .flat_map(|s| s.entries)
+                .filter(|e| e.id.starts_with("grid-menu-copy") && e.enabled)
+                .count()
+        })
+    };
+    assert_eq!(copies(cx), 6, "every copy is offered");
+    narrow(cx, &m, 0, 1, "nowhere");
+    assert_eq!(copies(cx), 0, "nothing is left to copy");
+    grid_table(cx, &o).update(cx, |t, cx| t.set_selection(TableSelection::Column(2), cx));
+    assert_eq!(
+        copied(cx, &o, "secondary-c"),
+        "before",
+        "the clipboard stays"
     );
 }
 
@@ -151,6 +176,15 @@ fn the_inspector_reads_the_row_shown_there_now(cx: &mut TestAppContext) {
         label_of(cx, o.win, "inspector-title").as_deref(),
         Some("Row 1"),
         "a place in the shown rows"
+    );
+    narrow(cx, &m, 0, 1, "nowhere");
+    // The kit takes a cell of a row that is not there.
+    grid_table(cx, &o).update(cx, |t, cx| t.set_selection(TableSelection::Cell(0, 2), cx));
+    cx.run_until_parked();
+    assert_ne!(
+        label_of(cx, o.win, "inspector-title").as_deref(),
+        Some("Row 1"),
+        "no row shows there"
     );
 }
 

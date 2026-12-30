@@ -128,7 +128,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
         GridTarget::Cell(row, _) => row
             .checked_sub(inserted)
             .is_some_and(|r| (r as u64) < store.shown()),
-        GridTarget::Header(col) => data_col(col).is_some(),
+        GridTarget::Header(col) => data_col(col).is_some() && store.shown() > 0,
         GridTarget::Field | GridTarget::Below => false,
     };
     let sql = copyable && insert_table(m, stmt).is_some();

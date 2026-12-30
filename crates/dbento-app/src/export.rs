@@ -302,9 +302,10 @@ impl Failed {
     }
 }
 
-/// Every shown row of `store`, all loaded ones without a filter, as `format`, CSV and TSV formula cells escaped when
-/// `escape_formulas` asks, through a [`Landing`], so a reader never sees half a file and a failed
-/// export leaves the old one whole. A database file and a read-only one are refused.
+/// Every shown row of `store`, all loaded ones without a filter, as `format`, CSV and TSV formula
+/// cells escaped when `escape_formulas` asks, through a [`Landing`], so a reader never sees half a
+/// file and a failed export leaves the old one whole. A database file and a read-only one are
+/// refused.
 pub fn export_rows(
     store: &ResultStore,
     format: &dbento_core::export::ExportFormat,

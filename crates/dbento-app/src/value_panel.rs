@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::export::land_error_text;
 use crate::objects::size_words;
 use crate::query_tab::QueryTab;
-use crate::results_pane::CursorCell;
+use crate::results_pane::{CursorCell, filter_mark};
 use crate::scroll::scroll_list;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
@@ -57,9 +57,17 @@ fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
     }
 }
 
-/// The filter the rows of `at`'s result follow.
-fn filter_mark(m: &TabModel, at: &CursorCell) -> Option<u64> {
-    m.results().get(at.stmt)?.store.filter_mark()
+/// The local sort of `at`'s result and the loaded row that `at` shows, which rows arriving under
+/// a sort can change.
+fn standing(m: &TabModel, at: &CursorCell) -> (Option<(usize, bool)>, Option<u64>) {
+    let Some(store) = m.results().get(at.stmt).map(|r| &r.store) else {
+        return (None, None);
+    };
+    let loaded = match at.row {
+        GridRow::Loaded(row) => store.loaded_row(row),
+        GridRow::Inserted(_) => None,
+    };
+    (store.local_sort(), loaded)
 }
 
 /// Why the model will not let the panel change the cell at `at`, or None.
@@ -114,8 +122,9 @@ struct Target {
 }
 
 // A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
-// (it decides which row is at a position), the staged edits' stamp, the position and the shown slice's address and length, so a re-staged or reloaded value reads as
-// a new cell. Stamps only ever compare for equality: undo brings an older one back.
+// (it decides which row is at a position), the staged edits' stamp, the position and the shown
+// slice's address and length, so a re-staged or reloaded value reads as a new cell. Stamps
+// only ever compare for equality: undo brings an older one back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
@@ -136,7 +145,7 @@ impl CellKey {
         };
         Self {
             run: m.run_id(),
-            filter: filter_mark(m, &at),
+            filter: filter_mark(m, at.stmt),
             stamp: m.edits().stamp(),
             at,
             cell,
@@ -558,7 +567,8 @@ impl ValuePanel {
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file;
-    /// the value is read from the model once the dialog closes, on an unchanged run and filter.
+    /// the value is read from the model once the dialog closes, if the same row still
+    /// shows there under the same run, filter and sort.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
             &self.state,
@@ -578,6 +588,7 @@ impl ValuePanel {
             (None, GridRow::Inserted(ix)) => model.read(cx).edits().new_row_id(ix),
             (None, GridRow::Loaded(_)) => None,
         };
+        let stood = standing(model.read(cx), &at);
         self.file_error = None;
         cx.notify();
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
@@ -594,7 +605,9 @@ impl ValuePanel {
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                let same = m.run_id() == key.run && filter_mark(m, &at) == key.filter;
+                let same = m.run_id() == key.run
+                    && filter_mark(m, at.stmt) == key.filter
+                    && standing(m, &at) == stood;
                 let row = draft_row(m, at.row, row_id).filter(|_| same)?;
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });

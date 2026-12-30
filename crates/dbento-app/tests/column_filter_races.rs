@@ -3,11 +3,12 @@ use crate::support::loaded_filter::{narrow, queried};
 use crate::support::{self, Opened, click_id, label_of, present, wait_real};
 use crate::value_panel::{press, select};
 use dbento_app::results_pane::ResultsPane;
+use dbento_app::runner::Event;
 use dbento_app::tab_model::TabModel;
 use dbento_core::RelationRef;
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
+use gpui_kit::{AppContext as _, ClipboardItem, Context, TestAppContext};
 
 const CHANGED: &str = "Export failed: the result changed while choosing the file";
 
@@ -178,28 +179,120 @@ fn the_record_view_shows_the_document_of_the_row_there_now(cx: &mut TestAppConte
     }
 }
 
-/// The value panel reads the cell again once the file is chosen; by then another row may be there.
-#[gpui_kit::test]
-fn a_filter_changed_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) {
+/// Saves the value at row 1 of the rows filtered by "ann" with `change` made while the file is
+/// being chosen, and gives what was written.
+fn save_value_over(
+    cx: &mut TestAppContext,
+    change: impl FnOnce(&mut TabModel, &mut Context<TabModel>),
+) -> Option<String> {
     let o = queried(cx);
     let m = o.model(cx);
     o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    m.update(cx, |m, cx| {
+        assert!(m.sort_loaded(0, 0, Some(false), cx), "sorted")
+    });
     narrow(cx, &m, 0, 1, "ann");
-    for (change, want) in [(false, Some("Joanna")), (true, None)] {
-        select(cx, &o, 1, 1);
-        press(cx, &o, "value-panel-save-file");
-        if change {
-            m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
-            cx.run_until_parked();
-        }
-        let out = o.files.path().join(format!("value-{change}.txt"));
-        let target = out.clone();
-        cx.simulate_new_path_selection(move |_| Some(target));
-        // A refusal leaves its word in the panel, or with no cell in it, at least no file.
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            cx.run_until_parked();
-        }
-        assert_eq!(std::fs::read_to_string(&out).ok().as_deref(), want);
+    select(cx, &o, 1, 1);
+    press(cx, &o, "value-panel-save-file");
+    m.update(cx, |m, cx| {
+        change(m, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let out = o.files.path().join("value.txt");
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    // A refusal leaves its word in the panel, or with no cell in it, at least no file.
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
     }
+    std::fs::read_to_string(&out).ok()
+}
+
+/// Adds a row to the first result, as a stream still running does.
+fn arrive(m: &mut TabModel, sql: &str) {
+    for batch in support::batches(sql).1 {
+        m.apply(Event::Batch {
+            run_id: m.run_id(),
+            stmt: 0,
+            batch,
+        });
+    }
+}
+
+/// The value panel reads the cell again once the file is chosen; by then another row may be there.
+#[gpui_kit::test]
+fn a_filter_changed_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) {
+    let kept = save_value_over(cx, |_, _| {});
+    assert_eq!(kept.as_deref(), Some("Joanna"));
+    let cleared = save_value_over(cx, |m, cx| m.clear_loaded_filters(0, cx));
+    assert_eq!(cleared, None);
+}
+
+#[gpui_kit::test]
+fn a_filter_and_sort_that_leave_the_row_there_keep_the_value(cx: &mut TestAppContext) {
+    let below = save_value_over(cx, |m, _| {
+        arrive(m, "SELECT 9 AS id, 'Hanna' AS name, 'n' AS note")
+    });
+    assert_eq!(below.as_deref(), Some("Joanna"));
+}
+
+#[gpui_kit::test]
+fn a_sort_changed_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) {
+    let turned = save_value_over(cx, |m, cx| {
+        assert!(m.sort_loaded(0, 0, Some(true), cx));
+    });
+    assert_eq!(turned, None);
+}
+
+#[gpui_kit::test]
+fn a_row_that_arrives_above_in_the_file_dialog_refuses_the_value(cx: &mut TestAppContext) {
+    let above = save_value_over(cx, |m, _| {
+        arrive(m, "SELECT 0 AS id, 'Hanna' AS name, 'n' AS note")
+    });
+    assert_eq!(above, None);
+}
+
+/// Postgres names the columns through the session, held up here until the filter has changed.
+#[gpui_kit::test]
+fn a_filter_changed_while_an_insert_names_its_columns_refuses_the_export(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, dir, spec) = rt.block_on(support::pg_spec(""));
+    let admin = rt.block_on(async {
+        let admin = db.admin().await;
+        admin
+            .batch_execute(
+                "CREATE TABLE t(a int, b text); INSERT INTO t VALUES (1, 'x'), (2, 'y');",
+            )
+            .await
+            .unwrap();
+        admin
+    });
+    let model = cx.new(|_| TabModel::new(spec));
+    let m = model.clone();
+    let (win, _pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
+    model.update(cx, |m, cx| m.run("SELECT a AS n, b FROM t".into(), cx));
+    wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
+    narrow(cx, &model, 0, 1, "y");
+    click_id(cx, win, "result-export");
+    click_id(cx, win, "export-save");
+    rt.block_on(admin.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_attribute"))
+        .unwrap();
+    let out = dir.path().join("rows.sql");
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    assert!(!present(cx, win, "notice"), "the columns are being named");
+    model.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
+    rt.block_on(admin.batch_execute("ROLLBACK")).unwrap();
+    wait_real(cx, "the notice", |cx| present(cx, win, "notice"));
+    assert_eq!(label_of(cx, win, "notice").as_deref(), Some(CHANGED));
+    assert!(!out.exists(), "nothing is written");
 }

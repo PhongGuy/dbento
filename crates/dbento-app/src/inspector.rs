@@ -163,8 +163,8 @@ impl Inspector {
         self.form.as_ref()
     }
 
-    /// Points the form at the followed row. A new run, result, sort, filter or inserted-row count first
-    /// drops its open field unstaged, as the results pane does, since its row would address
+    /// Points the form at the followed row. A new run, result, sort, filter or inserted-row count
+    /// first drops its open field unstaged, as the results pane does, since its row would address
     /// different data.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(tab), Some(form)) = (&self.tab, &self.form) else {
