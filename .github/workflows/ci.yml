@@ -102,6 +102,11 @@ jobs:
       # Thread stacks and the C parser's depth differ per platform, and so do file identities, so those tests run here too.
       - name: ProxyCommand, shell command, parse stack and file identity tests
         run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'
+      # The app bundle is swapped in one step, which only a real APFS disk can show for macOS.
+      - name: Updater tests
+        run: >-
+          cargo test --locked -p dbento-core --no-default-features --features update
+          --lib --test integration -- update:: update_install::
 
   each-feature:
     runs-on: ubuntu-26.04

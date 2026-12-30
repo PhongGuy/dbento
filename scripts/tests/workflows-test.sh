@@ -129,6 +129,9 @@ test_ci_macos_runs_locked_clippy() {
     || fail "macOS clippy line"
   grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'" "$CI" \
     || fail "macOS core tests line"
+  # Only this runner swaps a bundle on APFS.
+  grep -qxF '        run: cargo test --locked -p dbento-core --no-default-features --features update --lib --test integration -- update:: update_install::' \
+    <<<"$(job_runs "$CI" macos-clippy)" || fail "macOS updater tests line"
 }
 
 # Each engine feature builds on its own, so a cfg gap under reduced features fails CI; the
