@@ -906,7 +906,8 @@ mod unix {
         // The last look before a push asks git twice who deleted what.
         assert_eq!(calls(&|w| remove(w, &[A])), edit + 2, "one deleted file");
         let rules = "queries/private/\n*.tmp\n";
-        assert_eq!(calls(&|w| write(w, ".gitignore", rules)), edit, "the rules");
+        // What they hid until then is judged once more after the commit.
+        assert_eq!(calls(&|w| write(w, ".gitignore", rules)), edit + 1, "rules");
     }
 
     #[test]

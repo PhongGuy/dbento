@@ -6,15 +6,15 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use super::commit::{WORKSPACE_PATHS, local, rev, sendable};
-use super::left_out::{is_no_other, our_name};
+use super::left_out::{hidden, is_no_other, our_name};
 use super::lock::{git_dir, hold};
 use super::rules::hid_by;
-use super::shape::{paths, under};
+use super::shape::{Spot, folders_of, paths, spot, under};
 use super::way::first;
 use super::{GitError, GitOptions, SyncError};
 use crate::team::{Binding, Role};
@@ -71,6 +71,9 @@ pub(super) enum Answer {
     Open,
     /// It stays here.
     Kept,
+    /// It is the team's and has just moved here with its connection, so nothing holds it back. The
+    /// commit that has it ends this.
+    Moved,
 }
 
 /// A path that was hidden, with a trailing `/` when it was a folder.
@@ -94,8 +97,10 @@ fn folded(path: &[u8]) -> Vec<u8> {
     let path = path.strip_suffix(b"/").unwrap_or(path);
     let mut out = Vec::with_capacity(path.len());
     for chunk in path.utf8_chunks() {
-        // By way of the capital, as some letters have two small forms.
-        let chars = chunk.valid().chars().flat_map(char::to_uppercase);
+        // By way of the capital, as some letters have two small forms, and first of the small one, as
+        // some have two capitals.
+        let chars = chunk.valid().chars().flat_map(char::to_lowercase);
+        let chars = chars.flat_map(char::to_uppercase);
         let text: String = chars.flat_map(char::to_lowercase).collect();
         out.extend(text.as_bytes());
         out.extend(chunk.invalid());
@@ -111,7 +116,17 @@ impl Note {
         let entry = &self.entries[&key[..end]];
         // The answer about a file says nothing of a folder that took its place.
         let itself = end == key.len() || entry.path.ends_with(b"/");
-        Some(if itself { entry.answer } else { Answer::Open })
+        match entry.answer {
+            Answer::Moved if itself => None,
+            answer if itself => Some(answer),
+            _ => Some(Answer::Open),
+        }
+    }
+
+    /// Whether `path` is a file of the team's that has just moved there.
+    pub(super) fn has_moved(&self, path: &[u8]) -> bool {
+        let entry = self.entries.get(&folded(path));
+        entry.is_some_and(|e| e.answer == Answer::Moved)
     }
 
     /// How much of `key` is the longest entry that fits.
@@ -176,6 +191,7 @@ impl Note {
             let mark = match entry.answer {
                 Answer::Open => b"? ",
                 Answer::Kept => b"k ",
+                Answer::Moved => b"m ",
             };
             [mark.as_slice(), &entry.path].concat()
         });
@@ -211,6 +227,7 @@ impl Note {
                 }
                 b"? " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Open),
                 b"k " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Kept),
+                b"m " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Moved),
                 _ => {
                     let id = record.strip_prefix(b"head ");
                     let id = id.and_then(|id| std::str::from_utf8(id).ok());
@@ -318,11 +335,13 @@ impl PrivateHold {
     }
 }
 
-/// How long a rename in the app waits for a sync to be done with the note, and for each git call.
+/// How long a rename in the app waits for a sync to be done with the note, and how long all its git
+/// calls may take together, as it runs on the UI thread.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
 /// Notes that what is private in `queries/<old>/` is so in `queries/<new>/` too, with the user's
-/// answers. The old entries stay, as nothing has moved yet.
+/// answers, and that the team's files there are the team's under the new name. The old entries stay, as
+/// nothing has moved yet.
 pub(crate) fn carry(
     dir: &Path,
     old: &str,
@@ -332,12 +351,14 @@ pub(crate) fn carry(
     let opts = &GitOptions {
         lock_wait: opts.lock_wait.min(RENAME_WAIT),
         timeout: opts.timeout.min(RENAME_WAIT),
+        deadline: Some(Instant::now() + RENAME_WAIT),
         ..opts.clone()
     };
     let mut book = Notebook::open(dir, opts)?;
     book.look(dir, opts)?;
     // The old rules say nothing of the new name, so what they alone hid is judged now.
-    let from = folded(format!("queries/{old}").as_bytes());
+    let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
+    let from = folded(old.as_bytes());
     let mut files = sendable(dir, opts)?;
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
     if let Some(head) = rev(dir, "HEAD", opts)? {
@@ -347,7 +368,16 @@ pub(crate) fn carry(
             book.note.add(&path);
         }
     }
-    book.note.carry(&from, format!("queries/{new}").as_bytes());
+    book.note.carry(&from, new.as_bytes());
+    for path in paths(&local(&["ls-files", "-z", "--", &old], dir, opts)?) {
+        // One that is gone here does not move.
+        if let Some(rest) = path.strip_prefix(old.as_bytes())
+            && spot(dir, path)? != Spot::Missing
+        {
+            let to = [new.as_bytes(), rest].concat();
+            book.note.put(to, Answer::Moved);
+        }
+    }
     book.save()?;
     Ok(PrivateHold { _book: Some(book) })
 }
@@ -390,8 +420,9 @@ pub(super) fn hidden_since(
         return Ok(BTreeSet::new());
     }
     let since = |from: Option<&str>| {
-        let mut commits: Vec<String> = from.into_iter().chain([head]).map(str::to_owned).collect();
+        let mut commits = vec![head.to_owned()];
         if from != Some(head) {
+            commits.extend(from.map(str::to_owned));
             let range = from.map_or_else(|| head.to_owned(), |from| format!("{from}..{head}"));
             let list = [
                 "--no-literal-pathspecs",
@@ -520,14 +551,27 @@ impl Notebook {
             "--",
         ];
         let status = local(&[&status, &WORKSPACE_PATHS[..]].concat(), dir, opts)?;
+        let (mut files, mut folders) = (Vec::new(), BTreeSet::new());
         for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
-            let is_noise = match path.strip_suffix(b"/") {
-                Some(folder) => our_name(folder).is_some(),
-                None => is_no_other(path),
-            };
-            if !is_noise {
-                self.note.add(path);
+            match path.strip_suffix(b"/") {
+                Some(folder) if our_name(folder).is_none() => self.note.add(path),
+                None if !is_no_other(path) && self.note.answer(path).is_none() => {
+                    files.push(path);
+                    folders.extend(folders_of(path).map(|(_, folder)| folder));
+                }
+                _ => {}
             }
+        }
+        // A folder with a file of the team's in it is told by its files alone, so git is asked about it
+        // by name. Outer folders come first and cover the rest.
+        let hidden = hidden(dir, folders.iter().copied(), opts)?;
+        for folder in folders {
+            if hidden.contains_key(folder) && our_name(folder).is_none() {
+                self.note.add(&[folder, b"/"].concat());
+            }
+        }
+        for path in files {
+            self.note.add(path);
         }
         Ok(())
     }
@@ -545,12 +589,13 @@ impl Notebook {
     ) -> Result<Vec<Vec<u8>>, SyncError> {
         let mut free = new.to_vec();
         free.retain(|path| match self.note.answer(path) {
-            Some(Answer::Kept) => false,
+            Some(Answer::Kept | Answer::Moved) => false,
             Some(Answer::Open) => agreed.contains(path),
             None => true,
         });
         if let Some(head) = head {
-            let unknown = free.iter().filter(|path| !agreed.contains(path));
+            let known = |path: &Vec<u8>| agreed.contains(path) || self.note.has_moved(path);
+            let unknown = free.iter().filter(|path| !known(path));
             let unknown: Vec<&[u8]> = unknown.map(Vec::as_slice).collect();
             let from = self.note.head.as_deref();
             let hidden = hidden_since(dir, from, head, &unknown, opts)?;
@@ -578,6 +623,7 @@ impl Notebook {
         for path in agreed {
             self.note.drop_open(path);
         }
+        self.note.entries.retain(|_, e| e.answer != Answer::Moved);
         if self.note.entries.len() < entries {
             self.look(dir, opts)?;
         }
@@ -696,6 +742,11 @@ mod tests {
         let note = note(None, &[("queries/ÆBLE/ΟΔΟΣ/".as_bytes(), Open)]);
         for path in ["queries/æble/οδος/a", "queries/Æble/οδοσ/a"] {
             assert_eq!(note.answer(path.as_bytes()), Some(Open), "{path}");
+        }
+        for one in ["ß", "ẞ", "SS", "ss"] {
+            for other in ["ß", "ẞ", "SS", "ss"] {
+                assert_eq!(folded(one.as_bytes()), folded(other.as_bytes()));
+            }
         }
     }
 

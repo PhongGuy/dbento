@@ -23,7 +23,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) use base::{InBranch, hold_on_disk, in_branch};
 pub(crate) use clone::set_up;
@@ -58,6 +58,8 @@ pub struct GitOptions {
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
     index: Option<PathBuf>,
+    /// When every call has to be over, whatever its own limit.
+    deadline: Option<Instant>,
     /// The files a sync may delete or empty for the whole team.
     delete: Option<Arc<TeamDeletes>>,
 }
@@ -88,6 +90,7 @@ impl fmt::Debug for GitOptions {
             .field("lock_wait", &self.lock_wait)
             .field("cancel", &self.cancel)
             .field("index", &self.index)
+            .field("deadline", &self.deadline)
             .field("delete", &self.delete)
             .finish()
     }
@@ -102,6 +105,7 @@ impl Default for GitOptions {
             lock_wait: Duration::from_secs(10),
             cancel: None,
             index: None,
+            deadline: None,
             delete: None,
         }
     }

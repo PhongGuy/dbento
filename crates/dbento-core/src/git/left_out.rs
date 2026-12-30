@@ -307,7 +307,7 @@ fn own_rule(rule: &Rule) -> String {
 
 /// A rule by which git ignores a path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Rule {
+pub(super) struct Rule {
     /// The file it is in, as git names it: from the workspace on, or an absolute path.
     file: Vec<u8>,
     line: u32,
@@ -738,7 +738,7 @@ fn always_local(
 
 /// Those of `asked` that git ignores, each with the rule that decides. The index has no say, and a
 /// path need not be there.
-fn hidden<'a>(
+pub(super) fn hidden<'a>(
     dir: &Path,
     asked: impl Iterator<Item = &'a [u8]>,
     opts: &GitOptions,

@@ -136,7 +136,16 @@ pub fn commit_pending(
     }
     let settle = |book: &mut Notebook| {
         // The commit is made, and a note that lags behind it only asks more.
-        if let Ok(Some(made)) = made_on(dir, head.as_deref(), opts) {
+        let Ok(Some((made, rules))) = made_on(dir, head.as_deref(), opts) else {
+            return;
+        };
+        // The commit reads the rules from disk again, so one may have gone after the list was made. What
+        // it hid until then is judged before that commit counts as judged.
+        let judge = |book: &mut Notebook| {
+            let new = new_files(dir, &usable, opts)?;
+            book.judge(dir, &new, &[], Some(&made), opts)
+        };
+        if !rules || judge(book).is_ok() {
             let _ = book.saved(dir, made, follows, &stay, opts);
         }
     };
@@ -165,18 +174,32 @@ pub fn commit_pending(
     saved
 }
 
-/// The branch's tip if that is the one commit made on `parent`; `None` when another program has
-/// committed as well.
+/// The branch's tip if that is the one commit made on `parent`, and whether it changed a
+/// `.gitignore`; `None` when another program has committed as well.
 fn made_on(
     dir: &Path,
     parent: Option<&str>,
     opts: &GitOptions,
-) -> Result<Option<String>, SyncError> {
-    let out = local(&["rev-parse", "HEAD", "HEAD^@"], dir, opts)?;
-    let out = String::from_utf8_lossy(&out);
-    let mut ids = out.lines();
+) -> Result<Option<(String, bool)>, SyncError> {
+    // The commit and its parents, then the files it changed.
+    let tell = [
+        "diff-tree",
+        "--root",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--name-only",
+        "--format=%H %P",
+        "HEAD",
+    ];
+    let out = local(&tell, dir, opts)?;
+    let mut records = paths(&out);
+    let ids = String::from_utf8_lossy(records.next().unwrap_or_default()).into_owned();
+    let mut ids = ids.split_whitespace();
     let made = ids.next().map(str::to_owned);
-    Ok(made.filter(|_| ids.eq(parent)))
+    let made = made.filter(|_| ids.eq(parent));
+    let rules = records.any(|path| is_rules(path.trim_ascii_start()));
+    Ok(made.map(|made| (made, rules)))
 }
 
 /// Every new file that a save would take from `dir` now if there were no rule that hid it before.
@@ -279,7 +302,7 @@ pub(super) fn on_disk_now(
     new.retain(|path| note.answer(path).is_none());
     let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
     let hidden = hidden_since(dir, note.head.as_deref(), head, &all, opts)?;
-    new.retain(|path| !hidden.contains(path));
+    new.retain(|path| !hidden.contains(path) || note.has_moved(path));
     if !new.is_empty() {
         let list = pathspec_file(new.iter().map(Vec::as_slice))?;
         local(&with_paths(&["add"], &list), dir, aside)?;

@@ -749,6 +749,56 @@ mod renamed {
     }
 
     #[test]
+    fn a_file_of_the_team_s_in_a_private_folder_goes_along_to_the_new_name() {
+        const SHARED: &str = "queries/lite/private/shared.sql";
+        const THERE: &str = "queries/next/private/shared.sql";
+        for kept in [true, false] {
+            let sb = Sandbox::new();
+            let w = lite(&sb, RULE);
+            write(&w, SHARED, "the team's\n");
+            write(&w, RULES, "*.tmp\n");
+            stays(&sb, &w, &[OLD, SHARED]);
+            if kept {
+                keep(&w);
+            }
+            sb.git(&w, &["add", SHARED]);
+            synced(&sb, &w);
+            assert!(has(&sb, &[SHARED]));
+            rename(&sb, &w);
+            let asked: &[&str] = if kept { &[] } else { &[NEW] };
+            for _ in 0..2 {
+                synced(&sb, &w);
+                assert_eq!(held(&sb, &w), asked);
+                assert!(has(&sb, &[THERE]) && !has(&sb, &[SHARED]), "kept: {kept}");
+                assert!(!has(&sb, &[NEW]));
+            }
+            // The way through was for that file and that once.
+            sb.git(&w, &["rm", "-q", THERE]);
+            synced(&sb, &w);
+            write(&w, THERE, "my own\n");
+            synced(&sb, &w);
+            assert!(!has(&sb, &[THERE]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_git_ends_the_rename_in_time() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        let plan = plan(&w);
+        let start = Instant::now();
+        let slow = sb.wrapped("sleep 0.7; exec \"$real\" \"$@\"");
+        let got = carry(&sb, &w, &plan, &slow).unwrap_err();
+        assert!(got.to_string().contains("try again"), "{got}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn a_folder_no_team_syncs_has_no_note() {
         let sb = Sandbox::new();
         let w = lite(&sb, RULE);
@@ -876,4 +926,77 @@ mod running {
             .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
         assert_eq!(names(&got), [OWN]);
     }
+}
+/// The note of `w` with every open entry as the user's own.
+fn keep(w: &Path) {
+    let note = read(w, NOTE).unwrap();
+    write(w, NOTE, &note.replace("\0? ", "\0k "));
+}
+
+#[test]
+fn a_team_file_with_the_name_of_a_private_one_leaves_that_alone_and_says_what_to_do() {
+    for kept in [false, true] {
+        let sb = Sandbox::new();
+        let own = "queries/a.local.sql";
+        let w = ruled(&sb, "*.local.sql\n");
+        write(&w, own, "my own secret\n");
+        synced(&sb, &w);
+        let mate = sb.clone_as("mate");
+        sb.teammate(&mate, RULES, Some("*.tmp\n"));
+        stays(&sb, &w, &[own]);
+        if kept {
+            keep(&w);
+        }
+        sb.teammate(&mate, own, Some("theirs\n"));
+        for _ in 0..2 {
+            let got = sync(&sb, &w, &sb.options()).unwrap_err();
+            assert!(matches!(got, SyncError::InTheWay { .. }), "{got:?}");
+            let told = got.to_string();
+            // Renamed inside the workspace, it would be a new file that nobody asks about.
+            assert!(told.contains("Move yours out of the workspace, then sync"));
+            assert!(!told.to_lowercase().contains("rename"), "{told}");
+            assert_eq!(read(&w, own).as_deref(), Some("my own secret\n"));
+        }
+        let out = sb.path().join("mine.sql");
+        fs::rename(w.join(own), &out).unwrap();
+        for _ in 0..2 {
+            synced(&sb, &w);
+            assert_eq!(read(&w, own).as_deref(), Some("theirs\n"));
+            assert_eq!(sb.origin_show(own).as_deref(), Some("theirs\n"));
+            assert_eq!(held(&sb, &w), [""; 0]);
+        }
+        assert_eq!(fs::read_to_string(out).unwrap(), "my own secret\n");
+    }
+}
+
+#[test]
+fn a_private_folder_with_a_file_of_the_team_s_in_it_is_still_a_private_folder() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, HIDE);
+    write(&w, "queries/private/shared.sql", "the team's\n");
+    sb.git(&w, &["add", "-f", "queries/private/shared.sql"]);
+    publish(&sb, &w);
+    write(&w, OWN, "my own\n");
+    synced(&sb, &w);
+    let mate = sb.clone_as("mate");
+    sb.teammate(&mate, RULES, Some("*.tmp\n"));
+    stays(&sb, &w, &[OWN]);
+    write(&w, TWO, "saved the next day\n");
+    stays(&sb, &w, &[OWN, TWO]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_that_goes_between_the_list_and_the_commit_still_counts() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, HIDE);
+    synced(&sb, &w);
+    write(&w, RULES, "queries/private/\n*.tmp\n");
+    let body = "case \" $* \" in *' commit -q --no-gpg-sign '*)\n\
+                mkdir -p queries/private; echo late > queries/private/own.sql\n\
+                printf '*.tmp\\n' > .gitignore;; esac\nexec \"$real\" \"$@\"";
+    let got = sync(&sb, &w, &sb.wrapped(body));
+    assert_eq!(got.unwrap(), SyncOutcome::Synced);
+    assert_eq!(sb.origin_show(RULES).as_deref(), Some("*.tmp\n"));
+    stays(&sb, &w, &[OWN]);
 }
