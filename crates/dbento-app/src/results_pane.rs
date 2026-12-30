@@ -1711,6 +1711,13 @@ impl ResultsPane {
         true
     }
 
+    fn held_notice(&self) -> String {
+        let name = &self.cell_opened.0;
+        format!(
+            "The text typed in \"{name}\" cannot be staged now. Press Escape in the grid to drop it."
+        )
+    }
+
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
     /// Changed text that cannot be staged keeps it open with a notice. Returns whether it closed.
     pub fn finish_edit(
@@ -1724,16 +1731,15 @@ impl ResultsPane {
             return true;
         };
         if stage && self.held_cell(cx).is_some() {
-            let name = &self.cell_opened.0;
-            let text = format!(
-                "The text typed in \"{name}\" cannot be staged now. Press Escape in the grid to drop it."
-            );
+            let text = self.held_notice();
             let kind = ui::NoticeKind::Warning;
             ui::notice(window, cx, ui::Notice { text, kind });
             return false;
         }
         // Cleared first, so the selection events below no longer see an open editor.
         self.set_editing(None, cx);
+        // What it asks for is done.
+        ui::end_notice(self.held_notice(), window, cx);
         if stage && let Some(data) = data_col(col) {
             let text = self.cell_editor.read(cx).value().to_string();
             self.model.update(cx, |m, cx| {

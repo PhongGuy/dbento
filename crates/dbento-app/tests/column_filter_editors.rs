@@ -148,7 +148,7 @@ fn drops(what: Open) -> String {
 }
 fn waits_for(what: Open) -> String {
     let column = column(what);
-    format!("Filter waits. Enter in it drops text in \"{column}\".")
+    format!("Press Enter in the filter to drop the text in \"{column}\".")
 }
 
 #[gpui_kit::test]
@@ -295,7 +295,10 @@ fn the_strip_and_the_question_cut_a_long_name(cx: &mut TestAppContext) {
     edit_sql(cx, &o);
     type_letter(cx, &o);
     let cut = |chars: usize| format!("{}\u{2026}", &name[..chars]);
-    let says = format!("Filter waits. Enter in it drops text in \"{}\".", cut(20));
+    let says = format!(
+        "Press Enter in the filter to drop the text in \"{}\".",
+        cut(16)
+    );
     assert_eq!(waits(cx, &o), Some(says));
     two_lines_at_480(cx, &o);
     enter(cx, &o);

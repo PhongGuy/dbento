@@ -1022,6 +1022,13 @@ pub fn notice(window: &mut Window, cx: &mut App, notice: Notice) {
     window.defer(cx, move |window, cx| push_notice(window, cx, notice));
 }
 
+/// Takes the notice with `text` down, if it is still up; deferred as [`notice`] is.
+pub fn end_notice(text: String, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        window.remove_notification1::<Notice>(SharedString::from(text), cx);
+    });
+}
+
 // Shows `notice` at once, on a window whose toast layer exists.
 fn push_notice(window: &mut Window, cx: &mut App, notice: Notice) {
     let kind = match notice.kind {

@@ -55,7 +55,7 @@ enum Wait {
 
 /// The most of a column's name in the line that a filter waits, which leaves it two lines in a
 /// window of 480 px.
-const WAITS_NAME_CHARS: usize = 20;
+const WAITS_NAME_CHARS: usize = 16;
 
 impl ResultsPane {
     /// The fields' shared input, wired to the drafts and to the setting that hides the row.
@@ -213,7 +213,7 @@ impl ResultsPane {
         }
         let name = self.held_column(cx)?;
         let name = ui::clip_name(&name, WAITS_NAME_CHARS);
-        let why = format!("Filter waits. Enter in it drops text in \"{name}\".");
+        let why = format!("Press Enter in the filter to drop the text in \"{name}\".");
         let color = cx.theme().foreground;
         Some(strip(
             "column-filter-waits",

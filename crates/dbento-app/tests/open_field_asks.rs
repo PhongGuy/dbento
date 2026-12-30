@@ -560,6 +560,7 @@ fn escape_in_the_grid_drops_the_text_a_click_left_behind(cx: &mut TestAppContext
     click_id(cx, o.win, "cell-1-0");
     assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
     assert!(present(cx, o.win, "cell-editor-ring"), "it looks open");
+    assert_eq!(notice(cx, &o).as_deref(), Some(STUCK));
     cx.simulate_keystrokes(o.win, "secondary-c");
     let copied = cx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(copied.as_deref(), Some("2"), "the cell clicked");
@@ -571,6 +572,11 @@ fn escape_in_the_grid_drops_the_text_a_click_left_behind(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(cell_text(cx, &o), None);
     assert!(!present(cx, o.win, "cell-editor-ring"));
+    // It fades out, long before the five seconds after which any notice goes.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(notice(cx, &o), None, "done as asked");
     assert_eq!(chosen(cx), clicked, "the selection stays");
     cx.simulate_keystrokes(o.win, "escape");
     cx.run_until_parked();
