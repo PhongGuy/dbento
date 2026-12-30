@@ -114,16 +114,19 @@ pub fn commit_pending(
     ruled.retain(|path| !has_rules(dir, path));
     let mut unasked: Vec<Vec<u8>> = ruled.into_iter().map(<[u8]>::to_vec).collect();
     let follows = agreed.as_ref().map_or(&[][..], |agreed| &agreed.follows);
-    let mut stay = Vec::new();
+    let (mut stay, mut yes) = (Vec::new(), follows.to_vec());
     if unasked.is_empty() {
-        let free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
+        let mut free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
         book.save()?;
+        let shared = book.shared(&new, opts);
+        free.extend_from_slice(shared);
+        yes.extend_from_slice(shared);
         stay = std::mem::replace(&mut new, free);
         stay.retain(|path| !new.contains(path));
         if let Some(agreed) = &agreed {
             let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
             unasked = agreed.rules.hid(dir, &all, opts)?;
-            unasked.retain(|path| !follows.contains(path));
+            unasked.retain(|path| !yes.contains(path));
         }
     }
     if !unasked.is_empty() {
@@ -146,7 +149,7 @@ pub fn commit_pending(
             book.judge(dir, &new, &[], Some(&made), opts)
         };
         if !rules || judge(book).is_ok() {
-            let _ = book.saved(dir, made, follows, &stay, opts);
+            let _ = book.saved(dir, made, &yes, &stay, opts);
         }
     };
     if new.is_empty() {

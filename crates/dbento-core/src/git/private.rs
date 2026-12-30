@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::commit::{WORKSPACE_PATHS, local, rev, sendable};
+use super::land::undo_landing;
 use super::left_out::{hidden, is_no_other, our_name};
-use super::lock::{git_dir, hold};
+use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::shape::{Spot, folders_of, paths, spot, under};
-use super::way::first;
+use super::way::{few, first};
 use super::{GitError, GitOptions, SyncError};
 use crate::team::{Binding, Role};
+use crate::{Databases, Workspace};
 
 const NOTE: &str = "dbento-private";
 /// The version of the format, the note's first record.
@@ -123,6 +125,11 @@ impl Note {
         }
     }
 
+    /// Whether the user has said that `path` stays on this machine.
+    pub(super) fn is_kept(&self, path: &[u8]) -> bool {
+        self.answer(path) == Some(Answer::Kept)
+    }
+
     /// Whether `path` is a file of the team's that has just moved there.
     pub(super) fn has_moved(&self, path: &[u8]) -> bool {
         let entry = self.entries.get(&folded(path));
@@ -149,14 +156,73 @@ impl Note {
         self.entries.insert(folded(&path), Entry { path, answer });
     }
 
-    /// Takes out every entry that covers `path`, up to the first that is the user's own answer.
-    fn drop_open(&mut self, path: &[u8]) {
+    /// Takes out every entry that covers `path`, up to the first with another answer than the longest.
+    fn drop_covering(&mut self, path: &[u8]) {
         let key = folded(path);
+        let mut is = None;
         while let Some(end) = self.covering(&key) {
-            if self.entries[&key[..end]].answer == Answer::Kept {
+            let answer = self.entries[&key[..end]].answer;
+            if *is.get_or_insert(answer) != answer {
                 break;
             }
             self.entries.remove(&key[..end]);
+        }
+    }
+
+    /// The user keeps `files` here, which open entries cover. A folder of their own is kept whole, with
+    /// what will ever be in it. Of a common one only the files are, and its entry goes.
+    fn keep(&mut self, files: &[Vec<u8>], common: &Common) -> KeptHere {
+        let mut kept = KeptHere::default();
+        let mut gone = BTreeSet::new();
+        for file in files {
+            let (key, mut whole) = (folded(file), false);
+            for (_, folder) in folders_of(&key) {
+                let Some(entry) = self.entries.get_mut(folder) else {
+                    continue;
+                };
+                let name = entry.path.strip_suffix(b"/");
+                // The answer about a file says nothing of a folder that took its place.
+                let is_open = name.is_none() || entry.answer == Answer::Open;
+                let name = [name.unwrap_or(&entry.path), b"/"].concat();
+                let shown = String::from_utf8_lossy(&name).into_owned();
+                if common.has(folder) {
+                    if is_open {
+                        kept.common.insert(shown);
+                        gone.insert(folder.to_vec());
+                    }
+                    continue;
+                }
+                if is_open {
+                    *entry = Entry {
+                        path: name,
+                        answer: Answer::Kept,
+                    };
+                }
+                kept.own.insert(shown);
+                whole = true;
+            }
+            if !whole {
+                self.put(file.clone(), Answer::Kept);
+                kept.files += 1;
+            } else if let Some(entry) = self.entries.get_mut(&key) {
+                entry.answer = Answer::Kept;
+            }
+        }
+        self.entries.retain(|key, _| !gone.contains(key));
+        kept
+    }
+
+    /// Asks again about each folder that was kept whole and is a common one by now.
+    fn ask_about_common(&mut self, dir: &Path) {
+        let is_whole = |e: &Entry| e.answer == Answer::Kept && e.path.ends_with(b"/");
+        if !self.entries.values().any(is_whole) {
+            return;
+        }
+        let common = Common::of(dir);
+        for (key, entry) in &mut self.entries {
+            if is_whole(entry) && common.has(key) {
+                entry.answer = Answer::Open;
+            }
         }
     }
 
@@ -180,9 +246,19 @@ impl Note {
         }
     }
 
-    /// Whether any entry waits for an answer.
-    pub(super) fn has_open(&self) -> bool {
-        self.entries.values().any(|e| e.answer == Answer::Open)
+    /// Whether any entry has this answer. One about a file is open for what is below it.
+    fn has(&self, answer: Answer) -> bool {
+        let is =
+            |e: &Entry| e.answer == answer || (answer == Answer::Open && !e.path.ends_with(b"/"));
+        self.entries.values().any(is)
+    }
+
+    /// Those of `files` with this answer, sorted.
+    fn those_of(&self, files: &[Vec<u8>], answer: Answer) -> Vec<Vec<u8>> {
+        let those = files.iter().filter(|p| self.answer(p) == Some(answer));
+        let mut those: Vec<Vec<u8>> = those.cloned().collect();
+        those.sort_unstable();
+        those
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -242,13 +318,87 @@ impl Note {
     }
 }
 
+/// The folders where Dbento itself puts queries: a new file there is meant for the team.
+struct Common(BTreeSet<Vec<u8>>);
+
+impl Common {
+    /// Those of the workspace `dir`: the roots, and one for each connection it has now and for each
+    /// database that such a one names. Without a `dbento.toml` that can be read, the roots alone.
+    fn of(dir: &Path) -> Common {
+        let mut all = BTreeSet::from([b"queries".to_vec(), b"snippets".to_vec()]);
+        let ws = Workspace::open(dir).ok();
+        for connection in ws.iter().flat_map(|ws| ws.connections()) {
+            let folder = format!("queries/{}", connection.name());
+            if let Some(Databases::Listed(names)) = connection.databases() {
+                all.extend(
+                    names
+                        .iter()
+                        .map(|n| folded(format!("{folder}/{n}").as_bytes())),
+                );
+            }
+            all.insert(folded(folder.as_bytes()));
+        }
+        Common(all)
+    }
+
+    /// Whether the [`folded`] path `folder` is one.
+    fn has(&self, folder: &[u8]) -> bool {
+        self.0.contains(folder)
+    }
+}
+
+/// What the user has just kept on this machine. Its text tells what becomes of new files beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeptHere {
+    /// The folders kept whole, each with a `/` at its end.
+    own: BTreeSet<String>,
+    /// How many files are kept by themselves.
+    files: usize,
+    /// The folders of some of those that stood for all in them until now.
+    common: BTreeSet<String>,
+}
+
+impl fmt::Display for KeptHere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = |folders: &BTreeSet<String>| {
+            let folders: Vec<String> = folders.iter().cloned().collect();
+            few(&folders)
+        };
+        if !self.own.is_empty() {
+            let own = named(&self.own);
+            write!(f, "Kept here. New files in {own} stay here too.")?;
+            if self.files > 0 {
+                f.write_str(" ")?;
+            }
+        }
+        if self.files > 0 {
+            let files = if self.files == 1 { "file" } else { "files" };
+            let common = if self.common.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", named(&self.common))
+            };
+            let count = self.files;
+            write!(
+                f,
+                "Kept here: {count} {files}. New files{common} go to the team."
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Files that a rule kept on this machine and that no rule hides any more. A sync leaves them here
-/// until the user has said whether they go to the team. Its text is the question.
+/// until the user has said whether they go to the team, or for good once the user keeps them. Its text
+/// is the question, or tells that they are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldBack {
     /// Sorted, and never empty.
     files: Vec<Vec<u8>>,
+    /// Whether the user has said that they stay.
+    kept: bool,
 }
 
 impl HeldBack {
@@ -273,7 +423,10 @@ impl fmt::Display for HeldBack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let paths = self.paths();
         let named = first(&paths, 2);
-        if paths.len() == 1 {
+        if self.kept {
+            let files = if paths.len() == 1 { "file" } else { "files" };
+            write!(f, "kept here by you: {} {files}", paths.len())
+        } else if paths.len() == 1 {
             write!(
                 f,
                 "{named} stays on this machine for now. A rule that hid it is gone. Share it with \
@@ -296,20 +449,62 @@ pub(crate) fn held_back(
     binding: &Binding,
     opts: &GitOptions,
 ) -> Result<Option<HeldBack>, SyncError> {
+    with_answer(binding, Answer::Open, opts)
+}
+
+/// The files that would go with a sync of `binding` if the user had not kept them here, as
+/// [`held_back`] finds those without an answer.
+pub(crate) fn kept(binding: &Binding, opts: &GitOptions) -> Result<Option<HeldBack>, SyncError> {
+    with_answer(binding, Answer::Kept, opts)
+}
+
+fn with_answer(
+    binding: &Binding,
+    answer: Answer,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, SyncError> {
     let dir = binding.dir.as_path();
     match binding.role {
         Role::Read => return Ok(None),
         Role::Write => {}
     }
-    if !read(dir, opts)?.has_open() {
+    if !read(dir, opts)?.has(answer) {
         return Ok(None);
     }
     // First the files, then the note, so that it knows of all that was moved up to then.
-    let mut files = sendable(dir, opts)?;
-    let note = read(dir, opts)?;
-    files.retain(|path| note.answer(path) == Some(Answer::Open));
-    files.sort_unstable();
-    Ok(Some(HeldBack { files }).filter(|held| !held.files.is_empty()))
+    let files = sendable(dir, opts)?;
+    let files = read(dir, opts)?.those_of(&files, answer);
+    let kept = answer == Answer::Kept;
+    Ok(Some(HeldBack { files, kept }).filter(|held| !held.files.is_empty()))
+}
+
+/// Keeps the files that [`held_back`] tells of on this machine, for good. `None` when there are none.
+pub(crate) fn keep_here(
+    binding: &Binding,
+    opts: &GitOptions,
+) -> Result<Option<KeptHere>, SyncError> {
+    let dir = binding.dir.as_path();
+    match binding.role {
+        Role::Read => return Ok(None),
+        Role::Write => {}
+    }
+    // What a landing has written by halves is none of the user's files.
+    let _lock = repo_lock(dir, opts)?;
+    undo_landing(dir, opts)?;
+    let mut book = Notebook::open(dir, opts)?;
+    book.look(dir, opts)?;
+    let asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
+    if asked.is_empty() {
+        book.save()?;
+        return Ok(None);
+    }
+    let kept = book.note.keep(&asked, &Common::of(dir));
+    if !kept.common.is_empty() {
+        // What a rule still hides there gets an entry of its own.
+        book.look(dir, opts)?;
+    }
+    book.save()?;
+    Ok(Some(kept))
 }
 
 /// Notes what git hides in `dir` now. It never says that anything was judged.
@@ -476,7 +671,9 @@ fn load(path: &Path) -> Result<Note, SyncError> {
 
 /// What the note of `dir` says now. Takes no lock and writes nothing.
 pub(super) fn read(dir: &Path, opts: &GitOptions) -> Result<Note, SyncError> {
-    load(&place(dir, opts)?)
+    let mut note = load(&place(dir, opts)?)?;
+    note.ask_about_common(dir);
+    Ok(note)
 }
 
 /// Puts `bytes` at `path` in one step, by way of a file beside it. `after` is told of each step, and
@@ -528,13 +725,29 @@ impl Notebook {
                 why: NoteTrouble::Unwritable(e.to_string()),
             }
         })?;
-        let note = load(&path)?;
+        let on_disk = load(&path)?;
+        let mut note = on_disk.clone();
+        note.ask_about_common(dir);
         Ok(Notebook {
             path,
-            on_disk: note.clone(),
+            on_disk,
             note,
             _lock: lock,
         })
+    }
+
+    /// The files that the user has said go to the team, if those are still exactly the ones of `new`
+    /// that wait for an answer, or exactly the ones that are kept.
+    pub(super) fn shared<'a>(&self, new: &[Vec<u8>], opts: &'a GitOptions) -> &'a [Vec<u8>] {
+        let Some(share) = &opts.share else {
+            return &[];
+        };
+        let is_all = |answer| self.note.those_of(new, answer) == share.files;
+        if is_all(Answer::Open) || is_all(Answer::Kept) {
+            &share.files
+        } else {
+            &[]
+        }
     }
 
     /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
@@ -621,7 +834,7 @@ impl Notebook {
     ) -> Result<(), SyncError> {
         let entries = self.note.entries.len();
         for path in agreed {
-            self.note.drop_open(path);
+            self.note.drop_covering(path);
         }
         self.note.entries.retain(|_, e| e.answer != Answer::Moved);
         if self.note.entries.len() < entries {
@@ -842,6 +1055,7 @@ mod tests {
     fn the_question_names_two_files_and_its_code_stands_for_all() {
         let held = |paths: &[&str]| HeldBack {
             files: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
+            kept: false,
         };
         let one = held(&["queries/private/a.sql"]);
         assert_eq!(
@@ -877,7 +1091,7 @@ mod tests {
         let second = Notebook::open(dir.path(), &opts);
         assert!(matches!(second, Err(SyncError::Busy { .. })), "{second:?}");
         assert!(
-            read(dir.path(), &opts).unwrap().has_open(),
+            read(dir.path(), &opts).unwrap().has(Open),
             "reading needs no lock"
         );
         drop(first);

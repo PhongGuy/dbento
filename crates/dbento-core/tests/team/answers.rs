@@ -1,0 +1,380 @@
+//! What becomes of the files that stay here once the user has answered: kept for good, or sent.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dbento_core::{
+    HeldBack, KeptHere, SyncError, SyncOutcome, team_held_back, team_keep_here, team_kept,
+};
+
+use crate::deletes::{A, has, sync, synced, team};
+use crate::private::{HIDE, NOTE, OWN, RULES, TWO, bind, held, hidden, ruled, stays};
+use crate::support::{Sandbox, read, write};
+
+/// Answers the question about `w` with no.
+fn keep(sb: &Sandbox, w: &Path) -> Option<KeptHere> {
+    team_keep_here(&bind(sb, w, "write"), w, &sb.options()).unwrap()
+}
+
+/// The same, and what that says.
+#[track_caller]
+fn kept(sb: &Sandbox, w: &Path) -> String {
+    keep(sb, w).expect("something waits").to_string()
+}
+
+#[track_caller]
+fn question(sb: &Sandbox, w: &Path) -> HeldBack {
+    let held = team_held_back(&bind(sb, w, "write"), w, &sb.options());
+    held.unwrap().expect("a question")
+}
+
+/// The files that `w` tells it keeps.
+fn told_kept(sb: &Sandbox, w: &Path) -> Vec<String> {
+    let kept = team_kept(&bind(sb, w, "write"), w, &sb.options()).unwrap();
+    kept.map(|kept| kept.paths()).unwrap_or_default()
+}
+
+/// Syncs `w` with a yes to `held`.
+fn share(sb: &Sandbox, w: &Path, held: HeldBack) -> Result<SyncOutcome, SyncError> {
+    sync(sb, w, &sb.options().share(held))
+}
+
+/// A workspace whose rule is gone, so that it asks about [`OWN`] and [`TWO`].
+fn asking(sb: &Sandbox) -> PathBuf {
+    let w = hidden(sb);
+    write(&w, TWO, "two\n");
+    write(&w, RULES, "*.tmp\n");
+    stays(sb, &w, &[OWN, TWO]);
+    w
+}
+
+#[test]
+fn a_folder_of_my_own_is_kept_for_good() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let said = "Kept here. New files in queries/private/ stay here too.";
+    assert_eq!(kept(&sb, &w), said);
+    assert_eq!(keep(&sb, &w), None, "nothing waits any more");
+    for n in 0..3 {
+        write(&w, &format!("queries/private/deep/{n}.sql"), "mine\n");
+        write(&w, &format!("queries/{n}.sql"), "new\n");
+        stays(&sb, &w, &[]);
+        assert!(has(&sb, &[&format!("queries/{n}.sql")]));
+    }
+    assert_eq!(told_kept(&sb, &w).len(), 5);
+    assert!(!has(&sb, &[OWN]) && !has(&sb, &[TWO]));
+    assert!(!has(&sb, &["queries/private/deep/0.sql"]));
+}
+
+const CONNECTIONS: &str = "dbento = 1\n\n[connections.pg]\nengine = \"sqlite\"\npath = \"a.db\"\n\n\
+     [connections.srv]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n\
+     databases = [\"app\"]\n";
+
+#[test]
+fn where_dbento_puts_queries_only_the_files_that_are_there_are_kept() {
+    for folder in [
+        "queries",
+        "snippets",
+        "queries/pg",
+        "queries/PG",
+        "queries/srv",
+        "queries/srv/app",
+    ] {
+        let sb = Sandbox::new();
+        let w = ruled(&sb, &format!("{folder}/\n*.local.sql\n"));
+        write(&w, "dbento.toml", CONNECTIONS);
+        let (own, next) = (format!("{folder}/own.sql"), format!("{folder}/next.sql"));
+        let other = format!("{folder}/x.local.sql");
+        write(&w, &own, "my own\n");
+        write(&w, &other, "hidden by another rule too\n");
+        synced(&sb, &w);
+        write(&w, RULES, "*.local.sql\n");
+        stays(&sb, &w, &[&own]);
+        let said = format!("Kept here: 1 file. New files in {folder}/ go to the team.");
+        assert_eq!(kept(&sb, &w), said);
+        write(&w, &next, "next month's\n");
+        stays(&sb, &w, &[]);
+        assert!(has(&sb, &[&next]), "{folder}");
+        assert!(!has(&sb, &[&own]), "{folder}");
+        assert_eq!(told_kept(&sb, &w), [own.as_str()]);
+        // What the other rule still hid has an entry of its own.
+        write(&w, RULES, "*.tmp\n");
+        stays(&sb, &w, &[&other]);
+        let said = "Kept here: 1 file. New files go to the team.";
+        assert_eq!(kept(&sb, &w), said);
+        stays(&sb, &w, &[]);
+    }
+}
+
+#[test]
+fn both_kinds_at_once_say_both() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, "queries/private/\n*.local.sql\n");
+    write(&w, OWN, "my own\n");
+    write(&w, "queries/a.local.sql", "mine\n");
+    write(&w, "queries/b.local.sql", "mine\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.tmp\n");
+    stays(
+        &sb,
+        &w,
+        &["queries/a.local.sql", "queries/b.local.sql", OWN],
+    );
+    assert_eq!(
+        kept(&sb, &w),
+        "Kept here. New files in queries/private/ stay here too. Kept here: 2 files. New files go \
+         to the team."
+    );
+}
+
+#[test]
+fn a_kept_folder_that_a_connection_gets_later_is_asked_about_once_more() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    kept(&sb, &w);
+    stays(&sb, &w, &[]);
+    let private = CONNECTIONS.replace("[connections.pg]", "[connections.Private]");
+    write(&w, "dbento.toml", &private);
+    stays(&sb, &w, &[OWN, TWO]);
+    let said = "Kept here: 2 files. New files in queries/private/ go to the team.";
+    assert_eq!(kept(&sb, &w), said);
+    write(&w, "queries/private/next.sql", "next\n");
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &["queries/private/next.sql"]));
+}
+
+#[test]
+fn without_a_readable_dbento_toml_only_the_roots_are_common() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, "queries/pg/\nsnippets/\n");
+    write(&w, "dbento.toml", CONNECTIONS);
+    write(&w, "queries/pg/own.sql", "my own\n");
+    write(&w, "snippets/own.sql", "my own\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.tmp\n");
+    stays(&sb, &w, &["queries/pg/own.sql", "snippets/own.sql"]);
+    write(&w, "dbento.toml", "not [ toml\n");
+    assert_eq!(
+        kept(&sb, &w),
+        "Kept here. New files in queries/pg/ stay here too. Kept here: 1 file. New files in \
+         snippets/ go to the team."
+    );
+    write(&w, "queries/pg/next.sql", "mine too\n");
+    write(&w, "snippets/next.sql", "next\n");
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &["snippets/next.sql"]));
+    write(&w, "dbento.toml", CONNECTIONS);
+    stays(&sb, &w, &["queries/pg/next.sql", "queries/pg/own.sql"]);
+}
+
+#[test]
+fn a_yes_sends_what_it_named_and_later_files_go_by_themselves() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, "queries/private/\n*.local.sql\n");
+    write(&w, OWN, "my own\n");
+    let other = "queries/private/x.local.sql";
+    write(&w, other, "hidden by another rule too\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.local.sql\n");
+    stays(&sb, &w, &[OWN]);
+    let yes = question(&sb, &w);
+    // The text may change after the yes, as it is about the files.
+    write(&w, OWN, "edited since\n");
+    assert_eq!(share(&sb, &w, yes).unwrap(), SyncOutcome::Synced);
+    assert_eq!(sb.origin_show(OWN).as_deref(), Some("edited since\n"));
+    assert!(!has(&sb, &[other]));
+    write(&w, TWO, "later\n");
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &[TWO]));
+    write(&w, OWN, "edited again\n");
+    synced(&sb, &w);
+    assert_eq!(sb.origin_show(OWN).as_deref(), Some("edited again\n"));
+    write(&w, RULES, "*.tmp\n");
+    stays(&sb, &w, &[other]);
+}
+
+#[test]
+fn a_yes_to_other_files_sends_none_and_the_question_stands() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let old = question(&sb, &w);
+    write(&w, "queries/private/three.sql", "three\n");
+    write(&w, "queries/new.sql", "new\n");
+    assert_eq!(share(&sb, &w, old.clone()).unwrap(), SyncOutcome::Synced);
+    stays(&sb, &w, &[OWN, "queries/private/three.sql", TWO]);
+    assert!(has(&sb, &["queries/new.sql"]));
+    fs::remove_file(w.join("queries/private/three.sql")).unwrap();
+    fs::remove_file(w.join(TWO)).unwrap();
+    assert_eq!(share(&sb, &w, old).unwrap(), SyncOutcome::Synced);
+    stays(&sb, &w, &[OWN]);
+    // One that the yes would free in the same sync is another set as well.
+    let yes = question(&sb, &w);
+    write(&w, RULES, "queries/hidden.sql\n");
+    write(&w, "queries/hidden.sql", "mine\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.tmp\n");
+    assert_eq!(share(&sb, &w, yes).unwrap(), SyncOutcome::Synced);
+    stays(&sb, &w, &["queries/hidden.sql", OWN]);
+}
+
+#[test]
+fn what_was_kept_can_still_be_shared_all_or_one() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    kept(&sb, &w);
+    let mine = team_kept(&bind(&sb, &w, "write"), &w, &sb.options());
+    let mine = mine.unwrap().unwrap();
+    assert_eq!(mine.to_string(), "kept here by you: 2 files");
+    let code = mine.code();
+    assert!(code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit()));
+    sb.git(&w, &["add", TWO]);
+    stays(&sb, &w, &[]);
+    assert!(has(&sb, &[TWO]) && !has(&sb, &[OWN]));
+    // A yes to both no longer fits.
+    share(&sb, &w, mine).unwrap();
+    assert!(!has(&sb, &[OWN]));
+    assert_eq!(told_kept(&sb, &w), [OWN]);
+    let one = team_kept(&bind(&sb, &w, "write"), &w, &sb.options());
+    let one = one.unwrap().unwrap();
+    assert_eq!(one.to_string(), "kept here by you: 1 file");
+    share(&sb, &w, one).unwrap();
+    assert!(has(&sb, &[OWN]));
+    assert_eq!(told_kept(&sb, &w), [""; 0]);
+    stays(&sb, &w, &[]);
+}
+
+#[test]
+fn a_reader_has_nothing_to_answer() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let note = read(&w, NOTE);
+    let paths = bind(&sb, &w, "read");
+    assert_eq!(team_keep_here(&paths, &w, &sb.options()).unwrap(), None);
+    assert_eq!(team_kept(&paths, &w, &sb.options()).unwrap(), None);
+    assert_eq!(read(&w, NOTE), note);
+}
+
+#[test]
+fn offline_a_yes_is_saved_and_goes_later() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let yes = question(&sb, &w);
+    let away = (sb.path().join("origin.git"), sb.path().join("off.git"));
+    fs::rename(&away.0, &away.1).unwrap();
+    share(&sb, &w, yes).unwrap_err();
+    assert_eq!(held(&sb, &w), [""; 0], "answered");
+    fs::rename(&away.1, &away.0).unwrap();
+    synced(&sb, &w);
+    assert!(has(&sb, &[OWN, TWO]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_yes_whose_commit_fails_leaves_the_question() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let yes = question(&sb, &w);
+    let body = "case \" $* \" in *' commit '*) exit 1;; esac\nexec \"$real\" \"$@\"";
+    sync(&sb, &w, &sb.wrapped(body).share(yes.clone())).unwrap_err();
+    assert_eq!(question(&sb, &w), yes);
+    synced(&sb, &w);
+    assert_eq!(question(&sb, &w), yes);
+    assert!(!has(&sb, &[OWN]) && !has(&sb, &[TWO]));
+    share(&sb, &w, yes).unwrap();
+    assert!(has(&sb, &[OWN, TWO]));
+    stays(&sb, &w, &[]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_yes_stopped_right_after_its_commit_is_a_yes() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let yes = question(&sb, &w);
+    let body = "case \" $* \" in *' commit '*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; exit 0;; esac\n\
+                [ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+    sync(&sb, &w, &sb.wrapped(body).share(yes)).unwrap_err();
+    synced(&sb, &w);
+    assert!(has(&sb, &[OWN, TWO]));
+    assert_eq!(held(&sb, &w), [""; 0]);
+}
+
+#[test]
+fn a_no_and_a_yes_at_the_same_time_end_as_one_of_them() {
+    for _ in 0..4 {
+        let sb = Sandbox::new();
+        let w = asking(&sb);
+        let yes = question(&sb, &w);
+        let paths = bind(&sb, &w, "write");
+        std::thread::scope(|s| {
+            s.spawn(|| team_keep_here(&paths, &w, &sb.options()).unwrap());
+            s.spawn(|| share(&sb, &w, yes).unwrap());
+        });
+        // Where the no came first, the yes is one to change one's mind.
+        assert!(has(&sb, &[OWN, TWO]));
+        stays(&sb, &w, &[]);
+    }
+}
+
+#[test]
+fn a_file_with_the_name_of_a_kept_folder_and_the_other_way_round_is_asked_about() {
+    let sb = Sandbox::new();
+    let w = ruled(&sb, "queries/x.sql\n");
+    write(&w, "queries/x.sql", "mine\n");
+    synced(&sb, &w);
+    write(&w, RULES, "*.tmp\n");
+    stays(&sb, &w, &["queries/x.sql"]);
+    kept(&sb, &w);
+    fs::remove_file(w.join("queries/x.sql")).unwrap();
+    write(&w, "queries/x.sql/own.sql", "mine too\n");
+    stays(&sb, &w, &["queries/x.sql/own.sql"]);
+    let said = kept(&sb, &w);
+    assert!(said.starts_with("Kept here"), "{said}");
+    stays(&sb, &w, &[]);
+}
+
+#[test]
+fn each_of_two_people_is_asked_about_their_own_files_and_answers_for_themselves() {
+    let sb = Sandbox::new();
+    let w = hidden(&sb);
+    let mate = sb.clone_as("mate");
+    let theirs = "queries/private/theirs.sql";
+    write(&mate, theirs, "the mate's own\n");
+    synced(&sb, &mate);
+    // I take the rule out, and the other one only pulls.
+    write(&w, RULES, "*.tmp\n");
+    stays(&sb, &w, &[OWN]);
+    stays(&sb, &mate, &[theirs]);
+    assert_eq!(read(&mate, RULES).as_deref(), Some("*.tmp\n"));
+    kept(&sb, &w);
+    let yes = question(&sb, &mate);
+    share(&sb, &mate, yes).unwrap();
+    for n in 0..3 {
+        write(&w, A, &format!("select {n};\n"));
+        for repo in [&w, &mate] {
+            stays(&sb, repo, &[]);
+            assert_eq!(read(repo, A), Some(format!("select {n};\n")));
+        }
+    }
+    assert_eq!(read(&w, theirs).as_deref(), Some("the mate's own\n"));
+    assert_eq!(read(&mate, OWN), None);
+    assert!(has(&sb, &[theirs]) && !has(&sb, &[OWN]));
+}
+
+#[test]
+fn a_rule_that_comes_back_does_not_undo_an_answer() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    kept(&sb, &w);
+    write(&w, RULES, HIDE);
+    stays(&sb, &w, &[]);
+    assert_eq!(told_kept(&sb, &w), [""; 0], "the rule keeps them");
+    write(&w, RULES, "*.tmp\n");
+    stays(&sb, &w, &[]);
+    assert_eq!(told_kept(&sb, &w), [OWN, TWO]);
+    // Without any `.gitignore` the delete question comes first, and names no kept file.
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    synced(&sb, &w);
+    assert_eq!(keep(&sb, &w), None);
+}

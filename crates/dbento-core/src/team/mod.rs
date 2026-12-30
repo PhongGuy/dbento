@@ -27,9 +27,9 @@ pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
     RefreshError, Resolution, Settle, TeamResolveError, WorkspacesError, refresh_role,
-    team_bring_back, team_carry_private, team_conflicts, team_held_back, team_join, team_kept_here,
-    team_left_out, team_login, team_logout, team_question, team_resolve, team_sync,
-    team_workspaces,
+    team_bring_back, team_carry_private, team_conflicts, team_held_back, team_join, team_keep_here,
+    team_kept, team_kept_here, team_left_out, team_login, team_logout, team_question, team_resolve,
+    team_sync, team_workspaces,
 };
 pub use machine::{SyncFailure, SyncState, SyncStatus};
 pub use submodule::{SubmoduleMove, SubmoduleThere};

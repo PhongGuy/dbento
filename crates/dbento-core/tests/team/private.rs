@@ -12,14 +12,14 @@ use dbento_core::{
 use crate::deletes::{A, asks, bring_all_back, has, publish, remove, sync, synced, team};
 use crate::support::{Sandbox, binding, read, write};
 
-const RULES: &str = ".gitignore";
-const HIDE: &str = "queries/private/\n";
-const OWN: &str = "queries/private/own.sql";
-const TWO: &str = "queries/private/two.sql";
-const NOTE: &str = ".git/dbento-private";
+pub(crate) const RULES: &str = ".gitignore";
+pub(crate) const HIDE: &str = "queries/private/\n";
+pub(crate) const OWN: &str = "queries/private/own.sql";
+pub(crate) const TWO: &str = "queries/private/two.sql";
+pub(crate) const NOTE: &str = ".git/dbento-private";
 
 /// Clone `w` of a team whose rules are `rules`, before Dbento ever synced it.
-fn ruled(sb: &Sandbox, rules: &str) -> PathBuf {
+pub(crate) fn ruled(sb: &Sandbox, rules: &str) -> PathBuf {
     let w = team(sb, &[]);
     write(&w, RULES, rules);
     publish(sb, &w);
@@ -27,7 +27,7 @@ fn ruled(sb: &Sandbox, rules: &str) -> PathBuf {
 }
 
 /// The same with a private file, after a first sync.
-fn hidden(sb: &Sandbox) -> PathBuf {
+pub(crate) fn hidden(sb: &Sandbox) -> PathBuf {
     let w = ruled(sb, HIDE);
     write(&w, OWN, "my own\n");
     synced(sb, &w);
@@ -35,7 +35,7 @@ fn hidden(sb: &Sandbox) -> PathBuf {
 }
 
 /// Binds `w` in the sandbox's state as `role`.
-fn bind(sb: &Sandbox, w: &Path, role: &str) -> StatePaths {
+pub(crate) fn bind(sb: &Sandbox, w: &Path, role: &str) -> StatePaths {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let at = "https://potluck.test";
     let bound = BindingRecord::new(at, at, "ada", "t", "w", "main", role);
@@ -58,7 +58,7 @@ pub(crate) fn held(sb: &Sandbox, w: &Path) -> Vec<String> {
 
 /// A sync goes well, asks about just `paths` and has sent none of them, nor even stored one.
 #[track_caller]
-fn stays(sb: &Sandbox, w: &Path, paths: &[&str]) {
+pub(crate) fn stays(sb: &Sandbox, w: &Path, paths: &[&str]) {
     synced(sb, w);
     assert_eq!(held(sb, w), paths, "asked about");
     for path in paths {

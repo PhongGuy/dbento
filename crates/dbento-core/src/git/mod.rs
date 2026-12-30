@@ -37,8 +37,8 @@ pub(crate) use left_out::left_out;
 pub use left_out::{LeftOut, LeftOutWhy};
 pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
-pub use private::{HeldBack, NoteTrouble, PrivateHold};
-pub(crate) use private::{carry, held_back, look};
+pub use private::{HeldBack, KeptHere, NoteTrouble, PrivateHold};
+pub(crate) use private::{carry, held_back, keep_here, kept, look};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
@@ -62,6 +62,8 @@ pub struct GitOptions {
     deadline: Option<Instant>,
     /// The files a sync may delete or empty for the whole team.
     delete: Option<Arc<TeamDeletes>>,
+    /// The files a sync may send though a rule kept them here.
+    share: Option<Arc<HeldBack>>,
 }
 
 // The env may carry a team token in an injected config value, so the debug form hides every
@@ -92,6 +94,7 @@ impl fmt::Debug for GitOptions {
             .field("index", &self.index)
             .field("deadline", &self.deadline)
             .field("delete", &self.delete)
+            .field("share", &self.share)
             .finish()
     }
 }
@@ -107,6 +110,7 @@ impl Default for GitOptions {
             index: None,
             deadline: None,
             delete: None,
+            share: None,
         }
     }
 }
@@ -155,6 +159,13 @@ impl GitOptions {
     /// only.
     pub fn delete_for_everyone(mut self, asked: TeamDeletes) -> GitOptions {
         self.delete = Some(Arc::new(asked));
+        self
+    }
+
+    /// Answers [`HeldBack`] with yes: a sync sends exactly these files. If others wait for an answer by
+    /// then, or are kept here, it sends none of them and the question stands.
+    pub fn share(mut self, held: HeldBack) -> GitOptions {
+        self.share = Some(Arc::new(held));
         self
     }
 
