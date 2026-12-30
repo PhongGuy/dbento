@@ -532,6 +532,7 @@ fn another_workspace_carries_none_of_them(cx: &mut TestAppContext) {
 const DISCARD: &str = "discard-left-tabs";
 const KEEP: &str = "keep-left-tabs";
 const NONE_LEFT: &str = "No left-closed tabs to discard.";
+const BAD_TOML: &str = "dbento.toml can't be read right now. Fix it, then discard the tabs.";
 
 // Two tabs left closed on `orders`, and `d2` open on `lite`.
 fn two_left(cx: &mut TestAppContext) -> App {
@@ -626,6 +627,75 @@ fn a_connection_back_while_asking_keeps_its_tabs(cx: &mut TestAppContext) {
     assert_eq!(a.notice(cx).as_deref(), Some(NONE_LEFT));
     a.restart(cx, &[LITE, ORDERS]);
     assert_eq!(a.tabs(cx)[0].1, "SELECT 0");
+}
+
+// `orders` resolves when the question is asked, so its tab is not in it.
+#[gpui_kit::test]
+fn a_connection_gone_while_asking_keeps_the_tab_nobody_asked_about(cx: &mut TestAppContext) {
+    let tabs = vec![tab("orders", "d0", None), tab("gone", "d1", None)];
+    let drafts = [
+        ("d0", "orders", "SELECT 0", None),
+        ("d1", "gone", "SELECT 1", None),
+    ];
+    let a = app(cx, &[LITE], tabs, 0, &drafts);
+    a.reload(cx, &[LITE, ORDERS]);
+    a.discard(cx);
+    assert!(present(cx, a.win, DISCARD));
+    a.reload(cx, &[LITE]);
+    click_id(cx, a.win, DISCARD);
+    assert_eq!(a.left(), ["d0"]);
+    assert_eq!(a.kept(), ["d0"]);
+}
+
+#[gpui_kit::test]
+fn a_discard_whose_connections_all_came_back_says_the_tabs_were_kept(cx: &mut TestAppContext) {
+    const SHOP: &str = "[connections.shop]\nengine = \"sqlite\"\npath = \"shop.db\"\n";
+    for (conns, says) in [
+        (
+            &["orders"][..],
+            "The connection is back, so the tab was kept.",
+        ),
+        (
+            &["orders", "orders"],
+            "The connection is back, so the tabs were kept.",
+        ),
+        (
+            &["orders", "shop"],
+            "The connections are back, so the tabs were kept.",
+        ),
+    ] {
+        let ids = ["d0", "d1"];
+        let tabs = conns.iter().zip(ids).map(|(c, id)| tab(c, id, None));
+        let a = app(cx, &[LITE], tabs.collect(), 0, &[]);
+        a.discard(cx);
+        a.reload(cx, &[LITE, ORDERS, SHOP]);
+        click_id(cx, a.win, DISCARD);
+        assert_eq!(a.notice(cx).as_deref(), Some(says));
+        assert_eq!(a.left(), ids[..conns.len()]);
+    }
+}
+
+// The loaded workspace may be older than the file, which may have the connection again.
+#[gpui_kit::test]
+fn nothing_is_discarded_while_the_toml_cannot_be_read(cx: &mut TestAppContext) {
+    const BROKEN: &str = "[connections.orders\n";
+    let a = two_left(cx);
+    let nothing_gone = |a: &App| {
+        assert_eq!(a.left(), ["d0", "d1"]);
+        assert_eq!(a.kept(), ["d0", "d1", "d2"]);
+    };
+    a.discard(cx);
+    a.reload(cx, &[LITE, BROKEN]);
+    click_id(cx, a.win, DISCARD);
+    assert_eq!(a.notice(cx).as_deref(), Some(BAD_TOML), "broken meanwhile");
+    nothing_gone(&a);
+    a.discard(cx);
+    assert!(!present(cx, a.win, DISCARD), "nothing is offered");
+    assert_eq!(a.notice(cx).as_deref(), Some(BAD_TOML));
+    a.reload(cx, &[LITE]);
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    assert!(a.left().is_empty(), "the file reads again");
 }
 
 #[gpui_kit::test]

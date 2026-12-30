@@ -202,6 +202,24 @@ pub fn discard_question(left: &[LeftOutTab]) -> Option<(String, String)> {
     Some((title, detail))
 }
 
+/// The notice for `asked`, tabs that were to be discarded, when all their connections came back
+/// before the answer.
+pub fn kept_back(asked: &[LeftOutTab]) -> String {
+    let first = asked.first().map(|l| &l.tab.connection);
+    let one = asked.iter().all(|l| Some(&l.tab.connection) == first);
+    let back = if one {
+        "connection is"
+    } else {
+        "connections are"
+    };
+    let kept = if asked.len() == 1 {
+        "tab was"
+    } else {
+        "tabs were"
+    };
+    format!("The {back} back, so the {kept} kept.")
+}
+
 /// The warning for `n` tabs whose drafts could not be removed; None for none.
 pub fn not_discarded(n: usize) -> Option<String> {
     match n {
