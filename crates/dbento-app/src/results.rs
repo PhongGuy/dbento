@@ -150,11 +150,19 @@ impl Window {
     }
 }
 
+#[derive(Clone)]
 struct LocalSort {
     col: usize,
     descending: bool,
     /// Shared with the scan that filters it on another thread.
     order: Arc<Vec<u32>>,
+}
+
+impl LocalSort {
+    /// The data column and whether it runs descending, which name the order.
+    fn by(&self) -> (usize, bool) {
+        (self.col, self.descending)
+    }
 }
 
 impl ResultStore {
@@ -370,7 +378,7 @@ impl ResultStore {
 
     /// (data column, descending) while sorted.
     pub fn local_sort(&self) -> Option<(usize, bool)> {
-        self.local.as_ref().map(|l| (l.col, l.descending))
+        self.local.as_ref().map(LocalSort::by)
     }
 
     /// Loaded rows `rows` with their keys in sort order; each key is computed once.
@@ -524,11 +532,7 @@ impl ResultStore {
             heap_bytes: self.heap_bytes,
             sample_chars: self.sample_chars.clone(),
             end: None,
-            local: self.local.as_ref().map(|l| LocalSort {
-                col: l.col,
-                descending: l.descending,
-                order: Arc::clone(&l.order),
-            }),
+            local: self.local.clone(),
             // A text can be ahead of the rows while a scan is on its way.
             fields: BTreeMap::new(),
             passed: self.passed.clone(),

@@ -57,7 +57,7 @@ pub fn filter_hint(column: &ColumnInfo, engine: Option<Engine>) -> String {
             "a value",
             " Dates compare as text here: =2026-12-28 finds no cell with a time.",
         ),
-        _ => ("a value", ""),
+        FilterTimes::None | _ => ("a value", ""),
     };
     let case = if takes.minds_case {
         " = minds upper and lower case."

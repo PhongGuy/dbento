@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dbento_core::{CellTest, Engine, FilterTextError, ResultBatch, parse_column_filter};
 
-use super::{ResultStore, Window};
+use super::{LocalSort, ResultStore, Window};
 
 /// Words of 64 rows a scan tests between two looks at its stop flag: cells can be megabytes.
 const WORDS_PER_LOOK: usize = 4;
@@ -96,8 +96,8 @@ pub struct FilterScan {
     /// How many of `bits` the store had.
     from: usize,
     places: Vec<Place>,
-    /// The local sort the scan follows, as `local_sort` names it, and its order.
-    sort: Option<((usize, bool), Arc<Vec<u32>>)>,
+    /// The local sort the scan follows.
+    sort: Option<LocalSort>,
     /// Every shown row under a sort; without one those of the new batches.
     order: Vec<u32>,
 }
@@ -126,7 +126,7 @@ impl FilterScan {
             self.bits.push(bits.into());
         }
         self.order = match &self.sort {
-            Some((_, sorted)) => passing_sorted(&self.bits, &self.places, sorted),
+            Some(sort) => passing_sorted(&self.bits, &self.places, &sort.order),
             None => passing(&self.bits, &self.places, self.from),
         };
         (!self.stopped()).then_some(self)
@@ -349,7 +349,7 @@ impl ResultStore {
             },
             from,
             places: self.places(),
-            sort: (self.local.as_ref()).map(|l| ((l.col, l.descending), Arc::clone(&l.order))),
+            sort: self.local.clone(),
             order: Vec::new(),
         }
     }
@@ -393,7 +393,7 @@ impl ResultStore {
         self.awaited = None;
         // While a filter holds, batches only join at the end, and one sorted in keeps the order
         // of the rows before it: the scan's bits and order still fit.
-        let resorted = self.local_sort() != scan.sort.as_ref().map(|&(sort, _)| sort);
+        let resorted = self.local_sort() != scan.sort.as_ref().map(LocalSort::by);
         let sorted = scan.sort.is_some();
         match &mut self.passed {
             Some(passed) if scan.catches_up => {

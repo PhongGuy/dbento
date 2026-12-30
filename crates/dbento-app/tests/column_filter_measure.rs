@@ -71,7 +71,7 @@ fn start(cx: &mut TestAppContext, o: &Opened, base: &[ResultBatch], sorted: bool
         }
     });
     cx.run_until_parked();
-    assert_eq!(shown(cx, o), ROWS);
+    assert_eq!(shown(cx, o), ROWS, "every row is loaded");
 }
 
 /// The filter in force and how many rows it searched: a landing changes one of them.
@@ -130,7 +130,7 @@ fn arriving(
     report(&format!("landing of a catch-up, {what}"), lands);
     let (mut pumps, mut lands) = (Vec::new(), Vec::new());
     for _ in 0..REPEATS / BURST {
-        for batch in large.to_vec() {
+        for batch in large.iter().cloned() {
             let at = Instant::now();
             m.update(cx, |m, cx| pump(m, batch, cx));
             pumps.push(at.elapsed());
@@ -148,7 +148,7 @@ fn arriving(
 /// Someone types a letter in a field and takes it back, over and over.
 fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
     click_id(cx, o.win, (FIELD, case.col));
-    assert_eq!(open_field(cx, o), Some(case.col));
+    assert_eq!(open_field(cx, o), Some(case.col), "the field is drawn");
     cx.simulate_input(o.win, case.short);
     rest(cx);
     let (mut keys, mut lands) = (Vec::new(), Vec::new());
