@@ -243,3 +243,23 @@ fn the_new_index_dialog_ids_carry_roles(cx: &mut gpui_kit::TestAppContext) {
         ],
     );
 }
+
+#[gpui_kit::test]
+fn the_login_block_carries_roles_and_names(cx: &mut gpui_kit::TestAppContext) {
+    let s = support::started(
+        cx,
+        "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"u:hunter2@h\"\ndatabase = \"d\"\nuser = \"u\"\n",
+    );
+    let heading = "Passwords may be in dbento.toml";
+    assert_named(cx, s.win, "login-block", heading);
+    assert_named(cx, s.win, "login-heading", heading);
+    assert_named(cx, s.win, part_id("login-text", "prod"), "`prod`: `host`");
+    assert_named(
+        cx,
+        s.win,
+        part_id("login-edit", "prod"),
+        "Edit connection prod",
+    );
+    assert_named(cx, s.win, "login-hide", "Hide");
+    assert_roles(cx, s.win, &["login-advice"]);
+}

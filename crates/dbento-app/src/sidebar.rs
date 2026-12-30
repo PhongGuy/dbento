@@ -43,6 +43,7 @@ use crate::keys::{
     KeyFilter, display_key, filter_text, folder_count_text, parse_key_filter, ttl_text, type_name,
 };
 use crate::link::{LinkNews, LinkState, merged, shows_read_only};
+use crate::login_block::LoginBlock;
 use crate::new_index::NEW_INDEX_ENGINES;
 use crate::objects::{s3_url, size_words};
 use crate::row_color::{RowLook, drop_wash, guide_on, row_look, tag_mark, tint_on};
@@ -424,6 +425,7 @@ pub struct Sidebar {
     // Set over a database file's session, which has no dbento.toml to edit: the explorer
     // then offers no way to add, change or remove a connection or folder.
     file_mode: bool,
+    login_block: LoginBlock,
     // A file opened from outside: every catalog session distrusts its schema.
     untrusted_file: bool,
     _filter_changes: Subscription,
@@ -460,6 +462,7 @@ impl Sidebar {
         tree.set_workspace(Arc::clone(&workspace));
         mark_key_browsers(&mut tree, &workspace);
         Sidebar {
+            login_block: LoginBlock::new(&workspace),
             workspace,
             services,
             selection: None,
@@ -963,6 +966,10 @@ impl Sidebar {
         cx.notify();
     }
 
+    pub(crate) fn login_block_mut(&mut self) -> &mut LoginBlock {
+        &mut self.login_block
+    }
+
     /// Whether this explorer shows a file opened from outside, so its catalogs distrust it.
     pub fn untrusted_file(&self) -> bool {
         self.untrusted_file
@@ -1002,6 +1009,7 @@ impl Sidebar {
         // Swap first, so every runner `send` starts from here on opens on the new settings.
         let old = std::mem::replace(&mut self.workspace, ws);
         self.tree.set_workspace(Arc::clone(&self.workspace));
+        self.login_block.set_workspace(&self.workspace);
         mark_key_browsers(&mut self.tree, &self.workspace);
         // Gone: a declared connection dropped, or a runner's name (a child too) that no longer
         // resolves.
@@ -2640,13 +2648,27 @@ pub fn engine_icon(engine: Engine) -> IconName {
 }
 
 /// A connection row's tooltip: the engine, where it points and how to open it,
-/// "postgres · host:5432/db · Enter to open a query tab".
+/// "postgres · host:5432/db · Enter to open a query tab", then a line for each field that may
+/// hold a password. The explorer's block tells those that surely do.
 pub fn connection_tooltip(c: &ConnectionConfig) -> String {
-    format!(
+    let mut tip = format!(
         "{} \u{b7} {} \u{b7} Enter to open a query tab",
         c.engine_label(),
         c.display_target()
-    )
+    );
+    for field in c.login_fields().iter().filter(|f| !f.is_sure()) {
+        let key = field.key();
+        // A folder is judged by more than a `:`, so its line can't point at one.
+        let why = if key == "folder" {
+            ""
+        } else {
+            ", because of the `:` in it"
+        };
+        tip.push_str(&format!(
+            "\n`{key}` may hold a password{why}. If it does, take it out and change it."
+        ));
+    }
+    tip
 }
 
 /// A relation row's tooltip: its name as the explorer shows it and how to open it.
@@ -2707,6 +2729,10 @@ impl Render for Sidebar {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
         let filter = ui::search_input("schema-filter", &self.filter, cx);
+        // A database file has no dbento.toml to correct.
+        let login_block = (!self.file_mode)
+            .then(|| self.login_block.view(cx))
+            .flatten();
         // Only the visible rows lay out, so a schema of 10,000 relations stays cheap.
         let list = uniform_list(
             "connection-list",
@@ -2779,6 +2805,7 @@ impl Render for Sidebar {
             .text_color(fg)
             .child(header)
             .child(filter)
+            .children(login_block)
             .child(body)
     }
 }
