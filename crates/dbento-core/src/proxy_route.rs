@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use crate::{ConnectError, ProxyConfig, ProxyKind, Secret};
+use crate::session::io_cause;
+use crate::{ConnectError, ConnectReason, ProxyConfig, ProxyKind, Secret};
 
 /// How long reaching the proxy and the whole handshake may take together.
 pub(crate) const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,20 +49,20 @@ pub(crate) struct ProxyRoute {
 
 /// Why a handshake failed, before the proxy's address is attached.
 enum Failure {
-    /// The `ProxyConnect` message.
-    Connect(String),
+    /// The `ProxyConnect` message and cause.
+    Connect(String, ConnectReason),
     /// The proxy refused the login or wants one we cannot give.
     Auth,
 }
 
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Failure {
-        Failure::Connect(e.to_string())
+        Failure::Connect(e.to_string(), io_cause(&e))
     }
 }
 
 fn unexpected() -> Failure {
-    Failure::Connect("unexpected reply".to_owned())
+    Failure::Connect("unexpected reply".to_owned(), ConnectReason::Other)
 }
 
 impl ProxyRoute {
@@ -111,13 +112,17 @@ impl ProxyRoute {
         let opened = match self.check(host) {
             Ok(()) => tokio::time::timeout(limit, self.open(host, port))
                 .await
-                .unwrap_or_else(|_| Err(Failure::Connect("timed out".to_owned()))),
+                .unwrap_or_else(|_| {
+                    let late = ConnectReason::TimedOut { after: limit };
+                    Err(Failure::Connect("timed out".to_owned(), late))
+                }),
             Err(failure) => Err(failure),
         };
         opened.map_err(|failure| match failure {
-            Failure::Connect(message) => ConnectError::ProxyConnect {
+            Failure::Connect(message, cause) => ConnectError::ProxyConnect {
                 address: self.address(),
                 message,
+                cause,
             },
             Failure::Auth => ConnectError::ProxyAuth {
                 address: self.address(),
@@ -133,7 +138,7 @@ impl ProxyRoute {
     /// Refuses, before anything is dialled, a host or password that could break out of its
     /// field, and anything SOCKS5 cannot send: a length over its one-byte limit or an empty password.
     fn check(&self, host: &str) -> Result<(), Failure> {
-        let refuse = |m: &str| Err(Failure::Connect(m.to_owned()));
+        let refuse = |m: &str| Err(Failure::Connect(m.to_owned(), ConnectReason::Other));
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return refuse("the host holds whitespace or a control character");
         }
@@ -191,9 +196,10 @@ impl ProxyRoute {
         match status(&head).ok_or_else(unexpected)? {
             200..=299 => Ok(()),
             407 => Err(Failure::Auth),
-            code => Err(Failure::Connect(format!(
-                "the proxy refused the target with HTTP status {code}"
-            ))),
+            code => Err(Failure::Connect(
+                format!("the proxy refused the target with HTTP status {code}"),
+                ConnectReason::Other,
+            )),
         }
     }
 
@@ -261,10 +267,13 @@ impl ProxyRoute {
             return Err(unexpected());
         }
         if rep != 0 {
-            return Err(Failure::Connect(format!(
-                "the proxy refused the target: {} (SOCKS reply {rep})",
-                socks_meaning(rep)
-            )));
+            return Err(Failure::Connect(
+                format!(
+                    "the proxy refused the target: {} (SOCKS reply {rep})",
+                    socks_meaning(rep)
+                ),
+                ConnectReason::Other,
+            ));
         }
         // The bound address is read whole and dropped, so the next byte is the database's.
         let bound = match atyp {

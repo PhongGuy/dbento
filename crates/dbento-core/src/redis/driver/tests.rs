@@ -5,9 +5,11 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
-use super::{client, native_roots_reason, rustls_cause, server_info, tls_wrap};
+use super::{
+    client, native_roots_reason, open_error, rustls_cause, server_cause, server_info, tls_wrap,
+};
 use crate::Secret;
-use crate::session::{ConnectError, Flavor};
+use crate::session::{ConnectError, ConnectReason, Flavor};
 use crate::workspace::Workspace;
 
 fn hello(server: &str, version: &str) -> Value {
@@ -33,6 +35,28 @@ fn workspace(keys: &str) -> (tempfile::TempDir, Workspace) {
     std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
     (dir, ws)
+}
+
+#[test]
+fn each_code_names_its_cause() {
+    for (reply, cause) in [
+        (
+            "WRONGPASS invalid username-password pair",
+            ConnectReason::LoginRefused,
+        ),
+        (
+            "NOAUTH Authentication required.",
+            ConnectReason::LoginRefused,
+        ),
+        ("ERR unknown command", ConnectReason::Other),
+    ] {
+        let Value::ServerError(e) = parse_redis_value(format!("-{reply}\r\n").as_bytes()).unwrap()
+        else {
+            panic!("{reply} is an error reply");
+        };
+        assert_eq!(server_cause(Some(e.code())), cause, "{reply}");
+        assert_eq!(open_error("t", e.into()).cause(), cause, "{reply}");
+    }
 }
 
 #[test]

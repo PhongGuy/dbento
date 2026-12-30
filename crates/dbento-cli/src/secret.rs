@@ -898,7 +898,7 @@ pub(crate) fn pin(
 mod tests {
     use super::*;
     use dbento_core::Adopted;
-    use dbento_core::{MemoryStore, SecretKey};
+    use dbento_core::{ConnectReason, MemoryStore, SecretKey};
 
     const TOML: &str = "dbento = 1\n[connections.kc]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.none]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.lite]\nengine = \"sqlite\"\npath = \"x.db\"\n";
 
@@ -992,6 +992,7 @@ mod tests {
     fn with_hint_appends_the_hint_on_its_own_line() {
         let e = || dbento_core::ConnectError::Open {
             message: "refused".into(),
+            cause: ConnectReason::Other,
         };
         assert_eq!(
             with_hint(e(), Some("set it".into())).to_string(),

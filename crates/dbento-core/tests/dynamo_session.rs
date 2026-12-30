@@ -148,7 +148,7 @@ async fn an_unknown_region_or_a_missing_secret_is_open() {
     )
     .await
     {
-        Err(ConnectError::Open { message }) => assert!(
+        Err(ConnectError::Open { message, .. }) => assert!(
             message.contains(fx.db.endpoint()) && message.contains("500"),
             "{message}"
         ),
@@ -156,7 +156,7 @@ async fn an_unknown_region_or_a_missing_secret_is_open() {
         Ok(_) => panic!("an unknown region connected"),
     }
     match connect(&fx.ws, fx.conn(), None, SessionOptions::default()).await {
-        Err(ConnectError::Open { message }) => assert!(message.contains("secret"), "{message}"),
+        Err(ConnectError::Open { message, .. }) => assert!(message.contains("secret"), "{message}"),
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("connected without a secret"),
     }

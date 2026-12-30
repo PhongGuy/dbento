@@ -32,7 +32,7 @@ pub(crate) fn scope_of(
     answer: Result<Pipeline, HttpError>,
     origin: &Origin,
 ) -> Result<Scope, ConnectError> {
-    let open = |message: String| Err(ConnectError::Open { message });
+    let open = |message: String| Err(ConnectError::open(message));
     let address = origin.address();
     match answer {
         Ok(pipeline) => match pipeline.results.first() {

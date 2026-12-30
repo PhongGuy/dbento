@@ -134,9 +134,7 @@ pub(crate) async fn identify(
     files: &AwsFiles,
     bound: Duration,
 ) -> Result<AwsIdentity, ConnectError> {
-    let open = |e: CredentialError| ConnectError::Open {
-        message: e.to_string(),
-    };
+    let open = |e: CredentialError| ConnectError::open(e.to_string());
     let plan = auth_plan(conn, secret).map_err(open)?;
     resolve_identity(plan, conn, env, http, files, bound)
         .await
