@@ -878,6 +878,32 @@ mod renamed {
         assert!(has(&sb, &["queries/last/private/shared.sql"]) && !has(&sb, &[SHARED]));
     }
 
+    #[test]
+    fn a_private_folder_of_a_connection_whose_name_dbento_keeps_here_stays_private() {
+        // Such a name keeps its whole folder here, so the advice to rename it frees that.
+        const JOURNAL: &str = "queries/my-journal/private/own.sql";
+        let sb = Sandbox::new();
+        let w = ruled(&sb, "queries/my-journal/private/\n");
+        write(&w, "dbento.toml", &LITE.replace(".lite]", ".my-journal]"));
+        write(&w, "queries/my-journal/all.sql", "all\n");
+        write(&w, JOURNAL, "my own\n");
+        synced(&sb, &w);
+        assert!(!has(&sb, &["queries/my-journal/all.sql"]), "the set-up");
+        let ws = Workspace::open(&w).unwrap();
+        let edit = Edit::PutConnection {
+            previous: Some("my-journal".into()),
+            name: "next".into(),
+            spec: ws.connection_spec("my-journal").unwrap(),
+        };
+        let plan = plan_edit(&ws, &edit).unwrap();
+        let hold = carry(&sb, &w, &plan, &sb.options()).unwrap();
+        plan.apply().unwrap();
+        plan.move_queries().unwrap();
+        drop(hold);
+        stays(&sb, &w, &[NEW]);
+        assert!(has(&sb, &["queries/next/all.sql"]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_slow_git_ends_the_rename_in_time() {

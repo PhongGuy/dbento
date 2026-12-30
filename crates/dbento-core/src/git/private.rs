@@ -578,10 +578,10 @@ pub(crate) fn carry(
         deadline: Some(Instant::now() + RENAME_WAIT),
         ..opts.clone()
     };
-    let mut book = Notebook::open(dir, opts)?;
-    book.look(dir, opts)?;
-    // The old rules say nothing of the new name, so what they alone hid is judged now.
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
+    let mut book = Notebook::open(dir, opts)?;
+    book.look_past(dir, old.as_bytes(), opts)?;
+    // The old rules say nothing of the new name, so what they alone hid is judged now.
     let from = folded(old.as_bytes());
     let mut files = sendable(dir, opts)?;
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
@@ -787,6 +787,13 @@ impl Notebook {
     /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
     /// folder counts as one where a rule hides the folder itself.
     pub(super) fn look(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+        self.look_past(dir, b"", opts)
+    }
+
+    /// The same, but the name of the folder `past` counts for nothing, as it is about to change: what
+    /// is hidden in it would be no key or database under the new one.
+    fn look_past(&mut self, dir: &Path, past: &[u8], opts: &GitOptions) -> Result<(), SyncError> {
+        let is_ours = |path: &[u8]| our_name(path.strip_prefix(past).unwrap_or(path)).is_some();
         let status = [
             "status",
             "--porcelain",
@@ -801,7 +808,7 @@ impl Notebook {
         let (mut files, mut folders) = (Vec::new(), BTreeSet::new());
         for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
             match path.strip_suffix(b"/") {
-                Some(folder) if our_name(folder).is_none() => self.note.add(path),
+                Some(folder) if !is_ours(folder) => self.note.add(path),
                 None if !is_no_other(path) && self.note.answer(path).is_none() => {
                     files.push(path);
                     folders.extend(folders_of(path).map(|(_, folder)| folder));
@@ -813,7 +820,7 @@ impl Notebook {
         // by name. Outer folders come first and cover the rest.
         let hidden = hidden(dir, folders.iter().copied(), opts)?;
         for folder in folders {
-            if hidden.contains_key(folder) && our_name(folder).is_none() {
+            if hidden.contains_key(folder) && !is_ours(folder) {
                 self.note.add(&[folder, b"/"].concat());
             }
         }
