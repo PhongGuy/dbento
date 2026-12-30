@@ -187,7 +187,7 @@ fn share_all(sb: &Sandbox, w: &Path, paths: &[&str]) {
     let at = crate::private::bind(sb, w, "write");
     let asked = dbento_core::team_held_back(&at, w, &sb.options()).unwrap();
     let asked = asked.expect("a question");
-    assert_eq!(asked.paths(), paths);
+    assert_eq!(asked.paths(), paths, "the question lists these files");
     sync(sb, w, &sb.options().share(asked)).unwrap();
 }
 
