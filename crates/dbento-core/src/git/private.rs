@@ -596,9 +596,40 @@ fn team_files(binding: &Binding, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>,
     }
 }
 
-/// Takes `files`, which the team's branch lacks, out of the unsent save and leaves them on disk. The
-/// next push joins all saves into one, so none that goes holds them. Returns the new commit. Stopped
-/// anywhere, they are still in the save, or wait for an answer.
+/// The commit below all unsent ones of `head` if a save of Dbento's own made each of them, so that one
+/// may stand for all. A commit that the user made is not to be written anew.
+fn below_saves(
+    binding: &Binding,
+    head: &str,
+    opts: &GitOptions,
+) -> Result<Option<String>, SyncError> {
+    let dir = binding.dir.as_path();
+    let Some(team) = rev(dir, &team_ref(binding), opts)? else {
+        return Ok(None);
+    };
+    let range = format!("{team}..{head}");
+    let list = [
+        "log",
+        "-z",
+        "--no-show-signature",
+        "--format=%P%n%B",
+        &range,
+    ];
+    let list = local(&list, dir, opts)?;
+    let mut below = None;
+    for commit in paths(&list).map(String::from_utf8_lossy) {
+        let (parent, message) = commit.split_once('\n').unwrap_or_default();
+        if message.trim() != SAVE_MESSAGE || parent.is_empty() || parent.contains(' ') {
+            return Ok(None);
+        }
+        below = Some(parent.to_owned());
+    }
+    Ok(below)
+}
+
+/// Takes `files` out of the unsent save and leaves them on disk. The commit it returns replaces
+/// Dbento's own unsent saves; on top of one made by hand it is one more, which the next push joins with
+/// those. Stopped anywhere, the files are still in the save, or wait for an answer.
 fn take_out(
     binding: &Binding,
     head: &str,
@@ -611,15 +642,21 @@ fn take_out(
         let args = ["update-index", "--force-remove", "-z", "--stdin"];
         git_fed(&args, dir, File::open(&list)?, opts).map_err(SyncError::from)
     };
+    let below = below_saves(binding, head, opts)?;
+    let parent = below.as_deref().unwrap_or(head);
     let scratch = tempfile::tempdir()?;
     let aside = &opts.aside(scratch.path().join("index"));
     local(&["read-tree", head], dir, aside)?;
     remove(aside)?;
     let tree = local(&["write-tree"], dir, aside)?;
     let tree = String::from_utf8_lossy(&tree).trim().to_owned();
-    let commit = ["commit-tree", &tree, "-p", head, "-m", SAVE_MESSAGE];
-    let made = local(&commit, dir, &with_identity(binding, opts)?)?;
-    let made = String::from_utf8_lossy(&made).trim().to_owned();
+    let made = if rev(dir, &format!("{parent}^{{tree}}"), opts)?.as_ref() == Some(&tree) {
+        parent.to_owned()
+    } else {
+        let commit = ["commit-tree", &tree, "-p", parent, "-m", SAVE_MESSAGE];
+        let made = local(&commit, dir, &with_identity(binding, opts)?)?;
+        String::from_utf8_lossy(&made).trim().to_owned()
+    };
     // Before the branch moves: left in the index, they would count as added by hand.
     remove(opts)?;
     let branch = format!("refs/heads/{}", binding.branch);

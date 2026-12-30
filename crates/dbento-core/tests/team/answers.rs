@@ -457,6 +457,35 @@ fn without_the_team_s_branch_a_yes_still_goes_and_can_be_taken_back() {
 }
 
 #[test]
+fn a_no_leaves_the_text_in_none_of_dbento_s_own_unsent_saves() {
+    for by_hand in [false, true] {
+        let sb = Sandbox::new();
+        let w = asking(&sb);
+        let (yes, away) = (question(&sb, &w), offline(&sb));
+        write(&w, "queries/new.sql", "new\n");
+        share(&sb, &w, yes).unwrap_err();
+        write(&w, "queries/more.sql", "more\n");
+        sync(&sb, &w, &sb.options()).unwrap_err();
+        if by_hand {
+            write(&w, A, "by hand\n");
+            sb.git(&w, &["commit", "-qam", "my own words"]);
+        }
+        kept(&sb, &w);
+        let log = sb.git(&w, &["log", "--format=%s", "origin/main.."]);
+        assert_eq!(log.contains("my own words"), by_hand, "{log}");
+        let saved = sb.git(&w, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(saved.contains("queries/new.sql") && saved.contains("queries/more.sql"));
+        let objects = sb.git(&w, &["rev-list", "--objects", "origin/main..HEAD"]);
+        // A commit made by hand is the user's, so the saves below it stay as they are.
+        assert_eq!(objects.contains(OWN), by_hand, "{objects}");
+        online(&sb, away);
+        stays(&sb, &w, &[]);
+        assert!(has(&sb, &["queries/new.sql", "queries/more.sql"]) && !has(&sb, &[OWN]));
+        assert!(!sb.stored(&bare(&sb), "my own\n"));
+    }
+}
+
+#[test]
 fn one_added_by_itself_is_told_and_taken_back_too() {
     let sb = Sandbox::new();
     let w = asking(&sb);
