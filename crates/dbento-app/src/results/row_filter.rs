@@ -72,7 +72,18 @@ impl Drop for Awaited {
     }
 }
 
-/// A scan another thread may run; it shares the store's batches.
+/// Where a batch's rows are among the loaded ones.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The loaded row its first shown row is.
+    start: u64,
+    /// The rows it holds, shown or not.
+    len: usize,
+    window: Window,
+}
+
+/// A scan another thread may run; it shares the store's batches. It also puts the rows that pass
+/// in the order they are shown in, so that landing walks none.
 pub struct FilterScan {
     generation: u64,
     stop: Arc<AtomicBool>,
@@ -80,11 +91,19 @@ pub struct FilterScan {
     /// Whether it goes on where the filter in force stopped searching.
     catches_up: bool,
     todo: Vec<Arc<ResultBatch>>,
-    done: Vec<Bits>,
+    /// The bits of every batch before `todo`, then those the scan adds.
+    bits: Vec<Bits>,
+    /// How many of `bits` the store had.
+    from: usize,
+    places: Vec<Place>,
+    /// The local sort the scan follows, as `local_sort` names it, and its order.
+    sort: Option<((usize, bool), Arc<Vec<u32>>)>,
+    /// Every shown row under a sort; without one those of the new batches.
+    order: Vec<u32>,
 }
 
 impl FilterScan {
-    /// Tests every batch the scan holds; None once the store wants another answer or is gone.
+    /// Tests every batch the scan holds and orders the rows that pass; None once the store wants another answer or is gone.
     pub fn run(self) -> Option<FilterScan> {
         self.run_watched(|| ())
     }
@@ -103,8 +122,12 @@ impl FilterScan {
                 }
                 bits.push(test_word(&batch, &self.tests, word));
             }
-            self.done.push(bits.into());
+            self.bits.push(bits.into());
         }
+        self.order = match &self.sort {
+            Some((_, sorted)) => passing_sorted(&self.bits, &self.places, sorted),
+            None => passing(&self.bits, &self.places, self.from),
+        };
         (!self.stopped()).then_some(self)
     }
 
@@ -132,30 +155,51 @@ fn test_word(batch: &ResultBatch, tests: &[(usize, CellTest)], word: usize) -> u
         .fold(0, |bits, row| bits | 1 << (row - first))
 }
 
-/// Appends the loaded row of every set bit that `window` shows, for a batch of `batch_len` rows
-/// whose first shown row is `start`. Only words with a match are looked into.
-fn append_passing(
-    order: &mut Vec<u32>,
-    bits: &[u64],
-    batch_len: usize,
-    start: u64,
-    window: Window,
-) {
-    let from = order.len();
-    for (ix, &word) in bits.iter().enumerate() {
-        let mut left = word;
-        while left != 0 {
-            // The mapping between batch and shown rows is its own inverse.
-            let row = window.batch_row(batch_len, ix * 64 + left.trailing_zeros() as usize);
-            if row < window.len {
-                order.push((start + row as u64) as u32);
+/// How many rows the bits of `batches` let pass.
+fn count(batches: &[Bits]) -> usize {
+    let words = batches.iter().flat_map(|bits| bits.iter());
+    words.map(|word| word.count_ones() as usize).sum()
+}
+
+/// The loaded rows that pass in the batches from `from` on, in loaded order. Only words with a
+/// match are looked into.
+fn passing(bits: &[Bits], places: &[Place], from: usize) -> Vec<u32> {
+    let mut order = Vec::with_capacity(count(&bits[from..]));
+    for (bits, place) in bits.iter().zip(places).skip(from) {
+        let first = order.len();
+        for (ix, &word) in bits.iter().enumerate() {
+            let mut left = word;
+            while left != 0 {
+                // The mapping between batch and shown rows is its own inverse.
+                let at = ix * 64 + left.trailing_zeros() as usize;
+                let row = place.window.batch_row(place.len, at);
+                if row < place.window.len {
+                    order.push((place.start + row as u64) as u32);
+                }
+                left &= left - 1;
             }
-            left &= left - 1;
+        }
+        if place.window.reversed {
+            order[first..].reverse();
         }
     }
-    if window.reversed {
-        order[from..].reverse();
-    }
+    order
+}
+
+/// The rows of `sorted` that pass, in its order. It may hold rows of batches without bits, which
+/// no scan has seen yet.
+fn passing_sorted(bits: &[Bits], places: &[Place], sorted: &[u32]) -> Vec<u32> {
+    let passes = |row: u32| {
+        // The batch holding `row` is the last one starting at or before it.
+        let ix = places.partition_point(|p| p.start <= u64::from(row)) - 1;
+        let place = places[ix];
+        let at = (u64::from(row) - place.start) as usize;
+        let at = place.window.batch_row(place.len, at);
+        (bits.get(ix)).is_some_and(|bits| bits[at / 64] >> (at % 64) & 1 == 1)
+    };
+    let mut order = Vec::with_capacity(count(bits));
+    order.extend(sorted.iter().copied().filter(|&row| passes(row)));
+    order
 }
 
 /// The next scan's name. Unique over all stores, so no answer lands on another run's rows.
@@ -292,8 +336,25 @@ impl ResultStore {
             tests,
             catches_up,
             todo: self.batches[from..].to_vec(),
-            done: Vec::new(),
+            bits: match &self.passed {
+                Some(passed) if catches_up => passed.bits.clone(),
+                Some(_) | None => Vec::new(),
+            },
+            from,
+            places: self.places(),
+            sort: (self.local.as_ref()).map(|l| ((l.col, l.descending), Arc::clone(&l.order))),
+            order: Vec::new(),
         }
+    }
+
+    fn places(&self) -> Vec<Place> {
+        (self.batches.iter().zip(&self.starts).zip(&self.windows))
+            .map(|((batch, &start), &window)| Place {
+                start,
+                len: batch.len(),
+                window,
+            })
+            .collect()
     }
 
     /// Empties every field and shows every loaded row again; a scan on its way stops.
@@ -316,71 +377,52 @@ impl ResultStore {
     }
 
     /// Shows the rows `scan` found; one the store does not await is dropped. Rows that arrived
-    /// meanwhile wait for `catch_up`.
-    pub fn land_filter(&mut self, scan: FilterScan) {
+    /// meanwhile wait for `catch_up`. Returns how many loaded rows this walked on the caller's
+    /// thread: none, unless another local sort came during the scan.
+    pub fn land_filter(&mut self, scan: FilterScan) -> u64 {
         if !self.awaits(&scan) {
-            return;
+            return 0;
         }
         self.awaited = None;
-        // Batches only join at the end while a filter holds, so a scan's bits still fit in order.
+        // While a filter holds, batches only join at the end, and one sorted in keeps the order
+        // of the rows before it: the scan's bits and order still fit.
+        let resorted = self.local_sort() != scan.sort.as_ref().map(|&(sort, _)| sort);
+        let sorted = scan.sort.is_some();
         match &mut self.passed {
             Some(passed) if scan.catches_up => {
-                let from = passed.bits.len();
-                passed.bits.extend(scan.done);
-                match self.local {
-                    None => self.append_shown(from),
-                    // Under a sort the new rows belong anywhere.
-                    Some(_) => self.rebuild_shown(),
+                passed.bits = scan.bits;
+                if sorted {
+                    passed.order = scan.order;
+                } else {
+                    passed.order.extend(scan.order);
                 }
             }
-            _ => {
+            Some(_) | None => {
                 self.passed = Some(Passed {
                     generation: scan.generation,
                     tests: scan.tests,
-                    bits: scan.done,
-                    order: Vec::new(),
+                    bits: scan.bits,
+                    order: scan.order,
                 });
-                self.rebuild_shown();
             }
         }
+        let walked = if resorted { self.rebuild_shown() } else { 0 };
         self.settle();
+        walked
     }
 
-    /// Adds the passing rows of the searched batches from `from` on below the shown ones.
-    fn append_shown(&mut self, from: usize) {
-        let Some(Passed { bits, order, .. }) = &mut self.passed else {
-            return;
+    /// Reads the shown rows off the bits again after the local sort changed; returns how many
+    /// loaded rows that walked. The only such walk outside a scan.
+    pub(super) fn rebuild_shown(&mut self) -> u64 {
+        let places = self.places();
+        let Some(passed) = &mut self.passed else {
+            return 0;
         };
-        for (ix, bits) in bits.iter().enumerate().skip(from) {
-            let (len, start) = (self.batches[ix].len(), self.starts[ix]);
-            append_passing(order, bits, len, start, self.windows[ix]);
-        }
-    }
-
-    /// Reads the shown rows off the bits again, after the filter or the local sort changed.
-    pub(super) fn rebuild_shown(&mut self) {
-        let Some(mut passed) = self.passed.take() else {
-            return;
+        passed.order = match &self.local {
+            Some(local) => passing_sorted(&passed.bits, &places, &local.order),
+            None => passing(&passed.bits, &places, 0),
         };
-        let matches: u32 = passed
-            .bits
-            .iter()
-            .flat_map(|b| b.iter())
-            .map(|w| w.count_ones())
-            .sum();
-        passed.order = Vec::with_capacity(matches as usize);
-        let Some(local) = &self.local else {
-            self.passed = Some(passed);
-            return self.append_shown(0);
-        };
-        let passes = |row: u32| {
-            let (ix, r) = self.batch_of(row.into())?;
-            // The sort holds rows no scan has seen yet, too.
-            Some(passed.bits.get(ix)?[r / 64] >> (r % 64) & 1 == 1)
-        };
-        let shown = (local.order.iter().copied()).filter(|&row| passes(row) == Some(true));
-        passed.order.extend(shown);
-        self.passed = Some(passed);
+        self.rows
     }
 
     /// The heap bytes of the filter in force: its shown order and its bits.

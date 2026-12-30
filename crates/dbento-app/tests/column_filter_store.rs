@@ -537,3 +537,88 @@ fn a_scan_stops_midway() {
         assert_eq!(looks, 7, "it went on");
     }
 }
+
+/// `rows` rows as [`ROWS`] makes them, sorted when `sorted`, without a filter.
+fn filled(rows: u64, sorted: bool) -> (ResultStore, Vec<ResultBatch>) {
+    let (mut s, batches) = empty(&ROWS.replace("5000", &rows.to_string()));
+    for b in &batches {
+        s.push(b.clone());
+    }
+    if sorted {
+        s.sort_local(1, true);
+    }
+    (s, batches)
+}
+
+/// A landing is on the main thread, so what it costs may not grow with the loaded rows.
+#[test]
+fn a_landing_walks_no_loaded_row() {
+    for (rows, sorted) in [
+        (5_000, false),
+        (5_000, true),
+        (50_000, false),
+        (50_000, true),
+    ] {
+        let (plain, batches) = filled(rows, sorted);
+        for text in ["=3", "<=4", "!null"] {
+            let what = format!("{text} over {rows}, sorted {sorted}");
+            let mut s = plain.snapshot();
+            let first = ask(&mut s, 2, text).unwrap().run().unwrap();
+            assert_eq!(s.land_filter(first), 0, "the first scan, {what}");
+            s.push(batches[0].clone());
+            let more = s.catch_up().unwrap().run().unwrap();
+            assert_eq!(s.land_filter(more), 0, "the catch-up, {what}");
+            let mut fresh = plain.snapshot();
+            fresh.push(batches[0].clone());
+            filter(&mut fresh, 2, text);
+            assert_eq!(ids(&s), ids(&fresh), "{what}");
+        }
+    }
+}
+
+#[test]
+fn rows_sorted_in_during_a_scan_leave_its_order_right() {
+    let (mut s, batches) = filled(5_000, true);
+    let first = ask(&mut s, 2, "<=4").unwrap();
+    s.push(batches[1].clone());
+    assert_eq!(s.land_filter(first.run().unwrap()), 0);
+    let mut before = filled(5_000, true).0;
+    filter(&mut before, 2, "<=4");
+    assert_eq!(ids(&s), ids(&before), "the new rows wait");
+    let more = s.catch_up().unwrap();
+    s.push(batches[2].clone());
+    assert_eq!(s.land_filter(more.run().unwrap()), 0);
+    assert_eq!(catch_up(&mut s), 1);
+    let mut fresh = filled(5_000, true).0;
+    fresh.push(batches[1].clone());
+    fresh.push(batches[2].clone());
+    filter(&mut fresh, 2, "<=4");
+    assert_eq!(ids(&s), ids(&fresh));
+}
+
+#[test]
+fn a_sort_changed_during_a_scan_is_followed_by_the_landing() {
+    type Resort = fn(&mut ResultStore);
+    let ways: [(&str, Resort, u64); 3] = [
+        ("changed", |s| s.sort_local(0, true), 5_000),
+        ("cleared", ResultStore::clear_local_sort, 5_000),
+        (
+            "set again",
+            |s| {
+                s.sort_local(0, true);
+                s.sort_local(1, true);
+            },
+            0,
+        ),
+    ];
+    for (what, resort, walked) in ways {
+        let (mut s, _) = filled(5_000, true);
+        let scan = ask(&mut s, 2, "<=4").unwrap();
+        resort(&mut s);
+        assert_eq!(s.land_filter(scan.run().unwrap()), walked, "{what}");
+        let (mut fresh, _) = filled(5_000, true);
+        resort(&mut fresh);
+        filter(&mut fresh, 2, "<=4");
+        assert_eq!(ids(&s), ids(&fresh), "{what}");
+    }
+}

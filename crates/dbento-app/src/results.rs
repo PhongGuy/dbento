@@ -153,7 +153,8 @@ impl Window {
 struct LocalSort {
     col: usize,
     descending: bool,
-    order: Vec<u32>,
+    /// Shared with the scan that filters it on another thread.
+    order: Arc<Vec<u32>>,
 }
 
 impl ResultStore {
@@ -231,7 +232,7 @@ impl ResultStore {
                 .into_iter()
                 .peekable();
             let mut merged = Vec::with_capacity(local.order.len() + fresh.len());
-            for row in local.order {
+            for &row in local.order.iter() {
                 let key = self.key(row.into(), col, typed);
                 while let Some((_, next)) =
                     fresh.next_if(|(k, _)| compare(k, &key, descending).is_lt())
@@ -241,7 +242,7 @@ impl ResultStore {
                 merged.push(row);
             }
             merged.extend(fresh.map(|(_, row)| row));
-            local.order = merged;
+            local.order = Arc::new(merged);
             self.local = Some(local);
         }
         self.settle();
@@ -350,11 +351,11 @@ impl ResultStore {
             .sorted_keys(0..self.rows, col, descending)
             .into_iter()
             .map(|(_, row)| row)
-            .collect();
+            .collect::<Vec<_>>();
         self.local = Some(LocalSort {
             col,
             descending,
-            order,
+            order: Arc::new(order),
         });
         self.rebuild_shown();
         self.settle();
@@ -526,7 +527,7 @@ impl ResultStore {
             local: self.local.as_ref().map(|l| LocalSort {
                 col: l.col,
                 descending: l.descending,
-                order: l.order.clone(),
+                order: Arc::clone(&l.order),
             }),
             // A text can be ahead of the rows while a scan is on its way.
             fields: BTreeMap::new(),
