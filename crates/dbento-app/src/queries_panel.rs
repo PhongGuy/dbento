@@ -16,6 +16,7 @@ use gpui_kit::{
     Task, TestSupportExt, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::keymap::{SaveQuery, all_keys_for, plus_keys};
 use crate::row_color::{Tag, tag_dot};
 use crate::scroll::scroll_list;
 use crate::{theme, ui};
@@ -42,13 +43,15 @@ pub enum Line {
     },
 }
 
-/// `queries` whose path holds `filter` in any case, grouped, the nameless group first.
+/// `queries` whose path below `queries/` holds `filter` in any case, grouped, the nameless
+/// group first.
 pub fn lines(ws: &Workspace, queries: &[SavedQuery], filter: &str) -> Vec<Line> {
     let filter = filter.trim().to_lowercase();
     // A map, since in path order a child connection's folder can split its parent's files.
     let mut groups: BTreeMap<Option<String>, Vec<&SavedQuery>> = BTreeMap::new();
     for q in queries {
-        if q.path().to_string_lossy().to_lowercase().contains(&filter) {
+        let below = q.path().strip_prefix("queries").unwrap_or(q.path());
+        if below.to_string_lossy().to_lowercase().contains(&filter) {
             let name = ws.folder_connection(q.path());
             groups.entry(name).or_default().push(q);
         }
@@ -271,13 +274,22 @@ impl QueriesPanel {
                     .into_any_element(),
             );
         }
-        let why = match (&self.workspace, &self.queries) {
-            (None, _) => "Saved queries belong to a workspace. This file was opened on its own.",
+        let why: SharedString = match (&self.workspace, &self.queries) {
+            (None, _) => {
+                "Saved queries belong to a workspace. This file was opened on its own.".into()
+            }
             (Some(_), None) => return None,
             (Some(_), Some(queries)) if queries.is_empty() => {
-                "No saved queries yet. Ctrl+S saves the current one here."
+                match all_keys_for(&SaveQuery, cx).first() {
+                    Some(keys) => format!(
+                        "No saved queries yet. {} saves the current one here.",
+                        plus_keys(keys)
+                    )
+                    .into(),
+                    None => "Save a query tab and it shows here.".into(),
+                }
             }
-            (Some(_), Some(_)) if self.lines.is_empty() => "No matching queries",
+            (Some(_), Some(_)) if self.lines.is_empty() => "No matching queries".into(),
             (Some(_), Some(_)) => {
                 let list = uniform_list(
                     "queries-list",
@@ -289,7 +301,7 @@ impl QueriesPanel {
                 return Some(scroll_list(list, &self.scroll).into_any_element());
             }
         };
-        let empty = message("queries-empty", why.into())
+        let empty = message("queries-empty", why)
             .role(Role::Status)
             .text_color(cx.theme().muted_foreground);
         Some(empty.into_any_element())

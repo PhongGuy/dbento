@@ -1,5 +1,6 @@
 //! The Saved queries panel on its own: what it lists, when it reads, what it asks for.
 use crate::support::{self, click_id, hover, label_of, present};
+use dbento_app::keymap;
 use dbento_app::queries_panel::{Line, QueriesPanel, QueriesPanelEvent, lines};
 use dbento_app::row_color::Tag;
 use dbento_core::{Color, Workspace};
@@ -169,6 +170,10 @@ fn queries_group_under_the_connection_their_folder_names() {
     assert_eq!(told(" wEEKly "), [blue.as_str(), nested.as_str()]);
     assert_eq!(told("LITE").len(), 3, "a folder matches as well");
     assert!(told("nothing like it").is_empty());
+    assert!(
+        told("es").is_empty(),
+        "the folder they all share is left out"
+    );
 }
 
 #[gpui_kit::test]
@@ -293,4 +298,21 @@ fn a_finished_read_draws_itself(cx: &mut TestAppContext) {
     p.refresh(cx);
     cx.run_until_parked();
     assert!(drawn(cx, 2), "a later read");
+}
+
+#[gpui_kit::test]
+fn the_empty_text_names_the_save_key_as_bound_now(cx: &mut TestAppContext) {
+    let p = shown(cx, &[]);
+    let file = p.dir.path().join("keymap.json");
+    for (keys, says) in [
+        (
+            r#"["ctrl-alt-s"]"#,
+            "No saved queries yet. Ctrl+Alt+S saves the current one here.",
+        ),
+        ("[]", "Save a query tab and it shows here."),
+    ] {
+        std::fs::write(&file, format!(r#"{{"query.save": {keys}}}"#)).unwrap();
+        cx.update(|cx| keymap::install_user(Some(file.clone()), cx));
+        assert_eq!(label_of(cx, p.win, "queries-empty").as_deref(), Some(says));
+    }
 }
