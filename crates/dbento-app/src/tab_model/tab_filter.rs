@@ -1,7 +1,7 @@
 //! The filters of a browse: the WHERE text and the column fields' texts, how they are applied, and
 //! how they are refused. A child module, so it reads `TabModel`'s private state.
 
-use dbento_core::{Browse, ColumnFilter, EditTarget, FilterTextError, check_filter};
+use dbento_core::{Browse, CellTest, ColumnFilter, EditTarget, FilterTextError, check_filter};
 use gpui_kit::Context;
 
 use super::{Discard, TabModel, Unstarted};
@@ -326,14 +326,20 @@ impl TabModel {
         self.refusal = left.map(|r| Refusal { typed: true, ..r });
     }
 
-    /// Whether statement `stmt`'s result has a filter row. For now only the browse result.
+    /// Whether result `stmt` has a filter row: the browse result, or loaded rows that take a
+    /// filter.
     pub fn can_filter_columns(&self, stmt: usize) -> bool {
+        self.asks_database(stmt) || self.takes_loaded(stmt)
+    }
+
+    /// Whether the filter row of result `stmt` is a browsed table's, whose fields ask the database.
+    pub fn asks_database(&self, stmt: usize) -> bool {
         stmt == 0 && self.browse_result()
     }
 
     /// The table column that data column `col` shows; None off a browse and for `ctid` or `rowid`.
     pub fn browse_column(&self, stmt: usize, col: usize) -> Option<&str> {
-        if !self.can_filter_columns(stmt) {
+        if !self.asks_database(stmt) {
             return None;
         }
         let name = self.results.first()?.store.columns().get(col)?.name();
@@ -343,22 +349,29 @@ impl TabModel {
 
     /// What that column's field holds and its error; None where the column has no field.
     pub fn field_at(&self, stmt: usize, col: usize) -> Option<(&str, Option<FilterTextError>)> {
-        let column = self.browse_column(stmt, col)?;
-        Some(self.column_field(column))
+        if let Some(column) = self.browse_column(stmt, col) {
+            return Some(self.column_field(column));
+        }
+        let field = self.loaded_column(stmt, col)?.store.column_field(col);
+        Some(field.map_or(("", None), |f| (f.text(), f.error())))
     }
 
     /// Whether that field holds a typed text that is not applied: an emptied one over an applied
     /// filter counts, a blank one over none does not.
     pub fn field_pending(&self, stmt: usize, col: usize) -> bool {
-        self.browse_column(stmt, col).is_some_and(|column| {
-            let blank_over_none =
-                |t: &String| t.trim().is_empty() && self.applied_text(column).is_empty();
-            self.drafts.get(column).is_some_and(|t| !blank_over_none(t))
-        })
+        self.field_held(stmt, col)
+            || self.browse_column(stmt, col).is_some_and(|column| {
+                let blank_over_none =
+                    |t: &String| t.trim().is_empty() && self.applied_text(column).is_empty();
+                self.drafts.get(column).is_some_and(|t| !blank_over_none(t))
+            })
     }
 
     /// Whether plain text in that field asks for equality rather than a search.
     pub fn field_equals(&self, stmt: usize, col: usize) -> bool {
+        if let Some(r) = self.loaded_column(stmt, col) {
+            return CellTest::plain_equals(&r.store.columns()[col], r.engine);
+        }
         let target = self.browse.as_ref().map(BrowseState::target);
         let column = self.browse_column(stmt, col);
         (target.zip(column)).is_some_and(|(t, column)| t.filter_equals(column))
@@ -442,6 +455,7 @@ impl TabModel {
         self.browse = Some(state);
         typed.retain(|column, text| text != self.applied_text(column));
         self.drafts = typed;
+        self.apply_held(cx);
         true
     }
 
@@ -452,7 +466,7 @@ impl TabModel {
             .is_some_and(|b| b.target().relation() == next.target().relation());
         self.drop_questions(|a| match a {
             Discard::Run(..) | Discard::Explain(_) | Discard::Rerun(_) => true,
-            Discard::SortLoaded(..) => true,
+            Discard::SortLoaded(..) | Discard::FilterLoaded(..) => true,
             Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_) => !same,
             Discard::Edit | Discard::Close(_) | Discard::Open(_) => false,
         });

@@ -68,10 +68,26 @@ const MARKER_GAP: gpui_kit::Pixels = px(4.);
 /// The text of a field left open because it cannot be staged, and which field it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenField {
-    form: EntityId,
+    /// The form, or the results pane for a cell.
+    view: EntityId,
     /// The statement, table row and result column.
     at: (usize, usize, usize),
     text: SharedString,
+}
+
+pub(crate) const ROWS_CHANGED: &str = "its rows changed";
+
+/// Says that the text typed in column `name` went because of `why`, never what it was.
+pub(crate) fn say_dropped(name: &str, why: &str, window: &mut Window, cx: &mut App) {
+    let text = format!("The text typed in \"{name}\" was dropped because {why}.");
+    let kind = ui::NoticeKind::Warning;
+    ui::notice(window, cx, ui::Notice { text, kind });
+}
+
+impl OpenField {
+    pub(crate) fn new(view: EntityId, at: (usize, usize, usize), text: SharedString) -> Self {
+        Self { view, at, text }
+    }
 }
 
 /// The field whose value the editor holds.
@@ -267,12 +283,7 @@ impl RecordForm {
         if let Some(open) = &self.editing
             && self.editor.read(cx).value() != open.opened
         {
-            let text = format!(
-                "The text typed in \"{}\" was dropped because its rows changed.",
-                open.name
-            );
-            let kind = ui::NoticeKind::Warning;
-            ui::notice(window, cx, ui::Notice { text, kind });
+            say_dropped(&open.name, ROWS_CHANGED, window, cx);
         }
         self.finish_edit(false, window, cx);
     }
@@ -287,11 +298,9 @@ impl RecordForm {
         if self.finish_edit(true, window, cx) {
             return None;
         }
-        Some(OpenField {
-            form: cx.entity_id(),
-            at: (self.stmt, self.row, self.editing()?),
-            text: self.editor.read(cx).value(),
-        })
+        let at = (self.stmt, self.row, self.editing()?);
+        let text = self.editor.read(cx).value();
+        Some(OpenField::new(cx.entity_id(), at, text))
     }
 
     /// The result column being edited.
@@ -663,9 +672,17 @@ impl RecordForm {
     }
 }
 
-/// What a cached document text was rendered for: run id, epoch, result, shown row, local sort
-/// and, under a sort, the loaded row count.
-type DocumentKey = (u64, u64, usize, u64, Option<(usize, bool)>, u64);
+/// What a cached document text was rendered for: run id, epoch, result, shown row, local sort,
+/// under a sort the loaded row count, and the filter the shown rows follow.
+type DocumentKey = (
+    u64,
+    u64,
+    usize,
+    u64,
+    Option<(usize, bool)>,
+    u64,
+    Option<u64>,
+);
 
 /// The line `id` over a form that stays on its row while another is selected. It wraps, as it
 /// says what to do.
@@ -776,8 +793,13 @@ impl Render for RecordForm {
                 let store = &m.results()[self.stmt].store;
                 // A sorted store reorders as rows arrive, so its shown rows key by count too.
                 let sorted = store.local_sort();
-                let rows = if sorted.is_some() { store.rows() } else { 0 };
-                let key = (m.run_id(), m.epoch(), self.stmt, r, sorted, rows);
+                let rows = if sorted.is_some() {
+                    store.searched()
+                } else {
+                    0
+                };
+                let filter = store.filter_mark();
+                let key = (m.run_id(), m.epoch(), self.stmt, r, sorted, rows, filter);
                 match &self.document_cache {
                     Some((k, text)) if *k == key => Some(text.clone()),
                     _ => {

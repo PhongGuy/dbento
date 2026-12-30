@@ -21,7 +21,7 @@ use crate::objects::size_words;
 use crate::open_work::{self, Work};
 use crate::query_tab::QueryTab;
 use crate::record::row_title;
-use crate::results_pane::CursorCell;
+use crate::results_pane::{CursorCell, filter_mark};
 use crate::scroll::scroll_list;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
@@ -57,6 +57,21 @@ fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
         (None, GridRow::Inserted(_)) => None,
         (None, GridRow::Loaded(r)) => store.cell(r, at.col),
     }
+}
+
+/// What puts a loaded row at a position: the filter in force, the local sort and that very row.
+type Standing = (Option<u64>, Option<(usize, bool)>, Option<u64>);
+
+/// The [`Standing`] of `at`. Rows arriving under a sort can change its row alone.
+fn standing(m: &TabModel, at: &CursorCell) -> Standing {
+    let Some(store) = m.results().get(at.stmt).map(|r| &r.store) else {
+        return (None, None, None);
+    };
+    let loaded = match at.row {
+        GridRow::Loaded(row) => store.loaded_row(row),
+        GridRow::Inserted(_) => None,
+    };
+    (filter_mark(m, at.stmt), store.local_sort(), loaded)
 }
 
 /// Why the model will not let the panel change the cell at `at`, or None.
@@ -113,31 +128,26 @@ struct Target {
 // The cell a Save to file began on, and what its failure calls it.
 struct Saved {
     target: Target,
-    order: Option<((usize, bool), u64)>,
+    stood: Standing,
     place: String,
 }
 
-// How result `stmt` is sorted in the grid and over how many rows, since a new sort or more rows
-// under one put another cell in the same place; None in loaded order.
-fn local_order(m: &TabModel, stmt: usize) -> Option<((usize, bool), u64)> {
-    let store = &m.results().get(stmt)?.store;
-    store.local_sort().map(|sort| (sort, store.rows()))
-}
-
-// A cell's identity, cheap to compare on every notify: the run, the staged edits' stamp, the
-// position and the shown slice's address and length, so a re-staged or reloaded value reads as
-// a new cell. Stamps only ever compare for equality: undo brings an older one back.
+// A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
+// (it decides which row is at a position), the staged edits' stamp, the position and the shown
+// slice's address and length, so a re-staged or reloaded value reads as a new cell. Stamps
+// only ever compare for equality: undo brings an older one back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
+    filter: Option<u64>,
     stamp: u64,
     at: CursorCell,
     cell: (u8, usize, usize),
 }
 
 impl CellKey {
-    fn new(run: u64, stamp: u64, at: CursorCell, cell: Option<CellRef<'_>>) -> Self {
-        let cell = match cell {
+    fn new(m: &TabModel, at: CursorCell) -> Self {
+        let cell = match shown_cell(m, &at) {
             None => (0, 0, 0),
             Some(CellRef::Null) => (1, 0, 0),
             Some(CellRef::Text(s)) => (2, s.as_ptr() as usize, s.len()),
@@ -145,8 +155,9 @@ impl CellKey {
             Some(_) => (4, 0, 0),
         };
         Self {
-            run,
-            stamp,
+            run: m.run_id(),
+            filter: filter_mark(m, at.stmt),
+            stamp: m.edits().stamp(),
             at,
             cell,
         }
@@ -567,7 +578,8 @@ impl ValuePanel {
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file;
-    /// the value is read from the model once the dialog closes, on an unchanged run.
+    /// the value is read from the model once the dialog closes, if the same row still
+    /// shows there under the same run, filter and sort.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
             &self.state,
@@ -602,7 +614,7 @@ impl ValuePanel {
                 run,
                 row_id,
             },
-            order: local_order(m, at.stmt),
+            stood: standing(m, &at),
             place: format!("{}, {}", display_key(column), row_title(at.row)),
         };
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
@@ -621,8 +633,11 @@ impl ValuePanel {
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                let row = draft_row(m, at.row, row_id)
-                    .filter(|_| m.run_id() == run && local_order(m, at.stmt) == saved.order)?;
+                let row = draft_row(m, at.row, row_id).filter(|_| {
+                    m.run_id() == run
+                        && filter_mark(m, at.stmt) == key.filter
+                        && standing(m, &at) == saved.stood
+                })?;
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
@@ -793,10 +808,7 @@ impl ValuePanel {
             return false;
         };
         let m = model.read(cx);
-        if model.entity_id() != asked
-            || m.run_id() != run
-            || local_order(m, was.stmt) != saved.order
-        {
+        if model.entity_id() != asked || m.run_id() != run || standing(m, &was) != saved.stood {
             return false;
         }
         let row = draft_row(m, was.row, row_id);
@@ -907,12 +919,7 @@ impl ValuePanel {
         };
         let key = at.and_then(|at| {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
-            Some(CellKey::new(
-                m.run_id(),
-                m.edits().stamp(),
-                at,
-                shown_cell(m, &at),
-            ))
+            Some(CellKey::new(m, at))
         });
         // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key && matches!(unparked, Unparked::Nothing) {

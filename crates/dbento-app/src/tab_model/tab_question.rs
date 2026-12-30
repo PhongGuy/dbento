@@ -20,7 +20,7 @@ fn verb(action: &Discard) -> String {
         Discard::Run(..) => "Running".to_owned(),
         Discard::Rerun(_) => "Running again".to_owned(),
         Discard::Explain(_) => "Explaining".to_owned(),
-        Discard::Filter(..) => "Filtering".to_owned(),
+        Discard::Filter(..) | Discard::FilterLoaded(..) => "Filtering".to_owned(),
         Discard::Sort(_) | Discard::SetSort(_) | Discard::SortLoaded(..) => "Sorting".to_owned(),
         Discard::Edit => "Editing".to_owned(),
         Discard::Close(_) => "Closing".to_owned(),

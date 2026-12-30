@@ -6,8 +6,9 @@ use crate::open_editors::{
 };
 use crate::support::{Opened, click_id, label_of, launched, present, wait_real};
 use dbento_app::record_form::RecordForm;
-use dbento_app::results_pane::ResultsPane;
+use dbento_app::results_pane::{ResultView, ResultsPane};
 use dbento_app::shell::Shell;
+use dbento_app::staged::GridRow;
 use dbento_app::tab_model::Fence;
 use dbento_core::{RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
@@ -434,4 +435,152 @@ fn undo_names_what_frees_a_field_on_a_deleted_row(cx: &mut TestAppContext) {
              Escape in it or use Revert row first."
         )
     );
+}
+
+// Opens the first row's `name` and types `text` over it; none leaves it as it was.
+fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
+    let pane = pane(cx, o);
+    cx.update_window(o.win, |_, w, cx| {
+        assert!(pane.update(cx, |p, cx| p.begin_edit(0, 2, w, cx)), "opens");
+        w.render_frame(cx);
+        if let Some(text) = text {
+            w.input(text, cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+// The same over a table whose SQL is edited then, so the cell can be staged no more.
+fn stuck_cell(cx: &mut TestAppContext, text: Option<&str>) -> Opened {
+    let o = clicked(cx, "");
+    open_cell(cx, &o, text);
+    o.model(cx).update(cx, |m, cx| m.request_clear_browse(cx));
+    cx.run_until_parked();
+    o
+}
+fn cell_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    pane(cx, o).read_with(cx, |p, cx| {
+        p.editing()?;
+        Some(p.cell_editor().read(cx).value().to_string())
+    })
+}
+
+#[gpui_kit::test]
+fn a_cell_that_can_be_staged_no_more_is_asked_about(cx: &mut TestAppContext) {
+    for sort in [false, true] {
+        let o = stuck_cell(cx, Some("typed"));
+        let go = |cx: &mut TestAppContext| {
+            if sort {
+                cx.update_window(o.win, |_, w, cx| {
+                    w.right_click(("result-col", 1usize), cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                click_id(cx, o.win, "header-menu-sort-asc");
+            } else {
+                click_id(cx, o.win, "run-all");
+            }
+            cx.run_until_parked();
+        };
+        let (verb, run) = (if sort { "Sorting" } else { "Running" }, run_id(cx, &o));
+        go(cx);
+        asks(cx, &o, FIELD, &drops(verb), verb);
+        click_id(cx, o.win, "discard-keep");
+        let text = cell_text(cx, &o);
+        assert_eq!(text.as_deref(), Some("typed"), "{verb}: Keep");
+        assert_eq!(run_id(cx, &o), run, "{verb}: Keep");
+        go(cx);
+        click_id(cx, o.win, "discard-edits");
+        if !sort {
+            wait_run(cx, &o, run);
+        }
+        let left = (cell_text(cx, &o), notice(cx, &o));
+        assert_eq!(left, (None, None), "{verb}: Discard");
+    }
+}
+
+const STUCK: &str =
+    "The text typed in \"name\" cannot be staged now. Press Escape in it to drop it.";
+
+// Every way out of the cell but Escape keeps its text.
+#[gpui_kit::test]
+fn a_cell_that_can_be_staged_no_more_stays_open_until_escape(cx: &mut TestAppContext) {
+    for way in ["enter", "tab", "another cell", "save", "record view"] {
+        let o = stuck_cell(cx, Some("typed"));
+        let pane = pane(cx, &o);
+        let act =
+            |cx: &mut TestAppContext,
+             f: fn(&mut ResultsPane, &mut Window, &mut Context<ResultsPane>)| {
+                cx.update_window(o.win, |_, w, cx| pane.update(cx, |p, cx| f(p, w, cx)))
+                    .unwrap();
+            };
+        match way {
+            "another cell" => click_id(cx, o.win, "cell-1-0"),
+            "save" => act(cx, |p, w, cx| p.stage_open_editors(w, cx)),
+            "record view" => act(cx, |p, w, cx| p.set_view(ResultView::Record, w, cx)),
+            key => cx.simulate_keystrokes(o.win, key),
+        }
+        cx.run_until_parked();
+        assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"), "{way}");
+        assert_eq!(notice(cx, &o).as_deref(), Some(STUCK), "{way}");
+        let view = pane.read_with(cx, |p, _| p.view());
+        assert_eq!(view, ResultView::Grid, "{way}: where the cell is drawn");
+        assert_eq!(staged(cx, &o), 0, "{way}");
+    }
+    for (key, text) in [("escape", Some("typed")), ("enter", None)] {
+        let o = stuck_cell(cx, text);
+        cx.simulate_keystrokes(o.win, key);
+        cx.run_until_parked();
+        assert_eq!((cell_text(cx, &o), notice(cx, &o)), (None, None), "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn hiding_the_column_of_an_open_cell_says_its_text_went(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    open_cell(cx, &o, Some("typed"));
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.hide_column(0, 1, cx));
+    cx.run_until_parked();
+    assert_eq!(cell_text(cx, &o), None);
+    let says = "The text typed in \"name\" was dropped because the shown columns changed.";
+    assert_eq!(notice(cx, &o).as_deref(), Some(says));
+}
+
+// The row takes no value, so Undo names what frees the cell rather than staging it.
+#[gpui_kit::test]
+fn a_cell_on_a_deleted_row_keeps_its_text(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    open_cell(cx, &o, Some("typed"));
+    let m = o.model(cx);
+    m.update(cx, |m, cx| assert!(m.delete_at(GridRow::Loaded(0), cx)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(o.win, "enter");
+    cx.run_until_parked();
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
+    assert_eq!(notice(cx, &o).as_deref(), Some(STUCK));
+    let pane = pane(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        let table = pane.read(cx).table().clone();
+        table.read(cx).focus_handle(cx).focus(w, cx);
+        pane.update(cx, |p, cx| p.step_history(false, w, cx));
+    })
+    .unwrap();
+    assert_eq!(
+        notice(cx, &o).as_deref(),
+        Some(
+            "Undo waits for the open field \"name\", whose row is marked for deletion. Press \
+             Escape in it or use Revert row first."
+        )
+    );
+}
+
+#[gpui_kit::test]
+fn closing_the_tab_asks_about_a_cell_that_can_be_staged_no_more(cx: &mut TestAppContext) {
+    let o = stuck_cell(cx, Some("typed"));
+    act(cx, &o, |s, w, cx| s.close_tab_at(0, w, cx));
+    let says = question(cx, &o).expect("the close asks");
+    assert!(says.contains("open field"), "{says}");
+    click_id(cx, o.win, "discard-keep");
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"), "Keep");
 }
