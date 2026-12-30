@@ -362,9 +362,7 @@ fn a_silent_commit_reaches_the_cap_and_the_next_close_quits(cx: &mut TestAppCont
     );
     click_id(cx, o.win, "save-error-ok");
     close(cx, &o);
-    assert!(
-        closed(cx),
-        "only that import is skipped, and nothing else is open"
-    );
+    // Only the sessions' own threads are waited for: the Commit still has no answer.
+    wait_real(cx, "the window to close", closed);
     drop(reader);
 }
