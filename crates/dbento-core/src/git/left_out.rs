@@ -531,8 +531,8 @@ pub(crate) fn left_out(
 }
 
 /// The saved queries that git does not hold and that stay here by nothing but the name of a folder,
-/// which one of Dbento's own patterns matches. What a line of the user's own hides is not among them.
-/// Asks git nothing while there is no such folder.
+/// which one of Dbento's own patterns matches. What a rule of the user's own hides, in any
+/// `.gitignore` or elsewhere, is not among them. Asks git nothing while there is no such folder.
 pub(crate) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
     let mut below = Below::default();
     if missing_or_readable(&dir.join(QUERIES)) {
@@ -549,34 +549,19 @@ pub(crate) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, Syn
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let exclude = exclude_file(dir, opts)?;
-    // Where no rule hides one, the patterns that a save always adds may still keep it here.
-    if retain_hidden_by_a_join(dir, &mut found, &exclude, opts)? {
+    let own = own_rules(dir, None, &found, opts)?;
+    found.retain(|path| !own.contains_key(*path));
+    if !found.is_empty() {
+        // The user's lines there count whatever the team's rules let through again.
+        let silent = hidden_by_own_lines(dir, &[&exclude_file(dir, opts)?], opts)?;
+        found.retain(|path| !silent.contains(*path));
+    }
+    // A save goes by the case of a name, so one that only looks like Dbento's may go with it.
+    if found.iter().any(|path| our_name(path).is_none()) {
         let free: HashSet<Vec<u8>> = sendable(dir, opts)?.into_iter().collect();
         found.retain(|path| !free.contains(*path));
     }
     Ok(found.into_iter().map(<[u8]>::to_vec).collect())
-}
-
-/// Leaves in `files` those that no rule of the user's own hides, neither the one that git goes by nor
-/// any in the file `exclude`, which a line of Dbento's may cover up. Tells whether no rule at all
-/// hides one of them.
-fn retain_hidden_by_a_join(
-    dir: &Path,
-    files: &mut Vec<&[u8]>,
-    exclude: &[u8],
-    opts: &GitOptions,
-) -> Result<bool, SyncError> {
-    let rules = hidden(dir, files.iter().copied(), opts)?;
-    files.retain(|path| {
-        let rule = rules.get(*path);
-        rule.is_none_or(|rule| rule.is_of_a_join(exclude))
-    });
-    if !files.is_empty() {
-        let silent = hidden_by_own_lines(dir, &[exclude], opts)?;
-        files.retain(|path| !silent.contains(*path));
-    }
-    Ok(files.iter().any(|path| !rules.contains_key(*path)))
 }
 
 /// The rule of the user's own that hides each of `files`, by the rules of `commit` or, without one, by
@@ -592,7 +577,7 @@ pub(super) fn own_rules(
         return Ok(HashMap::new());
     }
     let exclude = on_disk(dir, &exclude_file(dir, opts)?);
-    // One that cannot be read has no lines, to git too.
+    // A file of rules that cannot be read has none, to git too.
     let joined = fs::read(&exclude).ok();
     let joined = joined.filter(|text| lines(text).any(is_line_of_a_join));
     let saved = commit.map(|commit| in_commit(dir, commit, opts));
@@ -605,7 +590,7 @@ pub(super) fn own_rules(
                 Some(id) => Some(blob(dir, id, opts)?),
                 None => None,
             },
-            None if has_rules(dir, path) => Some(fs::read(on_disk(dir, path))?),
+            None if has_rules(dir, path) => fs::read(on_disk(dir, path)).ok(),
             None => None,
         };
         if path != GITIGNORE.as_bytes() {
