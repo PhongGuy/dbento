@@ -833,6 +833,11 @@ pub const TRACKING: f32 = 0.12;
 /// A side panel's 36 px header row: the section label, which gives way in a narrow panel, then
 /// a spacer that pushes the buttons callers append to the right edge.
 pub fn panel_header(label: &str, cx: &App) -> Div {
+    header_row(section_label(label, cx).min_w_0().truncate())
+}
+
+/// The row of [`panel_header`] around a `label` of the caller's own.
+pub fn header_row(label: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_none()
@@ -840,7 +845,7 @@ pub fn panel_header(label: &str, cx: &App) -> Div {
         .h(px(36.))
         .pl_3()
         .pr_2()
-        .child(section_label(label, cx).min_w_0().truncate())
+        .child(label)
         .child(div().flex_1())
 }
 
