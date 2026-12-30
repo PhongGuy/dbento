@@ -612,7 +612,7 @@ impl ResultsDelegate {
             .child(canvas(|_, _, _| {}, paint).size_full())
     }
 
-    fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
+    pub(crate) fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
         self.model
             .read(cx)
             .results()

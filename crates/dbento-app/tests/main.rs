@@ -150,6 +150,7 @@ mod file_unlock;
 mod fk_header;
 mod focus_repair;
 mod folder_edits;
+mod follow_pane;
 mod follow_reference;
 mod follow_rows;
 mod format_keys;
