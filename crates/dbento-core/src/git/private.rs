@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::commit::{WORKSPACE_PATHS, local, rev, sendable};
+use super::commit::{
+    WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, with_identity, with_paths,
+};
 use super::land::undo_landing;
 use super::left_out::{hidden, is_no_other, our_name};
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
-use super::shape::{Spot, folders_of, paths, spot, under};
+use super::shape::{Spot, folders_of, paths, pathspec_file, spot, under};
 use super::way::{few, first};
-use super::{GitError, GitOptions, SyncError};
+use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
 use crate::team::{Binding, Role};
 use crate::{Databases, Workspace};
 
@@ -90,6 +92,15 @@ struct Moved {
     is_gone: bool,
 }
 
+/// How a file under an entry came to be the team's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// By a yes to all that waited, so the entries that cover it end once the team has it.
+    Yes,
+    /// Added in git by itself. The entries stand for the others.
+    Alone,
+}
+
 /// What the note says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Note {
@@ -100,6 +111,9 @@ pub(super) struct Note {
     /// The team's files that move with their connection, by their new names. Nothing holds them back,
     /// so they are kept apart from what is private and found by the very bytes of the name.
     moved: BTreeMap<Vec<u8>, Moved>,
+    /// The files under an entry that are saved for the team, by their very names, until its branch has
+    /// them. Until then the user can take them back.
+    sent: BTreeMap<Vec<u8>, Sent>,
 }
 
 /// `path` without a trailing `/` and without regard to case.
@@ -247,6 +261,34 @@ impl Note {
         self.moved.insert(to, Moved { from, is_gone });
     }
 
+    /// Notes that `path` is about to be saved for the team. An entry covers it until that has it, so
+    /// that it waits for an answer again if it leaves the save.
+    fn send(&mut self, path: &[u8], how: Sent) {
+        self.add(path);
+        self.sent.insert(path.to_vec(), how);
+    }
+
+    /// The files that are saved for the team, or have moved away from where they are, and that its
+    /// branch lacks. One that is gone from the disk is the next save's to delete.
+    fn unsent(&self, binding: &Binding, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+        if self.sent.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let dir = binding.dir.as_path();
+        let (team, mine) = (
+            files_of(dir, &team_ref(binding), opts)?,
+            files_of(dir, "HEAD", opts)?,
+        );
+        let mut unsent = BTreeSet::new();
+        for path in self.sent.keys().filter(|path| !team.contains(*path)) {
+            let is_saved = mine.contains(path) || self.has_moved(path);
+            if is_saved && spot(dir, path)? != Spot::Missing {
+                unsent.insert(path.clone());
+            }
+        }
+        Ok(unsent)
+    }
+
     /// Enters each entry at or below `from`, a [`folded`] path of two parts, at `to` as well.
     fn carry(&mut self, from: &[u8], to: &[u8]) {
         let all = self.entries.iter();
@@ -294,8 +336,15 @@ impl Note {
         let moved = self.moved.iter();
         let moved =
             moved.flat_map(|(to, m)| [[b"m ", &to[..]].concat(), [b"f ", &m.from[..]].concat()]);
+        let sent = self.sent.iter().map(|(path, how)| {
+            let mark = match how {
+                Sent::Yes => b"s ",
+                Sent::Alone => b"a ",
+            };
+            [mark.as_slice(), path].concat()
+        });
         let all = [VERSION.into()].into_iter().chain(head);
-        let all = all.chain(entries).chain(moved);
+        let all = all.chain(entries).chain(moved).chain(sent);
         let mut out = Vec::new();
         for record in all.chain([END.to_vec()]) {
             out.extend(record);
@@ -327,6 +376,8 @@ impl Note {
                 }
                 b"? " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Open),
                 b"k " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Kept),
+                b"s " if !rest.is_empty() => drop(note.sent.insert(rest.to_vec(), Sent::Yes)),
+                b"a " if !rest.is_empty() => drop(note.sent.insert(rest.to_vec(), Sent::Alone)),
                 b"m " if !rest.is_empty() => {
                     let from = records.next().and_then(|r| r.strip_prefix(b"f "));
                     let from = from.filter(|from| !from.is_empty());
@@ -418,16 +469,26 @@ impl fmt::Display for KeptHere {
     }
 }
 
+/// Where the files of a [`HeldBack`] stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stand {
+    /// They wait for an answer.
+    Asked,
+    /// The user has said that they stay.
+    Kept,
+    /// They are saved for the team, which has them not yet.
+    Unsent,
+}
+
 /// Files that a rule kept on this machine and that no rule hides any more. A sync leaves them here
 /// until the user has said whether they go to the team, or for good once the user keeps them. Its text
-/// is the question, or tells that they are kept.
+/// is the question, or tells that they are kept or on their way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldBack {
     /// Sorted, and never empty.
     files: Vec<Vec<u8>>,
-    /// Whether the user has said that they stay.
-    kept: bool,
+    stand: Stand,
 }
 
 impl HeldBack {
@@ -452,22 +513,28 @@ impl fmt::Display for HeldBack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let paths = self.paths();
         let named = first(&paths, 2);
-        if self.kept {
-            let files = if paths.len() == 1 { "file" } else { "files" };
-            write!(f, "kept here by you: {} {files}", paths.len())
-        } else if paths.len() == 1 {
-            write!(
+        match (self.stand, paths.len()) {
+            (Stand::Kept, 1) => f.write_str("kept here by you: 1 file"),
+            (Stand::Kept, n) => write!(f, "kept here by you: {n} files"),
+            (Stand::Asked, 1) => write!(
                 f,
-                "{named} stays on this machine for now. A rule that hid it is gone. Share it with \
+                "{named} stays on this machine for now. No rule hides it any more. Share it with \
                  the team, or keep it here?"
-            )
-        } else {
-            write!(
+            ),
+            (Stand::Asked, n) => write!(
                 f,
-                "{} files stay on this machine for now: {named}. A rule that hid them is gone. \
-                 Share them with the team, or keep them here?",
-                paths.len()
-            )
+                "{n} files stay on this machine for now: {named}. No rule hides them any more. \
+                 Share them with the team, or keep them here?"
+            ),
+            (Stand::Unsent, 1) => write!(
+                f,
+                "{named} is saved for the team, but not sent yet. It goes with the next sync."
+            ),
+            (Stand::Unsent, n) => write!(
+                f,
+                "{n} files are saved for the team, but not sent yet: {named}. They go with the \
+                 next sync."
+            ),
         }
     }
 }
@@ -502,12 +569,79 @@ fn with_answer(
     }
     // First the files, then the note, so that it knows of all that was moved up to then.
     let files = sendable(dir, opts)?;
-    let files = read(dir, opts)?.those_of(&files, answer);
-    let kept = answer == Answer::Kept;
-    Ok(Some(HeldBack { files, kept }).filter(|held| !held.files.is_empty()))
+    let note = read(dir, opts)?;
+    let mut files = note.those_of(&files, answer);
+    // A `keep_here` that was cut short may leave one out of the index that is still in the save.
+    let unsent = note.unsent(binding, opts)?;
+    files.retain(|path| !unsent.contains(path));
+    let stand = match answer {
+        Answer::Open => Stand::Asked,
+        Answer::Kept => Stand::Kept,
+    };
+    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
 }
 
-/// Keeps the files that [`held_back`] tells of on this machine, for good. `None` when there are none.
+/// The files that the user has shared and that are saved for the team, but not sent yet: the next sync
+/// sends them unless [`keep_here`] takes them back. Otherwise as [`held_back`].
+pub(crate) fn unsent(binding: &Binding, opts: &GitOptions) -> Result<Option<HeldBack>, SyncError> {
+    match binding.role {
+        Role::Read => return Ok(None),
+        Role::Write => {}
+    }
+    let files = read(&binding.dir, opts)?.unsent(binding, opts)?;
+    let files: Vec<Vec<u8>> = files.into_iter().collect();
+    let stand = Stand::Unsent;
+    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
+}
+
+/// The team's branch as last fetched or pushed.
+fn team_ref(binding: &Binding) -> String {
+    format!("refs/remotes/origin/{}", binding.branch)
+}
+
+/// Every file of commit `rev`.
+fn files_of(dir: &Path, rev: &str, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    let list = local(&["ls-tree", "-r", "-z", "--name-only", rev], dir, opts)?;
+    Ok(paths(&list).map(<[u8]>::to_vec).collect())
+}
+
+/// Takes `files`, which the team's branch lacks, out of the unsent save and leaves them on disk. The
+/// next push joins all saves into one, so none that goes holds them. Returns the new commit. Stopped
+/// anywhere, they are still in the save, or wait for an answer.
+fn take_out(
+    binding: &Binding,
+    head: &str,
+    files: &BTreeSet<Vec<u8>>,
+    opts: &GitOptions,
+) -> Result<String, SyncError> {
+    let dir = binding.dir.as_path();
+    let list = pathspec_file(files.iter().map(Vec::as_slice))?;
+    let reset = with_paths(&["reset", "-q", &team_ref(binding)], &list);
+    let scratch = tempfile::tempdir()?;
+    let aside = &opts.aside(scratch.path().join("index"));
+    local(&["read-tree", head], dir, aside)?;
+    local(&reset, dir, aside)?;
+    let tree = local(&["write-tree"], dir, aside)?;
+    let tree = String::from_utf8_lossy(&tree);
+    let commit = ["commit-tree", tree.trim(), "-p", head, "-m", SAVE_MESSAGE];
+    let made = local(&commit, dir, &with_identity(binding, opts)?)?;
+    let made = String::from_utf8_lossy(&made).trim().to_owned();
+    // Before the branch moves: left in the index, they would count as added by hand.
+    local(&reset, dir, opts)?;
+    let branch = format!("refs/heads/{}", binding.branch);
+    let why = "dbento: keep files here";
+    match local(&["update-ref", "-m", why, &branch, &made, head], dir, opts) {
+        Err(SyncError::Git(GitError::Failed { .. }))
+            if rev(dir, &branch, opts)?.as_deref() != Some(head) =>
+        {
+            Err(SyncError::Moving)
+        }
+        done => done.map(|_| made),
+    }
+}
+
+/// Keeps the files that [`held_back`] and [`unsent`] tell of on this machine, for good; the latter
+/// leave the save they are in. `None` when there are none.
 pub(crate) fn keep_here(
     binding: &Binding,
     opts: &GitOptions,
@@ -522,7 +656,27 @@ pub(crate) fn keep_here(
     undo_landing(dir, opts)?;
     let mut book = Notebook::open(dir, opts)?;
     book.look(dir, opts)?;
-    let asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
+    book.landed(binding, opts)?;
+    let unsent = book.note.unsent(binding, opts)?;
+    if !unsent.is_empty() {
+        ensure_on_branch(binding, opts)?;
+        // One that has moved since the save goes by the entry that moved with it.
+        book.note.moved.retain(|to, _| !unsent.contains(to));
+        let head = rev(dir, "HEAD", opts)?.unwrap_or_default();
+        let mut saved = files_of(dir, &head, opts)?;
+        saved.retain(|path| unsent.contains(path));
+        if !saved.is_empty() {
+            let made = take_out(binding, &head, &saved, opts)?;
+            if book.note.head.as_ref() == Some(&head) {
+                book.note.head = Some(made);
+            }
+        }
+        book.note.sent.retain(|path, _| !unsent.contains(path));
+    }
+    let mut asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
+    asked.retain(|path| !unsent.contains(path));
+    asked.extend(unsent);
+    asked.sort_unstable();
     if asked.is_empty() {
         book.save()?;
         return Ok(None);
@@ -598,6 +752,9 @@ pub(crate) fn carry(
     for (at, moved) in book.note.moved.clone() {
         if let Some(rest) = at.strip_prefix(&inside[..]) {
             let to = [new.as_bytes(), b"/", rest].concat();
+            if let Some(how) = book.note.sent.get(&at).copied() {
+                book.note.sent.insert(to.clone(), how);
+            }
             book.note.put_moved(moved.from, to);
         }
     }
@@ -607,6 +764,9 @@ pub(crate) fn carry(
             && spot(dir, path)? != Spot::Missing
         {
             let to = [new.as_bytes(), rest].concat();
+            if let Some(how) = book.note.sent.get(path).copied() {
+                book.note.sent.insert(to.clone(), how);
+            }
             book.note.put_moved(path.to_vec(), to);
         }
     }
@@ -623,6 +783,13 @@ pub(super) fn judge_landed(dir: &Path, head: &str, opts: &GitOptions) -> Result<
     let new = sendable(dir, opts)?;
     book.judge(dir, &new, &[], Some(head), opts)?;
     book.save()
+}
+
+/// Tells the note that the team has what was pushed. The next save does it as well, so a failure is
+/// nothing to tell.
+pub(crate) fn pushed(binding: &Binding, opts: &GitOptions) {
+    let tell = || Notebook::open(&binding.dir, opts)?.landed(binding, opts);
+    let _: Result<(), SyncError> = tell();
 }
 
 /// Tells the note that the branch went from commit `old` to `new`, which has the same files. A note
@@ -886,24 +1053,86 @@ impl Notebook {
         Ok(())
     }
 
-    /// The save that was judged is commit `head`, so what the user `agreed` to is the team's now and a
-    /// file made next is judged by the rules from here on. `held` are the files that stayed. An entry
-    /// that goes may have stood for more, which gets entries of its own.
+    /// Writes down which private files the save that comes next takes along: those the user `agreed`
+    /// to, and any that is staged by itself. Before the commit, so that no stop leaves one untold.
+    pub(super) fn sends(
+        &mut self,
+        dir: &Path,
+        agreed: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<(), SyncError> {
+        if !self.note.entries.is_empty() {
+            let staged = [
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=A",
+                "-z",
+            ];
+            let staged = local(
+                &[&staged[..], &["--"], &WORKSPACE_PATHS].concat(),
+                dir,
+                opts,
+            )?;
+            for path in paths(&staged) {
+                if self.note.answer(path).is_some() && !self.note.sent.contains_key(path) {
+                    self.note.send(path, Sent::Alone);
+                }
+            }
+        }
+        for path in agreed {
+            self.note.send(path, Sent::Yes);
+        }
+        self.save()
+    }
+
+    /// Ends the marks of the files that the team's branch has by now. After a yes a file made next is
+    /// judged by the rules, so the entries go as well; what else one stood for gets entries of its own.
+    pub(crate) fn landed(&mut self, binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
+        if self.note.sent.is_empty() {
+            return Ok(());
+        }
+        let dir = binding.dir.as_path();
+        let team = files_of(dir, &team_ref(binding), opts)?;
+        let mut there = self.note.sent.clone();
+        there.retain(|path, _| {
+            let from = self.note.moved.get(path).map(|m| &m.from);
+            team.contains(path) || from.is_some_and(|from| team.contains(from))
+        });
+        if there.is_empty() {
+            return Ok(());
+        }
+        let open = self.note.those_of(&sendable(dir, opts)?, Answer::Open);
+        let entries = self.note.entries.len();
+        for (path, how) in &there {
+            self.note.sent.remove(path);
+            if *how == Sent::Yes {
+                self.note.drop_covering(path);
+            }
+        }
+        if self.note.entries.len() < entries {
+            self.look(dir, opts)?;
+        }
+        for path in &open {
+            self.note.add(path);
+        }
+        self.save()
+    }
+
+    /// The save that was judged is commit `head`. `held` are the files that stayed.
     pub(super) fn saved(
         &mut self,
         dir: &Path,
         head: String,
-        agreed: &[Vec<u8>],
         held: &[Vec<u8>],
         opts: &GitOptions,
     ) -> Result<(), SyncError> {
-        let entries = self.note.entries.len();
-        for path in agreed {
-            self.note.drop_covering(path);
-        }
         self.end_moves(dir, Some(&head), opts)?;
-        if self.note.entries.len() < entries {
-            self.look(dir, opts)?;
+        if !self.note.sent.is_empty() {
+            // One that left the save again is no longer on its way.
+            let saved = files_of(dir, &head, opts)?;
+            self.note.sent.retain(|path, _| saved.contains(path));
         }
         for path in held {
             self.note.add(path);
@@ -950,6 +1179,13 @@ mod tests {
         for note in [
             Note::default(),
             note(Some("12ab"), &[]),
+            Note {
+                sent: BTreeMap::from([
+                    (b"q/a".to_vec(), Sent::Yes),
+                    (b"q/b".to_vec(), Sent::Alone),
+                ]),
+                ..note(None, &[(b"q/", Open)])
+            },
             note(
                 Some("12ab"),
                 &[
@@ -1140,7 +1376,7 @@ mod tests {
         let one = held(&["queries/private/a.sql"]);
         assert_eq!(
             one.to_string(),
-            "queries/private/a.sql stays on this machine for now. A rule that hid it is gone. Share \
+            "queries/private/a.sql stays on this machine for now. No rule hides it any more. Share \
              it with the team, or keep it here?"
         );
         let two = held(&["q/a", "q/b"]);
@@ -1153,7 +1389,7 @@ mod tests {
         assert_eq!(
             three.to_string(),
             "3 files stay on this machine for now: queries/private/a.sql, queries/private/b.sql and \
-             1 more. A rule that hid them is gone. Share them with the team, or keep them here?"
+             1 more. No rule hides them any more. Share them with the team, or keep them here?"
         );
         assert_eq!(three.code().len(), 8);
         assert_ne!(two.code(), held(&["q/a"]).code());

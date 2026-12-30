@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::{
     HeldBack, KeptHere, SyncError, SyncOutcome, team_held_back, team_keep_here, team_kept,
+    team_unsent,
 };
 
 use crate::deletes::{A, has, sync, synced, team};
-use crate::private::{HIDE, NOTE, OWN, RULES, TWO, bind, held, hidden, ruled, stays};
+use crate::private::{
+    HIDE, NOTE, OWN, RULES, TWO, bare, bind, held, hidden, offline, online, ruled, stays, unsent,
+};
 use crate::support::{Sandbox, read, write};
 
 /// Answers the question about `w` with no.
@@ -255,17 +258,179 @@ fn a_reader_has_nothing_to_answer() {
 }
 
 #[test]
-fn offline_a_yes_is_saved_and_goes_later() {
+fn offline_a_yes_is_saved_and_told_until_it_goes() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let (yes, away) = (question(&sb, &w), offline(&sb));
+    share(&sb, &w, yes.clone()).unwrap_err();
+    assert_eq!(held(&sb, &w), [""; 0], "answered");
+    let paths = bind(&sb, &w, "write");
+    let told = team_unsent(&paths, &w, &sb.options()).unwrap().unwrap();
+    assert_eq!(told.code(), yes.code());
+    let said = format!(
+        "2 files are saved for the team, but not sent yet: {OWN}, {TWO}. They go with the next sync."
+    );
+    assert_eq!(told.to_string(), said);
+    let reader = team_unsent(&bind(&sb, &w, "read"), &w, &sb.options());
+    assert_eq!(reader.unwrap(), None);
+    // Once more without the server, and a file that is new since then is asked about.
+    let late = "queries/private/late.sql";
+    write(&w, late, "late\n");
+    sync(&sb, &w, &sb.options()).unwrap_err();
+    assert_eq!(unsent(&sb, &w), [OWN, TWO]);
+    assert_eq!(held(&sb, &w), [late]);
+    online(&sb, away);
+    stays(&sb, &w, &[late]);
+    assert!(has(&sb, &[OWN, TWO]));
+    assert_eq!(unsent(&sb, &w), [""; 0]);
+}
+
+#[test]
+fn a_no_takes_what_was_not_sent_yet_out_of_the_save() {
+    for refused in [false, true] {
+        let sb = Sandbox::new();
+        let w = asking(&sb);
+        let yes = question(&sb, &w);
+        let hook = sb.path().join("origin.git/hooks/pre-receive");
+        let away = if refused {
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            None
+        } else {
+            Some(offline(&sb))
+        };
+        write(&w, "queries/new.sql", "new\n");
+        let got = share(&sb, &w, yes);
+        assert!(!matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
+        assert_eq!(unsent(&sb, &w), [OWN, TWO]);
+        write(&w, OWN, "edited since\n");
+        let said = "Kept here. New files in queries/private/ stay here too.";
+        assert_eq!(kept(&sb, &w), said);
+        assert_eq!(unsent(&sb, &w), [""; 0]);
+        assert_eq!(told_kept(&sb, &w), [OWN, TWO]);
+        assert_eq!(keep(&sb, &w), None);
+        assert_eq!(read(&w, OWN).as_deref(), Some("edited since\n"));
+        match away {
+            Some(away) => online(&sb, away),
+            None => fs::remove_file(&hook).unwrap(),
+        }
+        write(&w, "queries/private/later.sql", "mine\n");
+        stays(&sb, &w, &[]);
+        assert!(has(&sb, &["queries/new.sql"]), "the rest of the save goes");
+        assert!(
+            !has(&sb, &[OWN]) && !has(&sb, &[TWO]) && !has(&sb, &["queries/private/later.sql"])
+        );
+        for text in ["my own\n", "two\n", "edited since\n"] {
+            assert!(!sb.stored(&bare(&sb), text), "{text:?} is in what was sent");
+        }
+        // And changing one's mind once more.
+        let mine = team_kept(&bind(&sb, &w, "write"), &w, &sb.options());
+        share(&sb, &w, mine.unwrap().unwrap()).unwrap();
+        assert_eq!(sb.origin_show(OWN).as_deref(), Some("edited since\n"));
+    }
+}
+
+#[test]
+fn one_added_by_itself_is_told_and_taken_back_too() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    kept(&sb, &w);
+    for back in [true, false] {
+        sb.git(&w, &["add", TWO]);
+        let away = offline(&sb);
+        sync(&sb, &w, &sb.options()).unwrap_err();
+        assert_eq!(unsent(&sb, &w), [TWO]);
+        assert_eq!(told_kept(&sb, &w), [OWN]);
+        if back {
+            kept(&sb, &w);
+            assert_eq!(told_kept(&sb, &w), [OWN, TWO]);
+        }
+        online(&sb, away);
+        stays(&sb, &w, &[]);
+        assert_eq!(has(&sb, &[TWO]), !back);
+    }
+    // The answer for the folder stands.
+    write(&w, "queries/private/later.sql", "mine\n");
+    stays(&sb, &w, &[]);
+    assert_eq!(told_kept(&sb, &w), ["queries/private/later.sql", OWN]);
+}
+
+#[test]
+fn one_that_is_gone_or_was_sent_by_hand_is_no_longer_on_its_way() {
+    let sb = Sandbox::new();
+    let w = asking(&sb);
+    let (yes, away) = (question(&sb, &w), offline(&sb));
+    share(&sb, &w, yes).unwrap_err();
+    fs::remove_file(w.join(TWO)).unwrap();
+    assert_eq!(unsent(&sb, &w), [OWN]);
+    online(&sb, away);
+    sb.git(&w, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    assert_eq!(unsent(&sb, &w), [""; 0]);
+    assert_eq!(keep(&sb, &w), None, "the team has it");
+    synced(&sb, &w);
+    assert!(has(&sb, &[OWN]) && !has(&sb, &[TWO]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_no_stopped_at_any_call_leaves_no_file_untold() {
+    crate::support::alone(|| {
+        let ready = Sandbox::new();
+        let w = asking(&ready);
+        let (yes, away) = (question(&ready, &w), offline(&ready));
+        share(&ready, &w, yes).unwrap_err();
+        let gone_from = |sb: &Sandbox, at: usize, after: bool| {
+            let work = if after { "\"$real\" \"$@\";" } else { "" };
+            sb.wrapped(&format!(
+                "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1)); \
+                 echo $n > \"$P/n\"\n[ $n -gt {at} ] && exit 1\n\
+                 [ $n = {at} ] && {{ {work} exit 1; }}\nexec \"$real\" \"$@\"",
+                sb.path().display()
+            ))
+        };
+        online(&ready, away);
+        let no = |sb: &Sandbox, w: &Path, opts| team_keep_here(&bind(sb, w, "write"), w, &opts);
+        let count = ready.copy(&["w"]);
+        let opts = gone_from(&count, usize::MAX >> 1, false);
+        no(&count, &count.path().join("w"), opts).unwrap().unwrap();
+        let calls: usize = read(count.path(), "n").unwrap().trim().parse().unwrap();
+        assert!(calls > 10, "{calls}");
+        crate::support::at_every_call(calls, |at, after| {
+            let what = format!("call {at} of {calls}, after {after}");
+            let sb = ready.copy(&["w"]);
+            let w = sb.path().join("w");
+            let done = no(&sb, &w, gone_from(&sb, at, after)).is_ok();
+            let told = [unsent(&sb, &w), held(&sb, &w), told_kept(&sb, &w)];
+            assert_eq!(told.concat(), [OWN, TWO], "{what}: {told:?}");
+            assert!(!done || told[2].len() == 2, "{what}: {told:?}");
+            synced(&sb, &w);
+            let sent = !told[0].is_empty();
+            assert_eq!(has(&sb, &[OWN, TWO]), sent, "{what}");
+            assert_eq!(sb.stored(&bare(&sb), "my own\n"), sent, "{what}");
+        });
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_stopped_right_after_its_push_is_done_with_the_yes() {
     let sb = Sandbox::new();
     let w = asking(&sb);
     let yes = question(&sb, &w);
-    let away = (sb.path().join("origin.git"), sb.path().join("off.git"));
-    fs::rename(&away.0, &away.1).unwrap();
-    share(&sb, &w, yes).unwrap_err();
-    assert_eq!(held(&sb, &w), [""; 0], "answered");
-    fs::rename(&away.1, &away.0).unwrap();
-    synced(&sb, &w);
+    let body = "case \" $* \" in *' push '*) \"$real\" \"$@\"; s=$?; touch \"${0%/*}/off\"; exit $s;; esac\n\
+                [ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+    let _ = sync(&sb, &w, &sb.wrapped(body).share(yes));
     assert!(has(&sb, &[OWN, TWO]));
+    assert_eq!(unsent(&sb, &w), [""; 0]);
+    let next = "queries/private/next.sql";
+    write(&w, next, "next\n");
+    // Nobody knows yet whether that one came before the team had the others.
+    stays(&sb, &w, &[next]);
 }
 
 #[cfg(unix)]
@@ -458,6 +623,37 @@ mod running {
         });
         assert_eq!(l.origin_show(OWN).as_deref(), Some("my own\n"));
         assert_eq!(l.origin_show(TWO).as_deref(), Some("two\n"));
+    }
+
+    #[test]
+    fn a_yes_without_the_server_is_told_until_it_goes_and_can_be_taken_back() {
+        for no in [false, true] {
+            let (l, sync, asked) = asking();
+            let away = l.sb.path().join("off.git");
+            fs::rename(&l.bare, &away).unwrap();
+            let paths = |s: &SyncStatus| s.unsent.as_ref().map(HeldBack::paths);
+            let from = l.seen.mark();
+            sync.share(asked);
+            let got = l
+                .seen
+                .wait(from, |s| paths(s) == Some(vec![OWN.to_owned()]));
+            assert!(got.held_back.is_none() && got.kept_here.is_none());
+            if no {
+                let from = l.seen.mark();
+                sync.keep_here();
+                l.seen
+                    .wait(from, |s| s.unsent.is_none() && s.kept_here.is_some());
+            }
+            fs::rename(&away, &l.bare).unwrap();
+            let from = l.seen.mark();
+            sync.retry();
+            let got = l
+                .seen
+                .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+            assert_eq!(got.unsent, None);
+            assert_eq!(l.origin_show(OWN).is_some(), !no);
+            assert_eq!(l.sb.stored(&l.bare, "my own\n"), !no);
+        }
     }
 
     #[test]

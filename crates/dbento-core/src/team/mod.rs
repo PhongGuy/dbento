@@ -29,7 +29,7 @@ pub use flows::{
     RefreshError, Resolution, Settle, TeamResolveError, WorkspacesError, refresh_role,
     team_bring_back, team_carry_private, team_conflicts, team_held_back, team_join, team_keep_here,
     team_kept, team_kept_here, team_left_out, team_login, team_logout, team_question, team_resolve,
-    team_sync, team_workspaces,
+    team_sync, team_unsent, team_workspaces,
 };
 pub use machine::{SyncFailure, SyncState, SyncStatus};
 pub use submodule::{SubmoduleMove, SubmoduleThere};
@@ -41,7 +41,7 @@ pub(crate) use toml_merge::merge_workspace_text;
 use crate::git::run::{self, Reach};
 use crate::git::{
     ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, before_push,
-    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, look, pull,
+    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, look, pull, pushed,
     repo_lock, send, squash, undo_landing,
 };
 use crate::paths::StatePaths;
@@ -263,7 +263,10 @@ pub(crate) fn sync_steps(
         };
         step(SyncState::Pushing);
         match send(binding, &commit, &opts)? {
-            PushOutcome::Pushed => return Ok(settled(conflicts)),
+            PushOutcome::Pushed => {
+                pushed(binding, &opts);
+                return Ok(settled(conflicts));
+            }
             PushOutcome::NonFastForward => {
                 pushes += 1;
                 why = SyncError::Raced { pushes };

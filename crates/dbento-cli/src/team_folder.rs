@@ -22,6 +22,7 @@ use crate::confirm::{confirm, stdin_is_terminal};
 use crate::interrupt::Interrupt;
 use crate::team::{api_failed, failed};
 use crate::team_conflicts::{Commands, gone, list, print_conflicts, refused};
+use crate::team_held_back::Meant;
 use crate::{team_held_back, team_left_out};
 
 const NOT_BOUND: &str = "not a team workspace; join it with `dbento team join`";
@@ -161,7 +162,9 @@ pub(crate) async fn sync(
     let (mut share, mut misfit) = (None, false);
     if let Answer::Share(code) = &answer {
         match team_held_back::meant(paths, dir, code) {
-            Ok(held) => (misfit, share) = (held.is_none(), held),
+            Ok(Meant::Here(held)) => share = Some(held),
+            Ok(Meant::Saved) => {}
+            Ok(Meant::Nothing) => misfit = true,
             Err(e) => return sync_failed(&e, &commands),
         }
     }
@@ -176,12 +179,15 @@ pub(crate) async fn sync(
     let listed = list(paths, dir, &git);
     listed.print(&commands);
     let exit = listed.exit(done.unwrap_or(Exit::Failed));
+    team_held_back::unsent(paths, dir, &git, &commands);
     match done {
         Some(Exit::Ok | Exit::Conflicted) => {
             let shared = share.as_ref();
-            misfit |= shared.is_some_and(|held| team_held_back::is_still_here(paths, dir, held));
             if misfit {
+                team_held_back::fits_nothing();
+            } else if shared.is_some_and(|held| team_held_back::is_still_here(paths, dir, held)) {
                 team_held_back::changed_since();
+                misfit = true;
             }
             match team_left_out::after_sync(paths, dir, &commands, exit) {
                 Exit::Ok if misfit => Exit::Unconfirmed,
@@ -500,6 +506,7 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
         last: Mutex::new(None),
         open: Mutex::new(Vec::new()),
         held_back: Mutex::new(None),
+        unsent: Mutex::new(None),
         left_out: Mutex::new(Vec::new()),
         unknown: Mutex::new(None),
     };
@@ -576,6 +583,8 @@ struct Printer {
     open: Mutex<Vec<(String, String, Option<SubmoduleMove>)>>,
     /// The files that wait for an answer, as printed last.
     held_back: Mutex<Option<HeldBack>>,
+    /// The files that are saved but not sent, as printed last.
+    unsent: Mutex<Option<HeldBack>>,
     /// The files that stay here, as printed last.
     left_out: Mutex<Vec<LeftOut>>,
     /// Why that could not be told, as printed last.
@@ -588,11 +597,13 @@ impl Printer {
         // Its end says that another question stands.
         let another = matches!(status.state, SyncState::Unconfirmed(_));
         let held_back = status.held_back.clone().filter(|_| !another);
+        let unsent = status.unsent.clone();
         let (left_out, reads) = (status.left_out.clone(), status.state == SyncState::ReadOnly);
         let unknown = status.failed.as_ref().filter(|failed| failed.look);
         let unknown = unknown.map(|failed| failed.text.clone());
         self.show_end(status);
         self.show_conflicts(&conflicts);
+        self.show_unsent(unsent);
         if !another {
             self.show_held_back(held_back);
         }
@@ -611,6 +622,16 @@ impl Printer {
             }
             *last = left_out;
         }
+    }
+
+    /// That they went is told by the sync that sent them, and that they stay by the command that said
+    /// so.
+    fn show_unsent(&self, now: Option<HeldBack>) {
+        let mut last = self.unsent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(unsent) = now.as_ref().filter(|_| *last != now) {
+            team_held_back::tell_unsent(unsent, &self.commands);
+        }
+        *last = now;
     }
 
     fn show_held_back(&self, now: Option<HeldBack>) {

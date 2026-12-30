@@ -104,6 +104,8 @@ pub struct TeamView {
     pub left_out: Vec<LeftOut>,
     /// The files that wait for the user to say whether they go to the team.
     pub held_back: Option<HeldBack>,
+    /// The files that the user has shared and that are not sent yet.
+    pub unsent: Option<HeldBack>,
     /// What the user kept here last.
     pub kept_here: Option<KeptHere>,
     /// The last failure, until a sync ends well.
@@ -123,6 +125,7 @@ impl TeamView {
             conflicts: Vec::new(),
             left_out: Vec::new(),
             held_back: None,
+            unsent: None,
             kept_here: None,
             failed: None,
             waiting: false,
@@ -145,6 +148,7 @@ impl From<SyncStatus> for TeamView {
             conflicts: s.conflicts,
             left_out: s.left_out,
             held_back: s.held_back,
+            unsent: s.unsent,
             kept_here: s.kept_here,
             failed: s.failed,
             waiting: s.waiting,

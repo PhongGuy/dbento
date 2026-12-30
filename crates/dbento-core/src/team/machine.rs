@@ -65,6 +65,9 @@ pub struct SyncStatus {
     /// to the team; what [`team_held_back`](crate::team_held_back) tells. Not told while `state` is a
     /// question of its own.
     pub held_back: Option<HeldBack>,
+    /// The files that the user has shared and that no sync has sent yet; what
+    /// [`team_unsent`](crate::team_unsent) tells, whatever the state.
+    pub unsent: Option<HeldBack>,
     /// What the user has kept here last, until other files wait for an answer.
     pub kept_here: Option<KeptHere>,
     /// The last failure, until a sync ends well. Files that were put back are told until the user

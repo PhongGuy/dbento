@@ -358,35 +358,60 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
 
 /// `team-held-back` (Role::Status), one row for the files that a rule kept here until it went: the
 /// question as `team-held-back-text` with `team-held-back-keep` and `team-held-back-share`, which
-/// first lists every file, or what the user has just kept, with `team-held-back-hide`. Whatever the
+/// first lists every file, or what the user has just kept, with `team-held-back-hide`. Shared files
+/// that are not sent yet are told as `team-unsent-text`, and keep takes them back too. Whatever the
 /// sync is doing, it stays, so nothing below moves. None otherwise.
 pub fn held_back_row(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let team = session.read(cx);
-    let (says, color, buttons) = if let Some(held) = &team.view()?.held_back {
-        let (keep_text, share_text) = match held.paths().len() {
-            1 => ("Keep it here", "Share it"),
-            _ => ("Keep them here", "Share them"),
+    let unsent = team.view()?.unsent.as_ref();
+    let count = |held: &HeldBack| held.paths().len();
+    let on_way = unsent.map_or(0, count);
+    let keep = |files: usize| {
+        let text = if files == 1 {
+            "Keep it here"
+        } else {
+            "Keep them here"
         };
         let keep = session.clone();
-        let keep = button("team-held-back-keep".into(), keep_text)
-            .on_click(move |_, _, cx| keep.read(cx).keep_here());
+        button("team-held-back-keep".into(), text)
+            .on_click(move |_, _, cx| keep.read(cx).keep_here())
+    };
+    let way = unsent.map(|unsent| {
+        label(
+            "team-unsent-text",
+            unsent.to_string(),
+            cx.theme().foreground,
+        )
+    });
+    let (says, buttons) = if let Some(held) = &team.view()?.held_back {
+        let share_text = if count(held) == 1 {
+            "Share it"
+        } else {
+            "Share them"
+        };
+        let keep = keep(count(held) + on_way);
         // The yes is to the files on screen, not to whatever waits by then.
         let (team, files) = (session.clone(), held.clone());
         let share = button("team-held-back-share".into(), share_text)
             .on_click(move |_, window, cx| ask_share(&team, files.clone(), window, cx));
-        (held.to_string(), cx.theme().foreground, vec![keep, share])
+        let says = label(
+            "team-held-back-text",
+            held.to_string(),
+            cx.theme().foreground,
+        );
+        (Some(says), vec![keep, share])
+    } else if on_way > 0 {
+        (None, vec![keep(on_way)])
     } else {
         let kept = team.kept_here()?.to_string();
         let hide = session.clone();
         let hide = button("team-held-back-hide".into(), "Hide")
             .accessibility_label("Hide what was kept here")
             .on_click(move |_, _, cx| hide.update(cx, |t, cx| t.hide_kept_here(cx)));
-        (kept, theme::dim(cx), vec![hide])
+        let says = label("team-held-back-text", kept, theme::dim(cx));
+        (Some(says), vec![hide])
     };
-    let text = bounded(
-        "team-held-back-reason",
-        [label("team-held-back-text", says, color)],
-    );
+    let text = bounded("team-held-back-reason", says.into_iter().chain(way));
     let row = banner_row("team-held-back", cx)
         .role(Role::Status)
         .test_support()

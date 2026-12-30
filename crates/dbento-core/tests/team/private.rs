@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::{
     BindingRecord, NoteTrouble, Role, StatePaths, SyncError, SyncOutcome, TeamFile, sync_once,
-    team_held_back,
+    team_held_back, team_keep_here, team_unsent,
 };
 
 use crate::deletes::{A, asks, bring_all_back, has, publish, remove, sync, synced, team};
@@ -54,6 +54,28 @@ pub(crate) fn held(sb: &Sandbox, w: &Path) -> Vec<String> {
         "a look at it wrote the note"
     );
     held.map(|held| held.paths()).unwrap_or_default()
+}
+
+/// The files that `w` tells are saved for the team but not sent.
+#[track_caller]
+pub(crate) fn unsent(sb: &Sandbox, w: &Path) -> Vec<String> {
+    let unsent = team_unsent(&bind(sb, w, "write"), w, &sb.options()).unwrap();
+    unsent.map(|unsent| unsent.paths()).unwrap_or_default()
+}
+
+pub(crate) fn bare(sb: &Sandbox) -> PathBuf {
+    sb.path().join("origin.git")
+}
+
+/// Takes the server away until [`online`].
+pub(crate) fn offline(sb: &Sandbox) -> PathBuf {
+    let away = sb.path().join("off.git");
+    fs::rename(bare(sb), &away).unwrap();
+    away
+}
+
+pub(crate) fn online(sb: &Sandbox, away: PathBuf) {
+    fs::rename(away, bare(sb)).unwrap();
 }
 
 /// A sync goes well, asks about just `paths` and has sent none of them, nor even stored one.
@@ -714,6 +736,39 @@ mod renamed {
         synced(&sb, &w);
         assert_eq!(held(&sb, &w), [""; 0]);
         assert!(!has(&sb, &[NEW]) && w.join(NEW).exists());
+    }
+
+    #[test]
+    fn a_no_after_a_rename_takes_back_what_a_yes_had_saved() {
+        for (saved, no) in [(false, true), (true, true), (true, false)] {
+            let sb = Sandbox::new();
+            let w = lite(&sb, RULE);
+            write(&w, RULES, "*.tmp\n");
+            stays(&sb, &w, &[OLD]);
+            let paths = bind(&sb, &w, "write");
+            let yes = team_held_back(&paths, &w, &sb.options()).unwrap().unwrap();
+            let away = offline(&sb);
+            sync(&sb, &w, &sb.options().share(yes)).unwrap_err();
+            assert_eq!(unsent(&sb, &w), [OLD]);
+            rename(&sb, &w);
+            if saved {
+                sync(&sb, &w, &sb.options()).unwrap_err();
+            }
+            assert_eq!(unsent(&sb, &w), [NEW], "saved {saved}");
+            assert_eq!(held(&sb, &w), [""; 0]);
+            if no {
+                team_keep_here(&paths, &w, &sb.options()).unwrap().unwrap();
+                assert_eq!(unsent(&sb, &w), [""; 0]);
+            }
+            online(&sb, away);
+            synced(&sb, &w);
+            assert_eq!(has(&sb, &[NEW]), !no);
+            assert!(has(&sb, &["queries/next/all.sql"]));
+            assert!(!has(&sb, &["queries/lite/all.sql"]) && !has(&sb, &[OLD]));
+            assert_eq!(sb.stored(&bare(&sb), "my own\n"), !no, "saved {saved}");
+            assert_eq!(held(&sb, &w), [""; 0]);
+            assert_eq!(read(&w, NEW).as_deref(), Some("my own\n"));
+        }
     }
 
     #[test]

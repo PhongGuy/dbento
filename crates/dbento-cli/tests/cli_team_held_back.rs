@@ -48,10 +48,11 @@ async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
     let ws = e.ws.display();
     let share = code_in(&stdout);
     let asked = format!(
-        "2 files stay on this machine for now: {OWN}, {TWO}. A rule that hid them is gone. Share \
+        "2 files stay on this machine for now: {OWN}, {TWO}. No rule hides them any more. Share \
          them with the team, or keep them here?\n  {OWN}\n  {TWO}\n\
          Run \"dbento team --workspace {ws} sync --share {share}\" to share them, or \
-         \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n"
+         \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n\
+         To share only some of them, add those with \"git add\", then sync.\n"
     );
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stdout, format!("synced acme/shared\n{asked}"));
@@ -68,7 +69,8 @@ async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
     assert_eq!(code, share, "the same files have the same code");
     let told = format!(
         "\nkept here by you: 2 files; \"dbento team --workspace {ws} sync --share {code}\" shares \
-         them\n  {OWN}\n  {TWO}\n"
+         them\n  {OWN}\n  {TWO}\n\
+         To share only some of them, add those with \"git add\", then sync.\n"
     );
     assert!(status.ends_with(&told), "{status}");
     let (code, stdout, _) = e.sync_with(&["--keep-here"]).await;
@@ -88,14 +90,14 @@ async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
 async fn a_code_counts_only_for_the_files_it_was_shown_for() {
     let e = asking().await;
     let (_, stdout, _) = e.sync_with(&[]).await;
-    let (old, one) = (code_in(&stdout), "A rule that hid it is gone.");
+    let (old, one) = (code_in(&stdout), "No rule hides it any more.");
     assert!(stdout.contains(one), "{stdout}");
     e.write(TWO, "two\n");
     e.write("queries/new.sql", "new\n");
     let (code, stdout, stderr) = e.sync_with(&["--share", &old]).await;
     assert_eq!(code, 6, "{stdout}{stderr}");
-    let changed =
-        "error: the files changed since that code was shown; nothing of them was shared\n";
+    let changed = "error: that code fits no files that stay here now: they changed since it was \
+                   shown, or the team has them\n";
     assert_eq!(stderr, changed);
     assert_eq!(e.sent(), "queries/new.sql\n", "the rest goes all the same");
     let now = code_in(&stdout);
@@ -163,7 +165,12 @@ async fn the_answers_exclude_the_others_and_the_help_tells_them() {
         }
     }
     let help = e.sync_with(&["--help"]).await.1;
-    for said in ["--share <CODE>", "--keep-here", "the code of other files"] {
+    for said in [
+        "--share <CODE>",
+        "--keep-here",
+        "the code of other files",
+        "git add",
+    ] {
         assert!(help.contains(said), "{said} in {help}");
     }
 }
@@ -230,4 +237,52 @@ async fn watch_asks_whenever_the_files_are_others() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(over.unwrap().iter().filter(is_question).count(), 0);
+}
+
+/// [`asking`] after a yes that the server never got: the workspace, where the server is, where it has
+/// to be, and the code.
+async fn unsent() -> (Env, std::path::PathBuf, String) {
+    let e = asking().await;
+    let share = code_in(&e.sync_with(&[]).await.1);
+    let away = e.root.path().join("away.git");
+    std::fs::rename(&e.bare, &away).unwrap();
+    let (code, stdout, stderr) = e.sync_with(&["--share", &share]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, on_its_way(&e));
+    assert!(e.status().await.ends_with(&on_its_way(&e)));
+    (e, away, share)
+}
+
+/// What is said while the file is saved but not sent.
+fn on_its_way(e: &Env) -> String {
+    format!(
+        "{OWN} is saved for the team, but not sent yet. It goes with the next sync.\n  {OWN}\n\
+         Run \"dbento team --workspace {} sync --keep-here\" to keep it here instead.\n",
+        e.ws.display()
+    )
+}
+
+#[tokio::test]
+async fn a_yes_that_was_saved_but_not_sent_is_told_and_goes_with_the_same_command() {
+    let (e, away, share) = unsent().await;
+    let (code, stdout, _) = e.sync_with(&["--share", &share]).await;
+    assert_eq!((code, stdout), (1, on_its_way(&e)), "still away");
+    std::fs::rename(&away, &e.bare).unwrap();
+    let (code, stdout, stderr) = e.sync_with(&["--share", &share]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(e.origin_show(OWN), "my own\n");
+}
+
+#[tokio::test]
+async fn a_no_after_a_yes_that_was_not_sent_yet_keeps_the_file_here() {
+    let (e, away, _) = unsent().await;
+    std::fs::rename(&away, &e.bare).unwrap();
+    let (code, stdout, stderr) = e.sync_with(&["--keep-here"]).await;
+    let kept = "Kept here. New files in queries/private/ stay here too.\nsynced acme/shared\n";
+    assert_eq!((code, &*stdout), (0, kept), "{stderr}");
+    assert_eq!(e.sent(), "");
+    let status = e.status().await;
+    assert!(status.contains("kept here by you: 1 file; "), "{status}");
+    assert!(!status.contains("saved for the team"), "{status}");
 }

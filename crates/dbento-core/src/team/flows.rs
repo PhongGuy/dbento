@@ -21,7 +21,7 @@ use crate::git::run::{self, Reach};
 use crate::git::{
     BroughtBack, CloneError, GitError, GitOptions, HeldBack, KeptHere, LeftOut, PrivateHold,
     SyncError, TeamDeletes, bring_back, carry, clone, ensure_on_branch, held_back, keep_here, kept,
-    left_out, open_question, set_up,
+    left_out, open_question, set_up, unsent,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -1062,9 +1062,20 @@ pub fn team_kept(
     kept(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
 }
 
+/// The files that the user has shared with [`GitOptions::share`], or added in git by themselves, and
+/// that are saved but not sent yet, as after a sync without the server. The next sync sends them
+/// unless [`team_keep_here`] takes them back; as [`team_held_back`] otherwise.
+pub fn team_unsent(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, FolderSyncError> {
+    unsent(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
+}
+
 /// Answers [`team_held_back`] with no: its files stay on this machine for good, and so does every
-/// other in a folder of the user's own that was private. `None` when nothing waits for an answer.
-/// It sends nothing.
+/// other in a folder of the user's own that was private. Those of [`team_unsent`] leave the save and
+/// stay as well. `None` when there are neither. It sends nothing.
 pub fn team_keep_here(
     paths: &StatePaths,
     dir: &Path,

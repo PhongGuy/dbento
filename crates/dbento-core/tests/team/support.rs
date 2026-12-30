@@ -247,6 +247,15 @@ impl Sandbox {
         self.options().env("PATH", self.fake_git("fake", &body))
     }
 
+    /// Whether the server `bare` has any object with this text, in its history or not.
+    pub fn stored(&self, bare: &Path, text: &str) -> bool {
+        let file = self.path().join("text");
+        fs::write(&file, text).expect("text");
+        let id = self.git(self.path(), &["hash-object", "--no-filters", "text"]);
+        let all = ["cat-file", "--batch-all-objects", "--batch-check"];
+        self.git(bare, &all).contains(id.trim())
+    }
+
     /// A copy of this sandbox whose `clones` have the copy's origin.
     #[cfg(unix)]
     pub fn copy(&self, clones: &[&str]) -> Sandbox {

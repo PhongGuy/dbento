@@ -38,7 +38,7 @@ pub use left_out::{LeftOut, LeftOutWhy};
 pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
 pub use private::{HeldBack, KeptHere, NoteTrouble, PrivateHold};
-pub(crate) use private::{carry, held_back, keep_here, kept, look};
+pub(crate) use private::{carry, held_back, keep_here, kept, look, pushed, unsent};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};

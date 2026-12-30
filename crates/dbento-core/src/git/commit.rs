@@ -91,6 +91,7 @@ pub fn commit_pending(
     };
     // From here on no private file may move, or it would pass for a new one.
     let mut book = Notebook::open(dir, opts)?;
+    book.landed(binding, opts)?;
     // After the check, a root of the wrong shape can only be one git holds nothing below. It is
     // left alone, so that a pull can bring the folder back.
     let usable = usable(dir);
@@ -149,9 +150,10 @@ pub fn commit_pending(
             book.judge(dir, &new, &[], Some(&made), opts)
         };
         if !rules || judge(book).is_ok() {
-            let _ = book.saved(dir, made, &yes, &stay, opts);
+            let _ = book.saved(dir, made, &stay, opts);
         }
     };
+    book.sends(dir, &yes, opts)?;
     if new.is_empty() {
         let saved = commit_staged(binding, message, &held, &usable, opts)?;
         if saved {

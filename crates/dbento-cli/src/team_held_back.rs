@@ -5,26 +5,33 @@ use std::path::Path;
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     FolderSyncError, GitOptions, HeldBack, display_key, team_held_back, team_keep_here, team_kept,
+    team_unsent,
 };
 
 use crate::Exit;
 use crate::team_conflicts::Commands;
 use crate::team_folder::named;
 
-/// The files that `code` was shown for, which wait for an answer or are kept here. `None` when it fits
-/// neither.
-pub(crate) fn meant(
-    paths: &StatePaths,
-    dir: &Path,
-    code: &str,
-) -> Result<Option<HeldBack>, FolderSyncError> {
+/// What a code stands for.
+pub(crate) enum Meant {
+    /// These files, which wait for an answer or are kept here.
+    Here(HeldBack),
+    /// Files that are saved for the team already, so that any sync sends them.
+    Saved,
+    /// None that are here now.
+    Nothing,
+}
+
+pub(crate) fn meant(paths: &StatePaths, dir: &Path, code: &str) -> Result<Meant, FolderSyncError> {
     let git = GitOptions::new();
     let fits = |held: &HeldBack| held.code() == code;
-    let asked = team_held_back(paths, dir, &git)?.filter(fits);
-    match asked {
-        Some(asked) => Ok(Some(asked)),
-        None => Ok(team_kept(paths, dir, &git)?.filter(fits)),
+    for look in [team_held_back, team_kept] {
+        if let Some(held) = look(paths, dir, &git)?.filter(fits) {
+            return Ok(Meant::Here(held));
+        }
     }
+    let saved = team_unsent(paths, dir, &git)?.filter(fits);
+    Ok(saved.map_or(Meant::Nothing, |_| Meant::Saved))
 }
 
 /// Whether a sync that was told to share `held` has left them here, as the files were others by then.
@@ -37,7 +44,15 @@ pub(crate) fn is_still_here(paths: &StatePaths, dir: &Path, held: &HeldBack) -> 
     })
 }
 
-/// Says that a code fits no files any more.
+/// Says that a code fits no files. Theirs may have gone to the team since it was shown.
+pub(crate) fn fits_nothing() {
+    eprintln!(
+        "error: that code fits no files that stay here now: they changed since it was shown, or the \
+         team has them"
+    );
+}
+
+/// Says that the files of a code became others before they were shared.
 pub(crate) fn changed_since() {
     eprintln!("error: the files changed since that code was shown; nothing of them was shared");
 }
@@ -49,6 +64,26 @@ pub(crate) fn keep(paths: &StatePaths, dir: &Path) -> Result<(), FolderSyncError
         None => println!("nothing waits for an answer"),
     }
     Ok(())
+}
+
+/// After any sync: the files that are saved for the team but did not get there, if there are any.
+/// Whatever keeps this from being told has stopped the sync as well.
+pub(crate) fn unsent(paths: &StatePaths, dir: &Path, git: &GitOptions, commands: &Commands) {
+    if let Ok(Some(unsent)) = team_unsent(paths, dir, git) {
+        tell_unsent(&unsent, commands);
+    }
+}
+
+/// `unsent` with every file, and the command that takes them back.
+pub(crate) fn tell_unsent(unsent: &HeldBack, commands: &Commands) {
+    println!("{unsent}");
+    list(unsent);
+    println!(
+        "Run {} to keep {} here instead.{}",
+        named(&commands.team("sync --keep-here")),
+        them(unsent),
+        hint(commands),
+    );
 }
 
 /// After a sync that ended as `done`: the question, if there is one. It changes no exit code, as the
@@ -66,9 +101,10 @@ pub(crate) fn after_sync(paths: &StatePaths, dir: &Path, commands: &Commands, do
     }
 }
 
-/// For the status: the question unless `another` stands, and what the user has kept.
+/// For the status: what is on its way to the team, the question unless `another` stands, and what the user has kept.
 pub(crate) fn in_status(paths: &StatePaths, dir: &Path, commands: &Commands, another: bool) {
     let git = GitOptions::new();
+    unsent(paths, dir, &git, commands);
     let look = || {
         Ok((
             team_held_back(paths, dir, &git)?,
@@ -88,6 +124,7 @@ pub(crate) fn in_status(paths: &StatePaths, dir: &Path, commands: &Commands, ano
         let share = named(&share(&kept, commands));
         println!("{kept}; {share} shares {}{}", them(&kept), hint(commands));
         list(&kept);
+        only_some(&kept);
     }
 }
 
@@ -102,6 +139,14 @@ pub(crate) fn ask(held: &HeldBack, commands: &Commands) {
         named(&commands.team("sync --keep-here")),
         hint(commands),
     );
+    only_some(held);
+}
+
+/// Both answers are for all of `held`, so with several it says how to share a few.
+fn only_some(held: &HeldBack) {
+    if held.paths().len() > 1 {
+        println!("To share only some of them, add those with \"git add\", then sync.");
+    }
 }
 
 fn share(held: &HeldBack, commands: &Commands) -> String {

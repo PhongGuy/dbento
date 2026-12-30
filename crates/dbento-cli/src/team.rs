@@ -104,10 +104,12 @@ Exit codes:
         #[arg(long, conflicts_with_all = ["share", "keep_here"])]
         bring_back: bool,
         /// Send the files that a rule kept on this machine until it went, or that you kept here. The
-        /// code comes from the question or the status, and counts only for the files that one named.
+        /// code comes from the question or the status, and counts only for the files that one named. To
+        /// share only some of them, add those with "git add", then sync.
         #[arg(long, value_name = "CODE", conflicts_with = "keep_here")]
         share: Option<String>,
-        /// Keep the files that wait for that answer on this machine for good, then sync.
+        /// Keep the files that wait for that answer on this machine for good, and those that were shared
+        /// but not sent yet, then sync.
         #[arg(long)]
         keep_here: bool,
     },

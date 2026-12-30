@@ -25,7 +25,7 @@ use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
     CancelFlag, GitError, GitOptions, HeldBack, KeptHere, LeftOut, SAVE_MESSAGE, SyncError,
     TeamDeletes, bring_back, commit_pending, ensure_on_branch, git_available_with, held_back,
-    keep_here, left_out, look, open_question, remote_tip, repo_lock, unpushed,
+    keep_here, left_out, look, open_question, remote_tip, repo_lock, unpushed, unsent,
 };
 use crate::paths::StatePaths;
 
@@ -229,6 +229,7 @@ impl TeamSync {
                 conflicts: Vec::new(),
                 left_out: Vec::new(),
                 held_back: None,
+                unsent: None,
                 kept_here: None,
                 choice: None,
                 told: Told::new(failed),
@@ -321,6 +322,8 @@ struct Report {
     left_out: Vec<LeftOut>,
     /// The files held back for want of an answer, as last found.
     held_back: Option<HeldBack>,
+    /// The files that were shared and are not sent yet, as last found.
+    unsent: Option<HeldBack>,
     /// What the user kept last, until there is another question about such files.
     kept_here: Option<KeptHere>,
     /// The user's last choice, if it failed, until something new happens.
@@ -373,6 +376,7 @@ impl Report {
             conflicts,
             left_out,
             held_back,
+            unsent: self.unsent.clone(),
             kept_here: self.kept_here.clone(),
             failed: self.told.shown(well).cloned(),
             waiting: self.waiting,
@@ -567,6 +571,7 @@ impl Driver {
             // A reader sends nothing, so nothing is left out.
             self.report.left_out.clear();
             self.report.held_back = None;
+            self.report.unsent = None;
             self.report.told.looked(None);
         }
         self.report.waiting = self.machine.waiting();
@@ -658,14 +663,20 @@ impl Driver {
         self.show();
     }
 
-    /// Works out afresh what waits for an answer whether it goes to the team. An error keeps the last
-    /// list.
+    /// Works out afresh what waits for an answer whether it goes to the team, and what a yes has not
+    /// sent yet. An error keeps the last list.
     fn list_held_back(&mut self) {
         if let Ok(held) = held_back(&self.binding, &self.git) {
             if held.is_some() {
                 self.report.kept_here = None;
             }
             self.report.held_back = held;
+        }
+        if let Ok(unsent) = unsent(&self.binding, &self.git) {
+            if unsent.is_some() {
+                self.report.kept_here = None;
+            }
+            self.report.unsent = unsent;
         }
     }
 

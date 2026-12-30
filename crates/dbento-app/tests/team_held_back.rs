@@ -44,7 +44,7 @@ fn text(cx: &mut TestAppContext, s: &TeamStarted) -> Option<String> {
 fn keep_says_what_becomes_of_new_files_until_that_is_read(cx: &mut TestAppContext) {
     let (fx, s, view) = asked(cx, 2);
     let said = "2 files stay on this machine for now: queries/private/own.sql, \
-                queries/private/x1.sql. A rule that hid them is gone. Share them with the team, or \
+                queries/private/x1.sql. No rule hides them any more. Share them with the team, or \
                 keep them here?";
     assert_eq!(text(cx, &s).as_deref(), Some(said));
     let chip = label_of(cx, s.win, "team-status");
@@ -94,6 +94,46 @@ fn share_lists_every_file_before_the_yes(cx: &mut TestAppContext) {
     assert_eq!(fx.origin_show(OWN).as_deref(), Some("my own\n"));
     let last = fx.origin_show("queries/private/x3.sql");
     assert_eq!(last.as_deref(), Some("mine\n"));
+}
+
+#[gpui_kit::test]
+fn a_yes_without_the_server_says_so_and_can_be_taken_back(cx: &mut TestAppContext) {
+    let (fx, s, _) = asked(cx, 1);
+    let (there, away) = (fx.root.join("git"), fx.root.join("off"));
+    std::fs::rename(&there, &away).unwrap();
+    click_id(cx, s.win, "team-held-back-share");
+    click_id(cx, s.win, "team-share-confirm");
+    wait_view(cx, &s, "saved", |v| v.unsent.is_some());
+    let said = "queries/private/own.sql is saved for the team, but not sent yet. It goes with the \
+                next sync.";
+    let told = |cx: &mut TestAppContext| label_of(cx, s.win, "team-unsent-text");
+    assert_eq!(told(cx).as_deref(), Some(said));
+    assert_eq!(text(cx, &s), None);
+    assert!(!present(cx, s.win, "team-held-back-share"));
+    let keep = label_of(cx, s.win, "team-held-back-keep");
+    assert_eq!(keep.as_deref(), Some("Keep it here"));
+    // With a new question beside it, one button keeps both here.
+    write(&fx.ws, "queries/private/late.sql", "mine\n");
+    touch(cx, &s);
+    wait_view(cx, &s, "both", |v| v.held_back.is_some());
+    assert_eq!(told(cx).as_deref(), Some(said));
+    assert!(text(cx, &s).unwrap().contains("late.sql"));
+    let keep = label_of(cx, s.win, "team-held-back-keep");
+    assert_eq!(keep.as_deref(), Some("Keep them here"));
+    click_id(cx, s.win, "team-held-back-keep");
+    wait_view(cx, &s, "kept", |v| {
+        v.unsent.is_none() && v.kept_here.is_some()
+    });
+    let kept = "Kept here. New files in queries/private/ stay here too.";
+    assert_eq!(text(cx, &s).as_deref(), Some(kept));
+    std::fs::rename(&away, &there).unwrap();
+    touch(cx, &s);
+    wait_view(cx, &s, "synced", |v| {
+        v.state == SyncState::Synced && !v.waiting
+    });
+    for path in [OWN, "queries/private/late.sql"] {
+        assert_eq!(fx.origin_show(path), None, "{path}");
+    }
 }
 
 #[gpui_kit::test]

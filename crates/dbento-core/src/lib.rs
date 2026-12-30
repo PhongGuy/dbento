@@ -164,7 +164,7 @@ pub use team::{
     TimedTokenStore, TokenStore, WorkspacesError, public_url_of, refresh_role, sync_once,
     team_bring_back, team_carry_private, team_conflicts, team_held_back, team_join, team_keep_here,
     team_kept, team_kept_here, team_left_out, team_login, team_logout, team_question, team_resolve,
-    team_sync, team_workspaces,
+    team_sync, team_unsent, team_workspaces,
 };
 
 mod ai_access;
