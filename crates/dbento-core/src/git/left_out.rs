@@ -548,7 +548,7 @@ pub(super) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, Syn
         found.retain(|path| !free.contains(*path));
     }
     if !found.is_empty() {
-        let silent = silent_by_own_lines(dir, &exclude, opts)?;
+        let silent = hidden_by_own_lines(dir, &[&exclude], opts)?;
         found.retain(|path| !silent.contains(*path));
     }
     Ok(found.into_iter().map(<[u8]>::to_vec).collect())
@@ -671,19 +671,23 @@ fn silent(dir: &Path, exclude: &[u8], opts: &GitOptions) -> Result<HashSet<Vec<u
     hidden_by(dir, &on_disk(Path::new(""), exclude), opts)
 }
 
-/// [`silent`] by the user's own lines alone: what a join wrote into `exclude` is no choice of theirs.
-fn silent_by_own_lines(
+/// What the user's own lines in the rules `files` hide by themselves: what a join wrote there is no
+/// choice of theirs.
+fn hidden_by_own_lines(
     dir: &Path,
-    exclude: &[u8],
+    files: &[&[u8]],
     opts: &GitOptions,
 ) -> Result<HashSet<Vec<u8>>, SyncError> {
-    // As for `silent`, no file that can be read has no lines, to git too.
-    let Ok(text) = std::fs::read(on_disk(dir, exclude)) else {
-        return Ok(HashSet::new());
-    };
-    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
-    let mut own = text.split(|&b| b == b'\n').collect::<Vec<_>>();
-    own.retain(|line| !is_line_of_a_join(line));
+    // As for `silent`, a file that cannot be read has no lines, to git too.
+    let texts = files
+        .iter()
+        .filter_map(|at| std::fs::read(on_disk(dir, at)).ok());
+    let texts: Vec<Vec<u8>> = texts.collect();
+    let lines = texts.iter().flat_map(|text| {
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        text.split(|&b| b == b'\n')
+    });
+    let own: Vec<&[u8]> = lines.filter(|line| !is_line_of_a_join(line)).collect();
     if own
         .iter()
         .all(|line| line.is_empty() || line.starts_with(b"#"))
@@ -694,6 +698,28 @@ fn silent_by_own_lines(
     copy.write_all(&own.join(&b'\n'))?;
     copy.flush()?;
     hidden_by(dir, copy.path(), opts)
+}
+
+/// Whether any rule but those of a join may hide something in `folder`, which is right below
+/// `queries`. A `.gitignore` anywhere on the way counts as one that does.
+pub(super) fn has_own_rules(
+    dir: &Path,
+    folder: &[u8],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    if dir.join(QUERIES).join(GITIGNORE).symlink_metadata().is_ok() {
+        return Ok(true);
+    }
+    let folder_name = String::from_utf8_lossy(folder);
+    let list = ["ls-files", "-z", "-c", "-o", "--", &folder_name];
+    if paths(&local(&list, dir, opts)?).any(is_rules) {
+        return Ok(true);
+    }
+    let exclude = exclude_file(dir, opts)?;
+    // The later file wins, as it does in git.
+    let files = [exclude.as_slice(), GITIGNORE.as_bytes()];
+    let hidden = hidden_by_own_lines(dir, &files, opts)?;
+    Ok(hidden.iter().any(|path| under(path, folder)))
 }
 
 /// Whether git reads `line` as one of [`ALWAYS_LOCAL`]: without the end of a Windows line, and then

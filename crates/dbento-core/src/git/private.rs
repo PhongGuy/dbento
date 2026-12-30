@@ -14,11 +14,13 @@ use super::commit::{
     WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
 use super::land::undo_landing;
-use super::left_out::{by_name, hidden, is_no_other, named_folder, our_name};
+use super::left_out::{by_name, has_own_rules, hidden, is_no_other, named_folder, our_name};
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
-use super::shape::{Spot, folders_of, paths, pathspec_file, refuse_swapped, spot, under};
+use super::shape::{
+    Spot, folders_of, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
+};
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
 use crate::team::{Binding, Role};
@@ -160,6 +162,39 @@ impl Note {
     /// Whether `path` is a file of the team's that has moved there with its connection.
     pub(super) fn has_moved(&self, path: &[u8]) -> bool {
         self.moved.get(path).is_some_and(|m| m.is_gone)
+    }
+
+    /// Notes that `path` waits for an answer, unless an entry covers it or it is the team's.
+    fn ask_about(&mut self, path: &[u8]) {
+        if !self.has_moved(path) {
+            self.add(path);
+        }
+    }
+
+    /// The files of the team's that have moved with their connection to a name under which git does not
+    /// take them as new, unlike those of `new`. They count while commit `head` has them under the old
+    /// name and the index not yet under the new one.
+    pub(super) fn arrived(
+        &self,
+        dir: &Path,
+        head: &str,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        let new: BTreeSet<&Vec<u8>> = new.iter().collect();
+        let came = self
+            .moved
+            .iter()
+            .filter(|(to, moved)| moved.is_gone && !new.contains(to) && is_plain_file(dir, to));
+        let mut came: Vec<(&Vec<u8>, &Moved)> = came.collect();
+        if came.is_empty() {
+            return Ok(Vec::new());
+        }
+        let team = files_of(dir, head, opts)?;
+        let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
+        let held: BTreeSet<&[u8]> = paths(&held).collect();
+        came.retain(|(to, moved)| team.contains(&moved.from) && !held.contains(to.as_slice()));
+        Ok(came.into_iter().map(|(to, _)| to.clone()).collect())
     }
 
     /// Goes by the disk as it is: which common folders there are now, and which files have moved.
@@ -906,16 +941,35 @@ pub(crate) fn carry(
     };
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
-    book.look_past(dir, old.as_bytes(), opts)?;
-    // The old rules say nothing of the new name, so what they alone hid is judged now.
     let from = folded(old.as_bytes());
-    let mut files = sendable(dir, opts)?;
+    let was_private = book.note.entries.contains_key(&from);
+    book.look_past(dir, old.as_bytes(), opts)?;
+    // Where the old name alone hid the folder, nothing in it is private but what is there now.
+    if !was_private
+        && book.note.entries.contains_key(&from)
+        && !has_own_rules(dir, old.as_bytes(), opts)?
+    {
+        book.note.entries.remove(&from);
+    }
+    // The old rules say nothing of the new name, so what they alone hid is judged now.
+    let free = sendable(dir, opts)?;
+    let mut files = free.clone();
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
     if let Some(head) = rev(dir, "HEAD", opts)? {
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         let judged = book.note.head.as_deref();
         for path in hidden_since(dir, judged, &head, &files, opts)? {
             book.note.add(&path);
+        }
+    }
+    // The rest of the folder stays here by its name or by a rule, and either may end with the old name.
+    // A database, a key or the like stays here under any.
+    let free: BTreeSet<&[u8]> = free.iter().map(Vec::as_slice).collect();
+    for path in paths(&local(&["ls-files", "-z", "-o", "--", &old], dir, opts)?) {
+        let bare = path.strip_suffix(b"/").unwrap_or(path);
+        let name = bare.rsplit(|&b| b == b'/').next().unwrap_or(bare);
+        if !free.contains(path) && our_name(name).is_none() {
+            book.note.ask_about(path);
         }
     }
     book.note.carry(&from, new.as_bytes());
@@ -1120,6 +1174,17 @@ impl Notebook {
         })
     }
 
+    /// [`Note::arrived`].
+    pub(super) fn arrived(
+        &self,
+        dir: &Path,
+        head: &str,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        self.note.arrived(dir, head, new, opts)
+    }
+
     /// The files that the user has said go to the team, if those are still exactly the ones here that
     /// wait for an answer, or exactly the ones that are kept. `new` are all that git would take as
     /// new. Refuses where something else took the place of one that git is given by its very name.
@@ -1192,9 +1257,7 @@ impl Notebook {
             self.note.add(path);
         }
         for path in by_name(dir, opts)? {
-            if !self.note.has_moved(&path) {
-                self.note.add(&path);
-            }
+            self.note.ask_about(&path);
         }
         Ok(())
     }

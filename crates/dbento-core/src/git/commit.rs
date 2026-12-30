@@ -122,10 +122,13 @@ pub fn commit_pending(
     if unasked.is_empty() {
         let mut free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
         book.save()?;
+        if let Some(head) = &head {
+            exact = book.arrived(dir, head, &new, opts)?;
+        }
         let shared = book.shared(dir, &new, opts)?;
         yes.extend(shared.new.iter().chain(&shared.by_name).cloned());
         free.extend(shared.new);
-        exact = shared.by_name;
+        exact.extend(shared.by_name);
         stay = std::mem::replace(&mut new, free);
         stay.retain(|path| !new.contains(path));
         if let Some(agreed) = &agreed {
@@ -346,6 +349,10 @@ pub(super) fn on_disk_now(
     }
     let usable = usable(dir);
     let mut new = new_files(dir, &usable, aside)?;
+    // The team's files that moved to where a rule hides them are none that are missing.
+    let note = read(dir, opts)?;
+    let arrived = note.arrived(dir, head, &new, aside)?;
+    add_exactly(dir, &arrived, aside)?;
     let mut freed = Vec::new();
     if let Some(rules) = rules {
         let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
@@ -354,7 +361,6 @@ pub(super) fn on_disk_now(
         new.retain(|path| !kept.contains(path));
     }
     // What stays here all the same must not pass for a file of the team's that moved.
-    let note = read(dir, opts)?;
     freed.retain(|path| note.answer(path) != Some(Answer::Kept));
     new.retain(|path| note.answer(path).is_none());
     let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
