@@ -364,7 +364,7 @@ mod unix {
 
     use dbento_core::{CancelFlag, SAVE_MESSAGE, commit_pending, unpushed};
 
-    use crate::support::{Settled, alone};
+    use crate::support::{Settled, alone_wrapped};
 
     /// `case` pattern of the one call that changes the disk.
     const LAND: &str = "*' --no-overwrite-ignore '*";
@@ -726,27 +726,27 @@ mod unix {
 
     #[test]
     fn no_call_of_a_fast_forward_can_lose_anything() {
-        alone(|| every_call(Route::FastForward));
+        alone_wrapped(|| every_call(Route::FastForward));
     }
 
     #[test]
     fn no_call_of_a_clean_pull_can_lose_anything() {
-        alone(|| every_call(Route::Clean));
+        alone_wrapped(|| every_call(Route::Clean));
     }
 
     #[test]
     fn no_call_of_a_conflicting_pull_can_lose_anything() {
-        alone(|| every_call(Route::Conflict));
+        alone_wrapped(|| every_call(Route::Conflict));
     }
 
     #[test]
     fn no_call_of_a_second_conflict_on_a_file_can_lose_either_text() {
-        alone(|| every_call(Route::Second));
+        alone_wrapped(|| every_call(Route::Second));
     }
 
     #[test]
     fn no_call_of_a_reader_s_pull_can_lose_anything() {
-        alone(|| every_call(Route::Reader));
+        alone_wrapped(|| every_call(Route::Reader));
     }
 
     /// Files as both sides hold them, `HALF` as a landing stopped midway leaves them. My saved

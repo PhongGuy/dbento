@@ -638,17 +638,27 @@ In a team workspace the folder is synced like `queries/`. If `.gitignore` exclud
 it stay out of the sync, while files the team already tracks still follow. New databases, their side
 files and keys stay out whatever `.gitignore` says: `*.db`, `*.db3`, `*.sqlite`, `*.sqlite3`,
 `*.duckdb`, `*.wal`, `*-wal`, `*-shm`, `*-journal`, `*.pem`, `*.key`, `*.p12`, `*.pfx` and
-`.dbento-export-*`. To share one, add it once with `git add -f` and commit it. Keep private files
-outside `snippets/`. Nothing looks for secrets in snippets, so never write one there. A new link
-inside these folders stays on your machine.
+`.dbento-export-*`. To share one, add it once with `git add -f` and commit it.
+
+These patterns match folders too, such as `queries/trade-journal/` of a connection `trade-journal`. A
+sync asks about the saved queries in such a folder and sends them after a yes; later edits follow,
+and a new query there is asked about again. Every other file in it goes only by `git add -f`, and
+`git status` shows the folder as ignored. After you rename the connection in Dbento, new queries
+there sync without a question, and those that a sync has asked about still wait for your answer. If
+you rename the folder by hand, everything in it but databases and keys goes to the team, also what
+you kept. To keep the folder to yourself without the question, add it to `.git/info/exclude`. Keep
+private files outside `snippets/`. Nothing looks for secrets in snippets, so never write one there.
+A new link inside these folders stays on your machine.
 
 A sync never overwrites a file of yours that it has not saved. It stops, names the file and changes
 nothing when:
 
 - the team added a file where you have one that stayed out of the sync, or changed a file Dbento does
-  not sync, such as `README.md`, that you changed too. Move or rename yours and sync again; the
-  team's file then takes its place, and what you saved is sent after that. A missing file that Dbento
-  does not sync does not stop a sync: the team's version is written;
+  not sync, such as `README.md`, that you changed too. Move yours out of `queries/` and
+  `snippets/` to keep it to yourself, then sync again; under a new name inside them it syncs like a
+  new file, also if you had kept it here. The team's file then takes its place, and what you saved is
+  sent after that. A missing file that Dbento does not sync does not stop a sync: the team's version
+  is written;
 - the team changed a file that you staged by hand, or a query that git was told not to look at. Commit
   it or undo that in git; a member who may only read has to undo it;
 - a file still has a conflict from git, as after `git stash pop`, or a `git revert` or

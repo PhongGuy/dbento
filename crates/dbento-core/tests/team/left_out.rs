@@ -181,6 +181,16 @@ fn files_that_come_and_go_beside_an_open_one_change_nothing() {
     assert_eq!(only(&sb, &w), before);
 }
 
+/// Says yes to the question about `paths`.
+#[track_caller]
+fn share_all(sb: &Sandbox, w: &Path, paths: &[&str]) {
+    let at = crate::private::bind(sb, w, "write");
+    let asked = dbento_core::team_held_back(&at, w, &sb.options()).unwrap();
+    let asked = asked.expect("a question");
+    assert_eq!(asked.paths(), paths, "the question lists these files");
+    sync(sb, w, &sb.options().share(asked)).unwrap();
+}
+
 /// Follows what a note of `left` advises for whoever wants no note.
 fn silence(w: &Path, left: &LeftOut) {
     let said = left.to_string();
@@ -765,32 +775,30 @@ fn links_and_repositories_behind_a_rule_of_a_choice_are_no_news() {
 }
 
 #[test]
-fn a_query_kept_here_by_a_name_of_dbento_s_own_is_told_whoever_says_so() {
+fn a_query_kept_here_by_a_name_of_dbento_s_own_is_for_the_question_alone() {
     let path = "queries/trade-journal/a.sql";
+    let held = |sb: &Sandbox, w: &Path| crate::private::held(sb, w);
     for rules in ["*.tmp\n", "*.db\n*-journal\n"] {
         let sb = Sandbox::new();
         let (w, mate) = with_rules(&sb, RULES, rules);
+        let unnamed = |what: &str| {
+            assert_eq!(told(&sb, &w), [], "{what}, {rules}");
+            let status = only_in_status(&sb, &w);
+            assert!(
+                !status.iter().any(|said| said.contains(".sql")),
+                "{status:?}"
+            );
+        };
         write(&w, path, "mine\n");
         write(&w, "queries/trade-journal/x.db", "rows\n");
         write(&w, "queries/y.db-journal", "rows\n");
         synced(&sb, &w);
         assert_eq!(sb.origin_show(path), None);
-        let left = only(&sb, &w);
-        assert_eq!(
-            left.to_string(),
-            "1 file stays on this machine: queries/trade-journal/a.sql. Dbento keeps names that \
-             match \"*-journal\" here, as databases and keys do. To share it, run git add -f on it, \
-             then sync. To avoid this, rename the connection in Dbento, or the folder if it \
-             belongs to no connection. To keep it here without this note, add \
-             the line \"queries/trade-journal/a.sql\" to .git/info/exclude."
-        );
-        assert!(
-            !only_in_status(&sb, &w)
-                .iter()
-                .any(|said| said.contains("a.sql"))
-        );
+        assert_eq!(held(&sb, &w), [path], "{rules}");
+        unnamed("asked about");
         write(&w, EXCLUDE, &format!("{path}\n"));
-        assert_eq!(told(&sb, &w), [], "{rules}");
+        assert_eq!(held(&sb, &w), [""; 0], "{rules}");
+        unnamed("excluded");
         write(&w, EXCLUDE, "");
 
         // By force it goes, and so does every later edit of it.
@@ -800,24 +808,42 @@ fn a_query_kept_here_by_a_name_of_dbento_s_own_is_told_whoever_says_so() {
                 sb.git(&w, &["add", "-f", path]);
             }
             synced(&sb, &w);
-            assert_eq!(told(&sb, &w), [], "{rules}");
+            unnamed("shared");
             pulled(&sb, &mate);
             assert_eq!(read(&mate, path).as_deref(), Some(text), "{rules}");
         }
 
-        for name in ["b.sql", "c.sql"] {
-            write(&w, &format!("queries/trade-journal/{name}"), "x\n");
+        let more = ["queries/trade-journal/b.sql", "queries/trade-journal/c.sql"];
+        for name in more {
+            write(&w, name, "x\n");
         }
-        let said = only(&sb, &w).to_string();
-        let many = "To share them, run git add -f on each, then sync. To avoid this, rename the \
-                    connection in Dbento, or the folder if it belongs to no connection. To keep \
-                    them here without this note, add a line for each to ";
-        assert!(said.contains(many), "{said}");
+        synced(&sb, &w);
+        assert_eq!(held(&sb, &w), more);
+        let paths = crate::private::bind(&sb, &w, "write");
+        dbento_core::team_keep_here(&paths, &w, &sb.options()).unwrap();
+        unnamed("kept");
+        let kept = dbento_core::team_kept(&paths, &w, &sb.options()).unwrap();
+        assert_eq!(kept.unwrap().paths(), more, "told once");
         fs::rename(w.join("queries/trade-journal"), w.join("queries/trades")).unwrap();
         synced(&sb, &w);
         assert_eq!(told(&sb, &w), [], "{rules}");
         assert!(sb.origin_show("queries/trades/b.sql").is_some(), "{rules}");
     }
+}
+
+#[test]
+fn a_query_kept_here_by_such_a_name_in_a_folder_s_own_rules_is_told_by_the_status() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, "queries/.gitignore", "*-journal\n");
+    write(&w, "queries/trade-journal/a.sql", "mine\n");
+    synced(&sb, &w);
+    assert_eq!(crate::private::held(&sb, &w), [""; 0]);
+    let status = only_in_status(&sb, &w);
+    assert_eq!(status.len(), 1, "{status:?}");
+    assert!(
+        status[0].contains("queries/trade-journal/a.sql (line 1"),
+        "{status:?}"
+    );
 }
 
 #[test]
@@ -843,6 +869,8 @@ fn a_root_folder_that_is_a_repository_is_told_how_to_be_one_no_more() {
         synced(&sb, &w);
         if rules == "*.tmp\n" {
             assert_eq!(told(&sb, &w), []);
+            assert_eq!(sb.origin_show("snippets/s.sql"), None, "asked about first");
+            share_all(&sb, &w, &["snippets/s.sql"]);
             assert!(sb.origin_show("snippets/s.sql").is_some());
         } else {
             // Now the rule is all that is left to tell.
@@ -895,6 +923,10 @@ fn the_advice_for_a_staged_root_repository_shares_its_files_when_followed() {
         sb.git(&w, &reset);
         synced(&sb, &w);
         assert_eq!(told(&sb, &w), []);
+        // One that was never staged is asked about first.
+        if roots.len() > staged.len() {
+            share_all(&sb, &w, &["snippets/own.sql"]);
+        }
         pulled(&sb, &mate);
         for root in roots {
             let own = read(&mate, &format!("{root}/own.sql"));

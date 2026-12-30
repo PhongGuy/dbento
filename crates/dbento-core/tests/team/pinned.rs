@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dbento_core::{GitOptions, Role, StatePaths, SyncError, SyncOutcome, sync_once, unpushed};
 
-use crate::support::{Sandbox, Settled, alone, binding, read, write};
+use crate::support::{Sandbox, Settled, alone_wrapped, binding, read, write};
 
 fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
@@ -140,17 +140,17 @@ fn at_every_call(pull: Pull) {
 
 #[test]
 fn a_ref_moved_during_a_pull_that_merges_loses_nothing() {
-    alone(|| at_every_call(Pull::Merges));
+    alone_wrapped(|| at_every_call(Pull::Merges));
 }
 
 #[test]
 fn a_ref_moved_during_a_pull_whose_saves_cancel_out_loses_nothing() {
-    alone(|| at_every_call(Pull::CancelsOut));
+    alone_wrapped(|| at_every_call(Pull::CancelsOut));
 }
 
 #[test]
 fn a_ref_moved_while_two_commits_are_sent_loses_nothing() {
-    alone(|| at_every_call(Pull::UpToDate));
+    alone_wrapped(|| at_every_call(Pull::UpToDate));
 }
 
 #[test]
