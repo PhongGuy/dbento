@@ -13,12 +13,18 @@ type TabText = (EntityId, String, String);
 
 impl Shell {
     /// What a quit still has to write, the most wanted first: every tab's draft, the active
-    /// tab's ahead, then the layout (with a `window`) and state, then the queued history.
+    /// tab's ahead, then the layout (with a `window`) and state, then the queued history, which
+    /// has the statements still running as cut short.
     pub(crate) fn quit_jobs(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Vec<Job> {
+        // First and in memory only, so the history written below has what is still running.
+        for tab in &self.tabs {
+            let model = tab.read(cx).model().clone();
+            model.update(cx, |m, cx| m.end_for_quit(cx));
+        }
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
         order.sort_by_key(|&ix| self.active != Some(ix));
         let mut jobs: Vec<Job> = Vec::new();

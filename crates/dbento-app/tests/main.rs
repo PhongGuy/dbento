@@ -241,6 +241,7 @@ mod query_tab;
 mod quiet_refresh;
 mod quit;
 mod quit_ask;
+mod quit_history;
 mod quit_save;
 #[cfg(target_os = "linux")]
 mod quit_signals;

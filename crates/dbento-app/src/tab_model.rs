@@ -52,6 +52,7 @@ use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
 mod late_write;
+mod quit_end;
 mod tab_close;
 mod tab_count;
 mod tab_filter;
