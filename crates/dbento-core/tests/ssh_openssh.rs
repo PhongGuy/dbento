@@ -173,7 +173,7 @@ fn a_login_in_ssh_host_is_refused_before_ssh_runs() {
         assert_eq!(e, SshResolveError::LoginInField { field: "ssh.host" });
         assert_eq!(
             e.to_string(),
-            "`ssh.host` looks like it holds a login. Move the user and password to their own fields."
+            "`ssh.host` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
         );
         assert!(fake.calls().is_empty(), "ssh must not run for {alias}");
     }

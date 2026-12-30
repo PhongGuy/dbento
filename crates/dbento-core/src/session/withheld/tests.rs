@@ -368,7 +368,7 @@ fn each_withheld_text_reads_as_planned() {
     );
     assert_eq!(
         ConnectError::LoginInField { field: "host" }.to_string(),
-        "not connected: `host` looks like it holds a login. Move the user and password to their own fields."
+        "not connected: `host` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
     );
 }
 

@@ -465,7 +465,7 @@ pub enum ConnectError {
     },
     /// A field holds what looks like a login where no login can work, so nothing was dialled.
     #[error(
-        "not connected: `{field}` looks like it holds a login. Move the user and password to their own fields."
+        "not connected: `{field}` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
     )]
     LoginInField {
         /// The field's key in `dbento.toml`, never its value.
