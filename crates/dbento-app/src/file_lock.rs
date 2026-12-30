@@ -12,7 +12,7 @@ use std::{fmt, io};
 use crate::quit_save::report;
 
 // How often a held lock is asked for again.
-const POLL: Duration = Duration::from_millis(10);
+pub(crate) const POLL: Duration = Duration::from_millis(10);
 // How often one try starts over when the lock file is swapped or deleted under it.
 const TRIES: usize = 8;
 // How long a `WriteLock` asks for nothing after a disk that did not answer.
@@ -238,6 +238,17 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
         }
     }
     failed.map_or(Ok(None), Err)
+}
+
+/// Locks the file at `path`, which must exist, as one of several that share it; None when another
+/// process has it for itself.
+pub(crate) fn try_share(path: &Path) -> io::Result<Option<File>> {
+    let file = File::open(path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
 }
 
 // The lock file, opened for writing as NFS wants it for an exclusive lock, and whether this
