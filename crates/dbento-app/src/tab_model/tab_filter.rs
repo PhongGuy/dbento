@@ -359,11 +359,12 @@ impl TabModel {
     /// Whether that field holds a typed text that is not applied: an emptied one over an applied
     /// filter counts, a blank one over none does not.
     pub fn field_pending(&self, stmt: usize, col: usize) -> bool {
-        self.browse_column(stmt, col).is_some_and(|column| {
-            let blank_over_none =
-                |t: &String| t.trim().is_empty() && self.applied_text(column).is_empty();
-            self.drafts.get(column).is_some_and(|t| !blank_over_none(t))
-        })
+        self.field_held(stmt, col)
+            || self.browse_column(stmt, col).is_some_and(|column| {
+                let blank_over_none =
+                    |t: &String| t.trim().is_empty() && self.applied_text(column).is_empty();
+                self.drafts.get(column).is_some_and(|t| !blank_over_none(t))
+            })
     }
 
     /// Whether plain text in that field asks for equality rather than a search.
@@ -465,7 +466,7 @@ impl TabModel {
             .is_some_and(|b| b.target().relation() == next.target().relation());
         self.drop_questions(|a| match a {
             Discard::Run(..) | Discard::Explain(_) | Discard::Rerun(_) => true,
-            Discard::SortLoaded(..) => true,
+            Discard::SortLoaded(..) | Discard::FilterLoaded(..) => true,
             Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_) => !same,
             Discard::Edit | Discard::Close(_) | Discard::Open(_) => false,
         });

@@ -2138,6 +2138,10 @@ impl QueryTab {
                     p.reset_filter(window, cx);
                 }
             }),
+            // The letter that asked goes, and the open text stays.
+            Some(Discard::FilterLoaded(..)) if !discard => {
+                (self.results).update(cx, |p, cx| p.reset_filter(window, cx));
+            }
             _ => {}
         }
     }

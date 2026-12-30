@@ -478,6 +478,8 @@ pub enum Discard {
     Open(RelationRef),
     /// Sorting the loaded rows of this statement by this column, as `sort_loaded` takes them.
     SortLoaded(usize, usize, Option<bool>),
+    /// Typing this text in the filter field over the loaded rows of this statement and column.
+    FilterLoaded(usize, usize, String),
     /// Running the last text again, with the next row limit when true.
     Rerun(bool),
 }
@@ -3671,8 +3673,8 @@ impl TabModel {
 
     /// Answers question `id`. Discard performs the action and, once it took effect, clears
     /// the edits, history and banner; Keep drops the question. Returns the action; None for
-    /// a stale id, or a Discard refused under the fence. A close and a sort of loaded rows need no
-    /// session, so the fence lets them through.
+    /// a stale id, or a Discard refused under the fence. A close, and a sort or filter of loaded
+    /// rows, need no session, so the fence lets them through.
     pub fn answer_discard(
         &mut self,
         id: u64,
@@ -3683,8 +3685,12 @@ impl TabModel {
             return None;
         }
         // Discard would drop the edits for an action the fence refuses, so the question waits.
-        let local = (self.discard.as_ref())
-            .is_some_and(|q| matches!(q.action, Discard::Close(_) | Discard::SortLoaded(..)));
+        let local = (self.discard.as_ref()).is_some_and(|q| {
+            matches!(
+                q.action,
+                Discard::Close(_) | Discard::SortLoaded(..) | Discard::FilterLoaded(..)
+            )
+        });
         if discard && self.fence.is_some() && !local {
             return None;
         }
@@ -3738,6 +3744,9 @@ impl TabModel {
             Discard::Close(ix) => self.close_discarding(*ix),
             Discard::SortLoaded(stmt, col, sort) => {
                 self.sort_loaded(*stmt, *col, *sort, cx);
+            }
+            Discard::FilterLoaded(stmt, col, text) => {
+                self.type_loaded(*stmt, *col, text, cx);
             }
             Discard::Rerun(raise) => {
                 if *raise {

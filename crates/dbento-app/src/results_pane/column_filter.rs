@@ -141,7 +141,10 @@ impl ResultsPane {
     // The field stays open either way: the grid under it is not replaced, and a mistake is
     // corrected where it was made.
     fn enter_loaded(&mut self, stmt: usize, col: usize, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.apply_loaded(stmt, cx));
+        let entered = (self.model).update(cx, |m, cx| m.enter_loaded(stmt, col, cx));
+        if !entered {
+            return;
+        }
         let m = self.model.read(cx);
         let failed = m.field_at(stmt, col).is_some_and(|(_, e)| e.is_some());
         let run = m.run_id();

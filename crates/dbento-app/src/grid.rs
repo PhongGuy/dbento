@@ -1245,7 +1245,9 @@ impl ResultsDelegate {
                 }
             })
             .when(pending, |d| {
-                let how = if blank {
+                let how = if loaded {
+                    "Press Enter to filter the loaded rows"
+                } else if blank {
                     "Press Enter to clear"
                 } else {
                     "Press Enter to filter"
@@ -1256,7 +1258,7 @@ impl ResultsDelegate {
                 let mistake = SharedString::from(field_mistake(e, applied));
                 d.tooltip(move |window, cx| theme::tooltip(mistake.clone(), window, cx))
             })
-            .when(error.is_none() && loaded, |d| {
+            .when(error.is_none() && loaded && !pending, |d| {
                 let model = self.model.clone();
                 let stmt = self.stmt;
                 d.tooltip(move |window, cx| {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use dbento_core::{CellTest, ColumnInfo, Engine, FilterTimes};
 use gpui_kit::{AppContext as _, Context, Task};
 
-use super::{StatementResult, TabModel};
+use super::{Discard, StatementResult, TabModel};
 use crate::results::FilterScan;
 
 /// How long typing rests before it filters the loaded rows.
@@ -16,7 +16,7 @@ pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 /// dropping it calls that off.
 pub(super) struct Resting {
     stmt: usize,
-    /// The rest is over and only the table holds the text back.
+    /// The rest is over and only the table or an open editor holds the text back.
     over: bool,
     _timer: Task<()>,
 }
@@ -112,7 +112,8 @@ impl TabModel {
     }
 
     /// Holds `text` for data column `col` of result `stmt` and (re)starts the rest. False, with
-    /// nothing held, where loaded rows take no filter.
+    /// nothing held, where loaded rows take no filter, or when it first asks about an open editor's
+    /// text: here the user acts, while a landing comes by itself.
     pub fn type_loaded(
         &mut self,
         stmt: usize,
@@ -121,6 +122,10 @@ impl TabModel {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.loaded_column(stmt, col).is_none() {
+            return false;
+        }
+        let action = Discard::FilterLoaded(stmt, col, text.to_owned());
+        if self.typed_over(&action) && !self.ask_discard(action, cx) {
             return false;
         }
         // The user went on to another result, so the first need not wait any longer.
@@ -149,9 +154,9 @@ impl TabModel {
     }
 
     /// Filters by what is typed now rather than after the rest; while a table is on its way, once
-    /// that is dropped.
+    /// that is dropped. Under an open editor the text waits for [`Self::enter_loaded`].
     pub fn apply_loaded(&mut self, stmt: usize, cx: &mut Context<Self>) {
-        if self.awaits_other_rows() {
+        if self.awaits_other_rows() || !self.editors.is_empty() {
             if let Some(resting) = self.resting.as_mut().filter(|r| r.stmt == stmt) {
                 resting.over = true;
             }
@@ -166,6 +171,28 @@ impl TabModel {
             self.scan_loaded(scan, cx);
         }
         cx.notify();
+    }
+
+    /// Enter in column `col`'s field: applies what is typed, once the user agreed to drop the open
+    /// text it was held back for. False when that asks.
+    pub fn enter_loaded(&mut self, stmt: usize, col: usize, cx: &mut Context<Self>) -> bool {
+        if self.field_held(stmt, col) && !self.editors.is_empty() {
+            let field = self.results[stmt].store.column_field(col);
+            let text = field.map_or_else(String::new, |f| f.text().to_owned());
+            if !self.type_loaded(stmt, col, &text, cx) {
+                return false;
+            }
+        }
+        self.apply_loaded(stmt, cx);
+        true
+    }
+
+    // Whether that field's text outlasted its rest and is not applied.
+    pub(super) fn field_held(&self, stmt: usize, col: usize) -> bool {
+        let over = (self.resting.as_ref()).is_some_and(|r| r.stmt == stmt && r.over);
+        let field = self.loaded_column(stmt, col);
+        let field = field.and_then(|r| r.store.column_field(col));
+        over && field.is_some_and(|f| f.text() != f.applied().unwrap_or_default())
     }
 
     /// Empties every column field of result `stmt` and shows all its loaded rows again.
