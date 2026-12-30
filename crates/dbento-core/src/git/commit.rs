@@ -153,9 +153,8 @@ pub fn commit_pending(
             let _ = book.saved(dir, made, &stay, opts);
         }
     };
-    book.sends(dir, &yes, opts)?;
     if new.is_empty() {
-        let saved = commit_staged(binding, message, &held, &usable, opts)?;
+        let saved = commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts)?;
         if saved {
             settle(&mut book);
         }
@@ -163,7 +162,7 @@ pub fn commit_pending(
     }
     let list = pathspec_file(new.iter().map(Vec::as_slice))?;
     let saved = local(&with_paths(&["add"], &list), dir, opts)
-        .and_then(|_| commit_staged(binding, message, &held, &usable, opts));
+        .and_then(|_| commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts));
     if saved.is_err() {
         // Left staged, a file the user ignores from now on would still go to the team. A cancel
         // must not stop this, and the first error is the one to tell.
@@ -319,12 +318,14 @@ pub(super) fn on_disk_now(
     })
 }
 
-/// Commits what is staged at or below `roots` with `message`, as far as it may be committed.
+/// Commits what is staged at or below `roots` with `message`, as far as it may be committed. The note
+/// is told first which private files go along: those of the user's yes, and any staged by itself.
 fn commit_staged(
     binding: &Binding,
     message: &str,
     held: &[Held],
     roots: &[&str],
+    (book, yes): (&mut Notebook, &[Vec<u8>]),
     opts: &GitOptions,
 ) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
@@ -346,6 +347,9 @@ fn commit_staged(
     // Naming the paths keeps a file staged by hand out of the commit. Without links git would
     // keep an edited file a link when the team holds it as one, and with whole folders named it
     // would turn the untouched ones into files.
+    let old: HashSet<&[u8]> = held.iter().map(|h| h.path.as_slice()).collect();
+    let new = named.iter().copied();
+    book.sends(new.filter(|path| !old.contains(path)), yes)?;
     let list = pathspec_file(named)?;
     // Nobody is there to sign it.
     let commit = [

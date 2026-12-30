@@ -351,3 +351,30 @@ async fn keeping_my_version_of_a_team_file_in_a_kept_folder_sends_it() {
         assert!(!e.sent().contains(OWN));
     }
 }
+
+#[tokio::test]
+async fn a_file_made_in_a_kept_folder_before_a_yes_lands_stays_here() {
+    let e = asking().await;
+    e.sync_with(&["--keep-here"]).await;
+    let share = code_in(&e.status().await);
+    let away = e.root.path().join("away.git");
+    std::fs::rename(&e.bare, &away).unwrap();
+    assert_eq!(e.sync_with(&["--share", &share]).await.0, 1);
+    e.write(TWO, "later\n");
+    let status = e.status().await;
+    assert!(status.contains("kept here by you: 1 file; "), "{status}");
+    std::fs::rename(&away, &e.bare).unwrap();
+    for _ in 0..2 {
+        e.sync_with(&[]).await;
+        assert!(!e.sent().contains(TWO), "never asked about: {}", e.sent());
+    }
+}
+
+#[tokio::test]
+async fn a_sync_gets_a_lost_team_ref_back_while_a_yes_waits() {
+    let (e, away, _) = unsent().await;
+    std::fs::rename(&away, &e.bare).unwrap();
+    git(&e.ws, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let (code, _, stderr) = e.sync_with(&[]).await;
+    assert_eq!(code, 0, "{stderr}");
+}
