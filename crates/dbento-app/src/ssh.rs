@@ -6,8 +6,8 @@ use std::sync::Arc;
 use dbento_core::{
     ConnectError, ConnectionConfig, EnvTargets, EnvUse, FileEnvTargets, HostKey, HostKeyProblem,
     MemoryEnvTargets, ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions,
-    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, Workspace, move_secret,
-    refused_env_uses, resolve_ssh, ssh_secrets_for,
+    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, WITHHELD, Workspace,
+    known_hosts_line_fix, move_secret, refused_env_uses, resolve_ssh, ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -197,9 +197,8 @@ pub fn unknown_key(conn: &str, e: &ConnectError) -> Option<HostKeyPrompt<HostKey
 pub fn ssh_hint(conn: &str, e: &ConnectError, ctx: &SshContext) -> Option<String> {
     if let ConnectError::SshConnect { .. } = e {
         Some(CONNECT_HINT.to_owned())
-    } else if let ConnectError::SshAuth { message } = e {
-        // Core marks a hop's sign-in failure with "(jump host N of M)".
-        Some(if message.contains("(jump host ") {
+    } else if let ConnectError::SshAuth { hop, .. } = e {
+        Some(if hop.is_some() {
             JUMP_AUTH_HINT.replace("{conn}", conn)
         } else {
             AUTH_HINT.to_owned()
@@ -248,7 +247,13 @@ fn changed_hint(
         } else {
             format!("'[{host}]:{port}'")
         };
-        Some(if ours {
+        Some(if host == WITHHELD && !ours {
+            // `ssh-keygen` would need the name, which holds a login.
+            let fix = known_hosts_line_fix(file, line);
+            format!(
+                "The SSH server's host key changed. If it was rotated on purpose, {fix}, then connect again."
+            )
+        } else if ours {
             format!(
                 "The SSH server's host key changed. If it was rotated on purpose, run `dbento ssh forget {conn}`, then connect again to check the new fingerprint."
             )

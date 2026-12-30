@@ -19,7 +19,15 @@ pub use file_open::{
 #[doc(hidden)]
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
-pub use dbento_workspace::{LandError, Landing, Over, busy_hint, refuse_database};
+pub use dbento_workspace::{
+    FieldKind as LoginFieldKind, LandError, Landing, Over, WITHHELD, busy_hint, refuse_database,
+    shown as shown_field,
+};
+#[doc(hidden)]
+pub use session::{refuse_login_host, withheld::login_shown};
+
+mod login_warning;
+pub use login_warning::{LoginWarning, login_advice, login_reason, login_warnings};
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
@@ -27,11 +35,11 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 mod workspace;
 pub use workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
-    ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
-    SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration, inherited_color,
-    is_env_secret_name, parse_duration, proxy_engine, read_text_file, valid_database_name,
-    write_text_atomic,
+    FormattedDuration, HiddenColumn, InitError, JumpSpec, LoginField, MAX_QUERY_FILE_BYTES,
+    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin,
+    SecretSource, SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration,
+    inherited_color, is_env_secret_name, parse_duration, proxy_engine, read_text_file,
+    valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]
@@ -44,8 +52,9 @@ pub use ssh::{
     ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, IdentityAgent, MAX_JUMPS,
     ResolvedSsh, SshChainCheck, SshEnv, SshHome, SshHop, SshLinks, SshPrompt, SshPromptCancelled,
     SshPromptField, SshPromptRequest, SshPrompter, SshResolveError, TrustHostKeyError,
-    forget_host_key, probe_host_key, resolve_ssh, ssh_channel_check, ssh_secrets_for, ssh_tunnels,
-    ssh_warnings, stop_proxies, stopping_proxies, trust_host_key, user_known_hosts_lists,
+    forget_host_key, known_hosts_line_fix, probe_host_key, resolve_ssh, ssh_channel_check,
+    ssh_secrets_for, ssh_tunnels, ssh_warnings, stop_proxies, stopping_proxies, trust_host_key,
+    user_known_hosts_lists,
 };
 
 mod form;
@@ -239,11 +248,11 @@ mod split;
 mod surreal;
 mod unconfirmed;
 pub use session::{
-    AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
-    Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate, Outcome, Pending,
-    PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement, ResultStream, Script,
-    ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded, WriteFate, Writes,
-    connect, read_only_residual,
+    AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ConnectReason, ExecuteError,
+    ExtendError, Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate,
+    Outcome, Pending, PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement,
+    ResultStream, Script, ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded,
+    WriteFate, Writes, connect, read_only_residual,
 };
 
 pub mod snippet;

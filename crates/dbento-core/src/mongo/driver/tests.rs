@@ -91,11 +91,13 @@ async fn a_server_that_stalls_after_it_is_selected_fails_the_connect() {
     let stalled = std::future::pending::<Result<(), ConnectError>>();
     let failure = within(Duration::from_millis(10), "h:1".to_owned(), stalled).await;
     match failure {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, cause }) => {
             assert!(
                 message.starts_with("h:1: the server did not answer"),
                 "{message}"
             );
+            let after = Duration::from_millis(10);
+            assert_eq!(cause, ConnectReason::TimedOut { after });
         }
         other => panic!("{other:?}"),
     }
@@ -489,7 +491,7 @@ async fn a_direct_srv_lookup_that_fails_keeps_the_plain_open_error() {
         .await
         .err()
         .expect("an unresolvable SRV name connected");
-    let ConnectError::Open { message } = &err else {
+    let ConnectError::Open { message, .. } = &err else {
         panic!("{err:?}");
     };
     assert!(
@@ -519,7 +521,7 @@ async fn a_proxied_srv_lookup_that_fails_says_it_was_not_resolved_at_the_proxy()
         .await
         .err()
         .expect("an unresolvable SRV name connected");
-    let ConnectError::Open { message } = &err else {
+    let ConnectError::Open { message, .. } = &err else {
         panic!("{err:?}");
     };
     assert!(

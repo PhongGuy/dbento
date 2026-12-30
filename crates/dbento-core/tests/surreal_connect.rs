@@ -6,7 +6,7 @@ use dbento_testkit::{SURREAL_BETA_TAG, SURREAL_OLD_TAG, surreal_db, surreal_serv
 
 fn open_message(e: Result<Session, ConnectError>) -> String {
     match e {
-        Err(ConnectError::Open { message }) => message,
+        Err(ConnectError::Open { message, .. }) => message,
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("connected"),
     }

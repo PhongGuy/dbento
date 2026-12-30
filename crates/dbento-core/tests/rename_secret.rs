@@ -635,3 +635,47 @@ fn a_failed_write_keeps_the_old_entry() {
     assert!(apply_proxy_follow(&deleting, &f, Some(&Secret::new("new"))).is_err());
     assert_eq!(value(&deleting, &target(&bob, "a")).as_deref(), Some("new"));
 }
+
+#[test]
+fn a_rename_note_masks_both_logins() {
+    let (old, new, r) = tunnel_rename("ops:hunter2", "dev:hunter3");
+    let (_d, home) = ssh_home("");
+    let store = MemoryStore::new();
+    let moved = dbento_core::adopt_ssh_secrets(&store, &old, &new, &r, &home).unwrap();
+    let dbento_core::SshPasswordMove::Kept { message } = &moved.password else {
+        panic!("{:?}", moved.password);
+    };
+    assert!(
+        message.contains("it logged in as (withheld)@jump:22, `b` as (withheld)@jump:22"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("hunter2") && !message.contains("hunter3"),
+        "{message}"
+    );
+    let flagged = renames(
+        &pg("a", "h", "u:hunter2", "d", ""),
+        &pg("b", "h", "u:hunter2", "d", ""),
+    );
+    assert_eq!(flagged[0].from_target, "(withheld)@h:5432/d");
+    assert_eq!(flagged[0].to_target, "(withheld)@h:5432/d");
+}
+
+#[test]
+fn a_rename_note_keeps_a_login_that_only_the_ssh_config_has() {
+    let pair = |name: &str, user: &str| {
+        let ssh = format!("secret = \"none\"\nssh = {{ host = \"jump\"{user} }}\n");
+        ws(&pg(name, "h", "u", "d", &ssh))
+    };
+    let (old, new) = (pair("a", ""), pair("b", ", user = \"dev\""));
+    let r = secret_renames(&old, &new).remove(0);
+    let (_d, home) = ssh_home("Host jump\n  User ops:team\n");
+    let moved = dbento_core::adopt_ssh_secrets(&MemoryStore::new(), &old, &new, &r, &home).unwrap();
+    let dbento_core::SshPasswordMove::Kept { message } = &moved.password else {
+        panic!("{:?}", moved.password);
+    };
+    assert!(
+        message.contains("it logged in as ops:team@jump:22, `b` as dev@jump:22"),
+        "{message}"
+    );
+}

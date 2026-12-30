@@ -5,12 +5,15 @@
 //! compare same-algorithm keys only and give up on the whole file at one bad line.
 
 use super::SshHome;
+use crate::ConnectionConfig;
 use crate::paths::StatePaths;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use dbento_workspace::{FieldKind, shown, shown_login};
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 use sha1::Sha1;
+use std::fmt;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -18,7 +21,7 @@ const DEFAULT_PORT: u16 = 22;
 
 /// A server's host key and the host and port it was presented for.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostKey {
     host: String,
     port: u16,
@@ -28,6 +31,19 @@ pub struct HostKey {
     via: Vec<String>,
     /// The ProxyCommand that dials the first server of the route it was met on.
     proxy_command: Option<String>,
+}
+
+// The host stays real for known_hosts, so only what is printed is masked.
+impl fmt::Debug for HostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostKey")
+            .field("host", &shown(FieldKind::SshHost, &self.host))
+            .field("port", &self.port)
+            .field("key", &self.key)
+            .field("via", &self.via)
+            .field("proxy_command", &self.proxy_command)
+            .finish()
+    }
 }
 
 impl HostKey {
@@ -101,6 +117,32 @@ impl HostKey {
             ..self
         }
     }
+
+    /// This key with its route as `conn` may show it: a login that may hold a password is
+    /// withheld, and with a flagged SSH user so is the command, which may repeat it.
+    #[must_use]
+    pub(crate) fn shown_for(self, conn: &ConnectionConfig) -> HostKey {
+        let mut via: Vec<String> = self.via.iter().map(|login| shown_login(login)).collect();
+        let in_command = conn
+            .login_fields()
+            .iter()
+            .any(|field| matches!(field.key(), "ssh.user" | "ssh.jump"));
+        let mut command = self.proxy_command;
+        if in_command && command.take().is_some() {
+            via.insert(0, "a ProxyCommand".to_owned());
+        }
+        HostKey {
+            via,
+            proxy_command: command,
+            ..self
+        }
+    }
+}
+
+/// What to do about line `line` of the known_hosts `file`, where no command can name its host.
+#[doc(hidden)]
+pub fn known_hosts_line_fix(file: &Path, line: usize) -> String {
+    format!("fix or delete line {line} of {}", file.display())
 }
 
 /// Why a presented host key is refused although known_hosts names its host.
@@ -1117,5 +1159,32 @@ mod tests {
         let key = key.with_proxy_command(Some("nc 10.0.0.5 22".to_owned()));
         assert_eq!(key.proxy_command(), Some("nc 10.0.0.5 22"));
         assert!(key.via().is_empty(), "the command is not a jump host");
+    }
+
+    #[test]
+    fn a_flagged_ssh_user_hides_the_command_and_no_other_field_does() {
+        let shown = |user: &str, ssh_user: &str| {
+            let text = format!(
+                "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"{user}\"\nssh = {{ host = \"b\", user = \"{ssh_user}\" }}\n"
+            );
+            let ws = crate::Workspace::from_text(
+                PathBuf::from("/w"),
+                Path::new("/w/dbento.toml"),
+                &text,
+            )
+            .unwrap();
+            let key = HostKey::from_openssh("b", 22, A)
+                .unwrap()
+                .with_via(vec!["o:hunter2@one:22".to_owned()])
+                .with_proxy_command(Some("nc -u o:hunter2".to_owned()));
+            key.shown_for(ws.declared("c").unwrap())
+        };
+        let ssh = shown("u", "o:hunter2");
+        assert_eq!(ssh.via(), ["a ProxyCommand", "(withheld)@one:22"]);
+        assert_eq!(ssh.proxy_command(), None);
+        assert!(!format!("{ssh:?}").contains("hunter2"), "{ssh:?}");
+        let database = shown("u:hunter2", "o");
+        assert_eq!(database.via(), ["(withheld)@one:22"]);
+        assert_eq!(database.proxy_command(), Some("nc -u o:hunter2"));
     }
 }

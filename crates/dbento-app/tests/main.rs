@@ -196,6 +196,8 @@ mod libsql_form;
 mod libsql_labels;
 mod link_state;
 mod local_sort;
+mod login_block;
+mod login_canary;
 mod lone_schema;
 mod look;
 mod memory_end;

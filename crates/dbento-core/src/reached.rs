@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::ConnectionConfig;
+use crate::session::withheld::login_shown;
 use dbento_workspace::file_look::EngineHold;
 
 #[cfg(test)]
@@ -93,14 +95,17 @@ pub(crate) struct SshRoute {
 }
 
 impl SshRoute {
-    /// The way as the user reads it. A command is only said to be there: this text goes to the AI.
-    pub(crate) fn shown(&self) -> String {
-        let command = self.proxy_command.as_ref().map(|_| "a ProxyCommand");
-        let hops = self.hops.iter().map(String::as_str);
-        let stops: Vec<_> = command
+    /// The way as the user reads it, a flagged login withheld. A command is only said to be there:
+    /// this text goes to the AI.
+    pub(crate) fn shown(&self, conn: &ConnectionConfig) -> String {
+        let command = self
+            .proxy_command
+            .as_ref()
+            .map(|_| "a ProxyCommand".to_owned());
+        let logins = self.hops.iter().chain([&self.server]);
+        let stops: Vec<String> = command
             .into_iter()
-            .chain(hops)
-            .chain([self.server.as_str()])
+            .chain(logins.map(|login| login_shown(conn, login).into_owned()))
             .collect();
         stops.join(", ")
     }

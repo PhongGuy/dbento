@@ -344,7 +344,7 @@ async fn a_cancel_or_a_wrong_code_ends_the_connect_after_one_question() {
     assert_eq!(script.seen().len(), 1);
     let script = Script::new(vec![Reply::Now(vec!["000000"])]);
     match open(&t, &net, password(KBD_PASSWORD), Some(script.prompter())).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(
                 message.contains("keyboard-interactive: rejected"),
                 "{message}"
@@ -368,7 +368,7 @@ async fn pinned_password_fills_a_pam_password_and_never_asks_a_person() {
     assert!(script.seen().is_empty());
     let t = kbd_tunnel(&net, &kbd, KBD_OTP_USER, "auth = \"password\"\n");
     match open(&t, &net, password(KBD_PASSWORD), Some(script.prompter())).await {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(
                 message.contains("auth = \"password\" sends only that"),
                 "{message}"

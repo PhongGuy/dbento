@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, ParamValues,
-    QueryLanguage, ReadOnlyEnforcement, RelationRef, TransactionMode, TxnState, Unguarded,
-    Workspace, WriteQuestion, display_key, explain_request, explainable_list, placeholders,
-    read_only_residual,
+    ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, LoginFieldKind, ObjectKey,
+    ParamValues, QueryLanguage, ReadOnlyEnforcement, RelationRef, TransactionMode, TxnState,
+    Unguarded, Workspace, WriteQuestion, display_key, explain_request, explainable_list,
+    placeholders, read_only_residual, shown_field,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -596,17 +596,16 @@ pub fn analyze_ask(kinds: &[Unguarded], production: bool, connection: &str, sql:
 
 /// The connection chip's text, "name · engine · target": the Postgres database, the MySQL or
 /// SQL Server database when set, SurrealDB's "namespace/database", or else the target as
-/// written in dbento.toml.
+/// written in dbento.toml. A name that may hold a login is withheld.
 pub fn connection_chip_text(c: &ConnectionConfig) -> String {
+    let shown = |name: &str| shown_field(LoginFieldKind::Name, name).into_owned();
     let target = match c.engine() {
-        Engine::Postgres => c.database().unwrap_or_default().to_owned(),
-        Engine::Mysql | Engine::Mssql => c
-            .database()
-            .map_or_else(|| c.display_target(), str::to_owned),
+        Engine::Postgres => shown(c.database().unwrap_or_default()),
+        Engine::Mysql | Engine::Mssql => c.database().map_or_else(|| c.display_target(), shown),
         Engine::Surrealdb => format!(
             "{}/{}",
-            c.namespace().unwrap_or_default(),
-            c.database().unwrap_or_default()
+            shown(c.namespace().unwrap_or_default()),
+            shown(c.database().unwrap_or_default())
         ),
         Engine::Sqlite
         | Engine::Duckdb

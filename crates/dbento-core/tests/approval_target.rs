@@ -165,3 +165,40 @@ fn an_older_request_stays_valid_for_a_plain_server_only() {
         assert_ne!(old.id(), approval_id(Path::new("/w"), "c", SQL, &now));
     }
 }
+
+/// Connection `c` on Postgres, reading `database` as `user`.
+fn reading(database: &str, user: &str) -> ConnectionConfig {
+    let lines = format!(
+        "engine = \"postgres\"\nhost = \"h\"\nuser = \"{user}\"\ndatabase = \"{database}\""
+    );
+    conn(Path::new("/w"), &lines)
+}
+
+#[test]
+fn an_approval_names_the_connection_and_the_withheld_field() {
+    let t = ApprovalTarget::of(&reading("app:hunter2@h", "u"));
+    assert_eq!(
+        t.display(),
+        "u@h:5432/(withheld) (withheld: `database` of `c` in dbento.toml)"
+    );
+    let both = ApprovalTarget::of(&conn(
+        Path::new("/w"),
+        "engine = \"postgres\"\nhost = \"u:hunter2@h\"\nuser = \"u\"\ndatabase = \"d\"\nfolder = \"u:hunter2@h\"\nai = { user = \"bot:hunter2\" }",
+    ));
+    // The folder is no part of the target, so it is not named.
+    assert_eq!(
+        both.display(),
+        "u@(withheld):5432/d (AI runs as (withheld)) (withheld: `host`, `ai.user` of `c` in dbento.toml)"
+    );
+    assert!(!format!("{t:?} {both:?}").contains("hunter2"));
+    assert_eq!(ApprovalTarget::of(&plain()).display(), "u@h:5432/d");
+}
+
+#[test]
+fn two_flagged_databases_have_different_fingerprints() {
+    let one = ApprovalTarget::of(&reading("app:hunter2@h", "u"));
+    let other = ApprovalTarget::of(&reading("app:hunter3@h", "u"));
+    assert_eq!(one.display(), other.display());
+    assert_ne!(one.fingerprint(), other.fingerprint());
+    assert_eq!(one.compare(&other), TargetMatch::Different);
+}

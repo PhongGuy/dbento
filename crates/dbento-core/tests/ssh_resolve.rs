@@ -65,6 +65,26 @@ fn refused_for(r: Result<ResolvedSsh, SshResolveError>, construct: &str) {
 const JUMP: &str = "[connections.c.ssh]\nhost = \"jump\"\n";
 
 #[test]
+fn without_openssh_a_host_block_still_maps_it() {
+    let written = "[connections.c.ssh]\nhost = \"ops:hunter2@b\"\n";
+    let config = "Host ops:hunter2@b\n  HostName 10.0.0.5\n";
+    let (_d, r) = resolve(written, config, &[]);
+    assert_eq!(r.unwrap().login(), "tester@10.0.0.5:22");
+}
+
+#[test]
+fn an_identity_file_with_a_login_is_masked_in_its_warning() {
+    let (_d, home) = home("", &[], &[]);
+    let w = ws("[connections.c.ssh]\nhost = \"b\"\nidentity_file = \"//ops:hunter2@h/key\"\n");
+    let warnings = ssh_warnings(&w, &home);
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with("connection `c`: ssh identity_file `(withheld)` is an absolute"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn without_a_config_file_the_defaults_apply() {
     let (_d, r) = resolve(JUMP, "", &[]);
     let r = r.unwrap();

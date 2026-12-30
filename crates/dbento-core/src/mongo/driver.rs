@@ -30,9 +30,9 @@ use super::stream::{MongoStream, counted, is_cursor, with_batch_size};
 use super::uri::driver_syntax;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
-    ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, TlsSetting,
-    Writes,
+    CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver,
+    ExecuteError, ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo,
+    StreamItem, TlsSetting, Writes,
 };
 use crate::ssh::Dialer;
 use crate::ssh::socks::SocksEndpoint;
@@ -347,8 +347,8 @@ impl Driver for MongoDriver {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
         let uri = conn.uri().unwrap_or_default();
-        driver_syntax(uri).map_err(|reason| ConnectError::Open {
-            message: format!("connection `{}`: {reason}", conn.name()),
+        driver_syntax(uri).map_err(|reason| {
+            ConnectError::open(format!("connection `{}`: {reason}", conn.name()))
         })?;
         // A routed client reaches every member, seed or advertised, through a SOCKS5 server
         // that dials over the SSH link or the proxy, so member names resolve on that side.
@@ -359,8 +359,10 @@ impl Driver for MongoDriver {
                 },
             )?),
             Dialer::Proxy(_) => Some(SocksEndpoint::start(params.dialer.clone()).await.map_err(
-                |e| ConnectError::Open {
-                    message: format!("cannot open the local SOCKS endpoint for MongoDB: {e}"),
+                |e| {
+                    ConnectError::open(format!(
+                        "cannot open the local SOCKS endpoint for MongoDB: {e}"
+                    ))
                 },
             )?),
             Dialer::Direct => None,
@@ -434,14 +436,12 @@ impl Driver for MongoDriver {
                 .map_err(|timeout| refusal().map_or(timeout, Refusal::into_error))??;
 
         let text = build.get_str("version").ok();
-        let version = text
-            .and_then(version_of)
-            .ok_or_else(|| ConnectError::Open {
-                message: format!(
-                    "{}: unexpected server version {text:?}",
-                    conn.display_target()
-                ),
-            })?;
+        let version = text.and_then(version_of).ok_or_else(|| {
+            ConnectError::open(format!(
+                "{}: unexpected server version {text:?}",
+                conn.display_target()
+            ))
+        })?;
         let database = conn.database().unwrap_or_default().to_owned();
         Ok(MongoDriver {
             client,
@@ -830,6 +830,7 @@ async fn within<T>(
                 "{target}: the server did not answer within {} s",
                 limit.as_secs()
             ),
+            cause: ConnectReason::TimedOut { after: limit },
         })?
 }
 
@@ -925,6 +926,7 @@ fn connect_error(
                     message: format!(
                         "{advertised} through the proxy; the proxy reaches TCP members only"
                     ),
+                    cause: ConnectReason::Other,
                 },
                 Route::Ssh | Route::Direct => ConnectError::SshTunnel {
                     message: format!(
@@ -936,13 +938,11 @@ fn connect_error(
         (None, ErrorKind::ServerSelection { message, .. })
             if matches!(route, Route::Direct) && message.contains(REFUSED_SOCKET) =>
         {
-            ConnectError::Open {
-                message: format!(
-                    "{}: a member of this deployment advertised a local socket the connection \
+            ConnectError::open(format!(
+                "{}: a member of this deployment advertised a local socket the connection \
                      does not name, so it was not dialled; name the socket in `uri` to use it",
-                    conn.display_target()
-                ),
-            }
+                conn.display_target()
+            ))
         }
         _ => open_error(conn, e),
     }
@@ -955,12 +955,21 @@ fn srv_error(conn: &ConnectionConfig, route: &Route, kind: &ErrorKind) -> Connec
         Route::Proxy(_) => "not at the proxy",
         Route::Ssh | Route::Direct => "not on the SSH server",
     };
-    ConnectError::Open {
-        message: format!(
-            "{}: the SRV and TXT records of a mongodb+srv uri are resolved on this machine, \
+    ConnectError::open(format!(
+        "{}: the SRV and TXT records of a mongodb+srv uri are resolved on this machine, \
              {not_there}; list the hosts in a mongodb:// uri instead ({kind})",
-            conn.display_target()
-        ),
+        conn.display_target()
+    ))
+}
+
+/// The cause of a failed sign-in: a refused login only when the server said so, with its code 18
+/// (AuthenticationFailed). Without a password the driver fails by itself and sends no login.
+fn auth_cause(e: &Error) -> ConnectReason {
+    let said = std::error::Error::source(e).and_then(|e| e.downcast_ref::<Box<Error>>());
+    if said.is_some_and(|e| matches!(&*e.kind, ErrorKind::Command(c) if c.code == 18)) {
+        ConnectReason::LoginRefused
+    } else {
+        ConnectReason::Other
     }
 }
 
@@ -981,10 +990,9 @@ fn open_error(conn: &ConnectionConfig, e: Error) -> ConnectError {
                 "{target}: {}; check the user and `authSource` in `uri`",
                 e.kind
             ),
+            cause: auth_cause(&e),
         },
-        _ => ConnectError::Open {
-            message: format!("{target}: {}", e.kind),
-        },
+        _ => ConnectError::open(format!("{target}: {}", e.kind)),
     }
 }
 

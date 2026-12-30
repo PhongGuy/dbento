@@ -28,7 +28,7 @@ fn piped(first: StreamResult) -> Result<Pipeline, HttpError> {
 
 fn open(answer: Result<Pipeline, HttpError>) -> String {
     match scope_of(answer, &origin()) {
-        Err(ConnectError::Open { message }) => message,
+        Err(ConnectError::Open { message, .. }) => message,
         other => panic!("{other:?}"),
     }
 }
@@ -133,7 +133,7 @@ async fn sqld_reports_each_token_scope_and_refuses_bad_tokens_without_echoing_th
     );
     let expired = server.mint(&json!({"exp": 1}));
     match scope(Some(expired.clone())).await {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(
                 message.contains("expired") && !message.contains(&expired),
                 "{message}"
@@ -142,7 +142,7 @@ async fn sqld_reports_each_token_scope_and_refuses_bad_tokens_without_echoing_th
         other => panic!("{other:?}"),
     }
     match scope(None).await {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(message.contains("authorization header"), "{message}")
         }
         other => panic!("{other:?}"),

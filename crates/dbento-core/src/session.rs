@@ -3,6 +3,8 @@
 //! Public types are thin wrappers that dispatch over a crate-internal enum with one variant
 //! per engine; each engine implements [`Driver`].
 
+pub(crate) mod withheld;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -400,6 +402,35 @@ impl std::fmt::Display for TlsSetting {
     }
 }
 
+/// Why a connect failed, as far as a code or a type told. It holds no text, so it can be named
+/// where a server's or a driver's words are withheld.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectReason {
+    /// Nothing more is known.
+    #[default]
+    Other,
+    /// No answer came in time.
+    TimedOut {
+        /// How long Dbento waited.
+        after: Duration,
+    },
+    /// The host name could not be looked up: it is unknown, or no name server answered.
+    HostNotFound,
+    /// Nothing accepts connections at the address.
+    NothingListens,
+    /// The server refused the user or the password.
+    LoginRefused,
+    /// The server has no such database.
+    NoDatabase,
+    /// The server could not open the database, and does not say why.
+    DatabaseNotOpened,
+    /// The server, the database or the login has all the connections it may have.
+    TooManyConnections,
+    /// The SSH settings could not be read.
+    SshSettings,
+}
+
 /// Why [`connect`] failed.
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -415,6 +446,8 @@ pub enum ConnectError {
     Open {
         /// The engine's message.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// Nothing accepted the connection at the server's address: the server is down or
     /// listens elsewhere. It reads as `Open` does, so only the variant tells them apart.
@@ -461,6 +494,14 @@ pub enum ConnectError {
         /// What is unsupported.
         reason: String,
     },
+    /// A field holds what looks like a login where no login can work, so nothing was dialled.
+    #[error(
+        "not connected: `{field}` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
+    )]
+    LoginInField {
+        /// The field's key in `dbento.toml`, never its value.
+        field: &'static str,
+    },
     /// The SSH server could not be reached or the SSH handshake failed.
     #[error("cannot reach the SSH server {address}: {message}")]
     SshConnect {
@@ -468,12 +509,18 @@ pub enum ConnectError {
         address: String,
         /// What failed.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// The SSH server refused the login, or nothing was there to log in with.
     #[error("SSH login failed: {message}")]
     SshAuth {
         /// What was tried and what to set.
         message: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+        /// The `dbento secret set` flags of the secrets that would help.
+        missing: Vec<&'static str>,
     },
     /// The connection's SSH settings use something Dbento cannot honour yet.
     #[error("SSH: {message}")]
@@ -538,6 +585,8 @@ pub enum ConnectError {
         address: String,
         /// What failed, in Dbento's words; nothing the proxy sent is quoted.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// The proxy refused the login, or wants one and none is configured.
     #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
@@ -567,6 +616,16 @@ pub enum ConnectError {
         /// What the check found.
         error: AiAccessError,
     },
+}
+
+impl ConnectError {
+    /// `Open` with a cause nobody knows.
+    pub(crate) fn open(message: impl Into<String>) -> ConnectError {
+        ConnectError::Open {
+            message: message.into(),
+            cause: ConnectReason::Other,
+        }
+    }
 }
 
 /// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.
@@ -627,18 +686,39 @@ fn host_key_refusal(
     }
 }
 
-/// Whether a refused TCP connect sits anywhere in `e`'s chain of sources.
-pub(crate) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(e);
-    while let Some(c) = cause {
-        if c.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-        {
-            return true;
-        }
-        cause = c.source();
+/// The cause that the kind or the OS code of `e` names. Its text is never read.
+pub(crate) fn io_cause(e: &std::io::Error) -> ConnectReason {
+    if e.kind() == std::io::ErrorKind::ConnectionRefused {
+        ConnectReason::NothingListens
+    } else if lookup_failed(e) {
+        ConnectReason::HostNotFound
+    } else {
+        ConnectReason::Other
     }
-    false
+}
+
+/// Whether `e` is a failed name lookup. The standard library has no public kind for one: it comes
+/// without an OS code, and with the kind that a code unknown to it gets.
+#[cfg(not(windows))]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    let unknown = std::io::Error::from_raw_os_error(i32::MAX).kind();
+    e.raw_os_error().is_none() && e.kind() == unknown
+}
+
+/// Whether `e` is a failed name lookup: WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY or
+/// WSANO_DATA.
+#[cfg(windows)]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(11001..=11004))
+}
+
+/// The first cause an I/O error in `e`'s chain of sources names.
+pub(crate) fn dial_cause(e: &(dyn std::error::Error + 'static)) -> ConnectReason {
+    std::iter::successors(Some(e), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .map(io_cause)
+        .find(|cause| *cause != ConnectReason::Other)
+        .unwrap_or_default()
 }
 
 /// Why a MySQL or MariaDB session ended when it was lost inside a transaction that had written.
@@ -1570,8 +1650,55 @@ fn check_ca(params: &ConnectParams<'_>) -> Result<(), ConnectError> {
 }
 
 /// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one, and
-/// `opts.ca` the `tls_ca` bytes it was released with; see [`SessionOptions::ca`].
+/// `opts.ca` the `tls_ca` bytes it was released with; see [`SessionOptions::ca`]. While a field of
+/// `conn` may hold a login, no error quotes what a server or a driver said.
 pub async fn connect(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    secret: Option<Secret>,
+    opts: SessionOptions,
+) -> Result<Session, ConnectError> {
+    refuse_login_host(conn)?;
+    let opened = connect_ungated(ws, conn, secret, opts).await;
+    opened.map_err(|e| e.withheld(conn))
+}
+
+/// Whether [`connect`] refuses `conn` for a login in a host, before anything is sent.
+pub(crate) fn refuses_host(conn: &ConnectionConfig) -> bool {
+    refuse_login_host(conn).is_err()
+}
+
+/// Whether a host of `conn` holds a login and will be corrected, so nothing should be bound to it.
+/// `ssh.host` counts although a connect without an `ssh` program does not refuse it.
+pub(crate) fn has_host_to_correct(conn: &ConnectionConfig) -> bool {
+    refuses_host(conn) || conn.login_fields().iter().any(|f| f.key() == "ssh.host")
+}
+
+/// Refuses a login in a host that this machine would look up itself, where it can never work. A
+/// socket path, or a host that SSH or a proxy looks up, may work and is only masked.
+#[doc(hidden)]
+pub fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {
+    let direct = conn.ssh().is_none()
+        && conn.proxy().is_none()
+        && conn.host().is_some_and(|host| !host.starts_with('/'));
+    refuse_login_proxy(conn)?;
+    if direct && conn.login_fields().iter().any(|f| f.key() == "host") {
+        return Err(ConnectError::LoginInField { field: "host" });
+    }
+    Ok(())
+}
+
+/// Refuses a login in `proxy.host`, which this machine always looks up itself.
+pub(crate) fn refuse_login_proxy(conn: &ConnectionConfig) -> Result<(), ConnectError> {
+    let field = "proxy.host";
+    if conn.login_fields().iter().any(|f| f.key() == field) {
+        return Err(ConnectError::LoginInField { field });
+    }
+    Ok(())
+}
+
+/// [`connect`] with its errors as they come, for the gate alone to see.
+async fn connect_ungated(
     ws: &Workspace,
     conn: &ConnectionConfig,
     secret: Option<Secret>,

@@ -524,7 +524,7 @@ fn cert_login(net: &SshNet, name: &str) -> String {
 
 async fn auth_failure(t: &Tunnel, net: &SshNet, env: dbento_core::SshEnv) -> String {
     match t.connect(net, env, SshSecrets::default()).await {
-        Err(ConnectError::SshAuth { message }) => message,
+        Err(ConnectError::SshAuth { message, .. }) => message,
         other => panic!("{:?}", other.err()),
     }
 }

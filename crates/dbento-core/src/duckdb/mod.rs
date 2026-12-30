@@ -345,9 +345,7 @@ impl Driver for DuckDriver {
         } = params;
         let path = conn
             .file_path()
-            .ok_or_else(|| ConnectError::Open {
-                message: "the connection has no database path".to_owned(),
-            })?
+            .ok_or_else(|| ConnectError::open("the connection has no database path"))?
             .to_owned();
         // Untrusted SQL could reach files or settings, so only the instance lock holds it. SQL
         // Dbento wrote shares a writer's instance: each script statement runs in a read-only
@@ -363,10 +361,8 @@ impl Driver for DuckDriver {
         let owned = Arc::clone(&shared);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
-        let cancel =
-            DuckCancel::start(Duration::from_millis(10)).map_err(|e| ConnectError::Open {
-                message: e.to_string(),
-            })?;
+        let cancel = DuckCancel::start(Duration::from_millis(10))
+            .map_err(|e| ConnectError::open(e.to_string()))?;
         let watch = WorkerGuard::new(Arc::clone(&cancel));
         // The open runs on the worker so the lease never crosses threads. The watchdog ends
         // with the worker, or with the closure when the thread cannot be spawned.
@@ -380,12 +376,10 @@ impl Driver for DuckDriver {
                 }
                 Err(e) => drop(opened_tx.send(Err(e))),
             })
-            .map_err(|e| ConnectError::Open {
-                message: e.to_string(),
-            })?;
-        let file = opened_rx.await.map_err(|_| ConnectError::Open {
-            message: "the DuckDB worker stopped while opening".to_owned(),
-        })??;
+            .map_err(|e| ConnectError::open(e.to_string()))?;
+        let file = opened_rx
+            .await
+            .map_err(|_| ConnectError::open("the DuckDB worker stopped while opening"))??;
         let mut driver = DuckDriver {
             requests,
             shared,
