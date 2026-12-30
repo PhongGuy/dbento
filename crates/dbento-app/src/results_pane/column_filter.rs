@@ -10,9 +10,9 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::{TableDelegate as _, TableSelection};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, Window, div,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window, div,
 };
 
 use super::{ResultView, ResultsPane, displayed, filter_mark};
@@ -53,6 +53,10 @@ enum Wait {
     Rows,
 }
 
+/// The most of a column's name in the line that a filter waits, which leaves it two lines in a
+/// window of 480 px.
+const WAITS_NAME_CHARS: usize = 16;
+
 impl ResultsPane {
     /// The fields' shared input, wired to the drafts and to the setting that hides the row.
     pub(super) fn new_filter_field(
@@ -60,10 +64,14 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         let input = cx.new(|cx| InputState::new(window, cx));
-        cx.subscribe(&input, |this, _, e: &InputEvent, cx| match e {
-            InputEvent::Change => this.filter_typed(cx),
-            InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => this.filter_typed(window, cx),
+                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        )
         .detach();
         if let Some(store) = settings_store::store(cx) {
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -193,6 +201,28 @@ impl ResultsPane {
             why.push_str(&still_filtered(applied));
         }
         Some(refusal_strip("column-filter-error", why, None, cx))
+    }
+
+    /// That a typed filter waits for open text that cannot be staged, and what ends the wait; in
+    /// the place of [`Self::field_error_line`].
+    pub(super) fn filter_waits_line(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let table = self.table.read(cx).delegate();
+        let drawn = self.draws_grid(cx) && table.filter_row(cx);
+        if !drawn || !self.model.read(cx).filter_owed(table.stmt) {
+            return None;
+        }
+        let name = self.held_column(cx)?;
+        let name = ui::clip_name(&name, WAITS_NAME_CHARS);
+        let why = format!("Press Enter in the filter to drop the text in \"{name}\".");
+        let color = cx.theme().foreground;
+        Some(strip(
+            "column-filter-waits",
+            Role::Status,
+            why,
+            color,
+            None,
+            cx,
+        ))
     }
 
     /// Opens no field again: the run it waited for was refused.
@@ -574,8 +604,9 @@ impl ResultsPane {
     }
 
     // Typing only fills a browsed table's draft: the database is asked on Enter. Loaded rows
-    // follow once the typing rests.
-    fn filter_typed(&mut self, cx: &mut Context<Self>) {
+    // follow once the typing rests, unless an open editor holds text that cannot be staged: that
+    // one would lose its row, so the filter waits for Enter to ask.
+    fn filter_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stmt = self.table.read(cx).delegate().stmt;
         let Some(col) = self.open_filter_column(cx) else {
             return;
@@ -584,6 +615,15 @@ impl ResultsPane {
         // A reason names the text Enter refused, and that one is no longer typed.
         self.refused_field = None;
         let text = self.filter_field.read(cx).value();
+        // Going back to the applied text moves no row.
+        let applied = self.model.read(cx).loaded_applied(stmt, col);
+        let moves = applied.unwrap_or_default() != text.as_str();
+        if moves
+            && self.open_loaded_field(cx).is_some()
+            && self.settle_editors(window, cx).is_empty()
+        {
+            self.model.update(cx, |m, _| m.forget_editors());
+        }
         self.model.update(cx, |m, cx| {
             if let Some(column) = m.browse_column(stmt, col).map(str::to_owned) {
                 m.set_column_draft(&column, &text, cx);
@@ -601,7 +641,18 @@ pub(super) fn refusal_strip(
     remedy: Option<Button>,
     cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    strip(id, Role::Alert, why, cx.theme().danger, remedy, cx)
+}
+
+// A line over the grid, read by screen readers under the same words.
+fn strip(
+    id: &'static str,
+    role: Role,
+    why: String,
+    color: Hsla,
+    remedy: Option<Button>,
+    cx: &App,
+) -> AnyElement {
     div()
         .flex()
         .flex_none()
@@ -610,10 +661,11 @@ pub(super) fn refusal_strip(
         .px_3()
         .py_0p5()
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(cx.theme().border)
         .child(
             div()
                 .id(id)
+                .role(role)
                 .aria_label(why.clone())
                 .test_support()
                 // As tall as the button beside it, so a reason of one line is level with its
@@ -624,7 +676,7 @@ pub(super) fn refusal_strip(
                 .min_h(ui::TOOL_HEIGHT)
                 .min_w_0()
                 .text_xs()
-                .text_color(theme.danger)
+                .text_color(color)
                 .child(div().min_w_0().child(why)),
         )
         .children(remedy)

@@ -2069,8 +2069,9 @@ impl QueryTab {
         // What the open editors hold is staged first, so the question counts it as an edit, and
         // with nothing at stake the action goes on unasked.
         if let Some(id) = self.model.read(cx).unsettled_question() {
-            let left = (self.results).update(cx, |p, cx| p.settle_editors(window, cx).len());
-            if (self.model).update(cx, |m, cx| m.settle_question(id, left, cx)) {
+            let left = (self.results).update(cx, |p, cx| p.settle_editors(window, cx));
+            let names: Vec<_> = left.iter().map(|f| f.name.as_str()).collect();
+            if (self.model).update(cx, |m, cx| m.settle_question(id, &names, cx)) {
                 self.answer_discard(id, true, window, cx);
             }
         }
@@ -2158,10 +2159,6 @@ impl QueryTab {
                     p.reset_filter(window, cx);
                 }
             }),
-            // The letter that asked goes, and the open text stays.
-            Some(Discard::FilterLoaded(..)) if !discard => {
-                (self.results).update(cx, |p, cx| p.reset_filter(window, cx));
-            }
             _ => {}
         }
     }
