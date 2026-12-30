@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::FileType;
+use rustix::fs::{FileType, Mode, RenameFlags, renameat_with};
 
 use super::folder::{is, kind, names, open, remove};
 use super::work::{PREVIOUS, WorkDir};
@@ -174,14 +174,21 @@ fn spare(at: &File, folder: &File, meta: &Metadata, what: &Leftover<'_>) -> bool
 /// The folder holds something no install puts there, or cannot be read.
 struct Unknown;
 
+/// The names in `folder` but for the file Finder leaves in a folder it shows.
+fn contents(folder: &File) -> Result<Vec<OsString>, Unknown> {
+    let mut names = names(folder).map_err(|_| Unknown)?;
+    names.retain(|n| n != ".DS_Store" || !is_file(folder, n));
+    Ok(names)
+}
+
 /// The name of the app in `previous`, if there is one. The work folder may hold that and one
 /// unpacked app, and nothing else.
 fn put_aside(work: &File) -> Result<Option<OsString>, Unknown> {
     let (mut apps, mut previous) = (0, None);
-    for name in names(work).map_err(|_| Unknown)? {
+    for name in contents(work)? {
         if name == PREVIOUS {
             let folder = open(work, &name).map_err(|_| Unknown)?;
-            let mut inside = names(&folder).map_err(|_| Unknown)?;
+            let mut inside = contents(&folder)?;
             previous = inside.pop();
             let app = previous.as_ref().is_none_or(|n| is_app_folder(&folder, n));
             if !inside.is_empty() || !app {
@@ -205,11 +212,14 @@ fn stands(at: &File, name: &OsStr) -> bool {
     open(at, name).is_ok_and(|folder| is_app(&folder))
 }
 
+fn is_file(at: &File, name: impl AsRef<Path>) -> bool {
+    kind(at, name).is_ok_and(|k| k == FileType::RegularFile)
+}
+
 fn is_app(folder: &File) -> bool {
-    let file = |at: &File, name: &str| kind(at, name).is_ok_and(|k| k == FileType::RegularFile);
     open(folder, "Contents").is_ok_and(|contents| {
-        file(&contents, "Info.plist")
-            && open(&contents, "MacOS").is_ok_and(|programs| file(&programs, "dbento-app"))
+        is_file(&contents, "Info.plist")
+            && open(&contents, "MacOS").is_ok_and(|programs| is_file(&programs, "dbento-app"))
     })
 }
 
@@ -224,15 +234,38 @@ fn remove_aside(parent: &Path, at: &File, name: &OsStr, folder: &File, version: 
         let mode = meta.mode() & 0o7777 | 0o700;
         let _ = folder.set_permissions(Permissions::from_mode(mode));
     }
-    if rustix::fs::renameat(at, name, work.folder(), name).is_ok() {
+    if take_in(&work, at, name, folder) {
         work.spend();
+    } else {
+        put_back(&work, at, name);
     }
+}
+
+/// Moves `name` from `at` into the work folder. True when that was `folder`: an older Dbento
+/// may have moved the installed app to this name since it was looked at. What was moved is in
+/// [`PREVIOUS`], which nothing removes, until it is known to be `folder`.
+fn take_in(work: &WorkDir, at: &File, name: &OsStr, folder: &File) -> bool {
+    let (to, inside) = (work.folder(), Path::new(PREVIOUS).join(name));
+    rustix::fs::mkdirat(to, PREVIOUS, Mode::RWXU).is_ok()
+        && rustix::fs::renameat(at, name, to, &inside).is_ok()
+        && is(to, &inside, folder)
+        && rustix::fs::renameat(to, &inside, to, name).is_ok()
+}
+
+/// Moves what [`take_in`] wrongly took back to its place, unless something else is there now.
+/// It then stays in [`PREVIOUS`], and the work folder with it.
+fn put_back(work: &WorkDir, at: &File, name: &OsStr) {
+    let inside = Path::new(PREVIOUS).join(name);
+    let _ = renameat_with(work.folder(), &inside, at, name, RenameFlags::NOREPLACE);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Here, sweep_beside, sweep_with};
+    use super::{Here, put_back, remove_aside, sweep_beside, sweep_with, take_in};
+    use crate::update::folder::open;
+    use crate::update::work::WorkDir;
     use std::cell::Cell;
+    use std::ffi::OsStr;
     use std::fs::{File, Permissions, TryLockError};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
@@ -441,7 +474,20 @@ mod tests {
     #[test]
     fn a_work_folder_with_anything_else_in_it_is_kept() {
         type Add = fn(&Path);
-        let adds: [(&str, Add); 7] = [
+        let adds: [(&str, Add); 11] = [
+            ("a folder named .DS_Store", |w| {
+                std::fs::create_dir(w.join(".DS_Store")).unwrap();
+            }),
+            ("a linked .DS_Store", |w| {
+                std::os::unix::fs::symlink("/tmp", w.join(".DS_Store")).unwrap();
+            }),
+            ("a file nearly named .DS_Store", |w| {
+                std::fs::write(w.join(".DS_Store2"), b"x").unwrap();
+            }),
+            ("a folder named .DS_Store beside an app put aside", |w| {
+                app(&w.join("previous/Dbento.app"));
+                std::fs::create_dir(w.join("previous/.DS_Store")).unwrap();
+            }),
             ("a file", |w| std::fs::write(w.join("notes"), b"x").unwrap()),
             ("a folder", |w| {
                 std::fs::create_dir(w.join("notes")).unwrap()
@@ -714,5 +760,85 @@ mod tests {
         assert!(!d.sweep(DAYS));
         assert!(!work.exists());
         assert!(d.bundle.join("Contents/Info.plist").exists());
+    }
+
+    // Finder leaves this file in every folder it shows.
+    #[test]
+    fn a_finder_file_does_not_keep_a_leftover() {
+        let d = Disk::new();
+        let work = d.work(WORK);
+        app(&work.join("previous/Other.app"));
+        std::fs::write(work.join(".DS_Store"), b"x").unwrap();
+        std::fs::write(work.join("previous/.DS_Store"), b"x").unwrap();
+        d.keeps(&work.join("previous/Other.app/Contents/Info.plist"));
+        app(&d.at("Other.app"));
+        assert!(!d.sweep(DAYS));
+        assert!(!work.exists());
+        let work = d.at(WORK);
+        std::fs::create_dir_all(work.join("previous")).unwrap();
+        std::fs::write(work.join("previous/.DS_Store"), b"x").unwrap();
+        chmod(&work, 0o700);
+        assert!(!d.sweep(DAYS));
+        assert!(!work.exists());
+    }
+
+    /// An old app that was checked, after which an older Dbento cleared it and moved the
+    /// installed app, the only one now, to its name.
+    fn replaced_after_the_check() -> (Disk, File, File) {
+        let d = Disk::new();
+        app(&d.at(ASIDE));
+        let at = File::open(d.dir.path()).unwrap();
+        let checked = open(&at, ASIDE).unwrap();
+        std::fs::remove_dir_all(d.at(ASIDE)).unwrap();
+        std::fs::write(d.bundle.join("only"), b"x").unwrap();
+        std::fs::rename(&d.bundle, d.at(ASIDE)).unwrap();
+        (d, at, checked)
+    }
+
+    fn all(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_app_that_took_the_old_ones_name_after_the_check_goes_back() {
+        let (d, at, checked) = replaced_after_the_check();
+        remove_aside(d.dir.path(), &at, OsStr::new(ASIDE), &checked, "1.2.3");
+        assert!(d.at(ASIDE).join("only").exists());
+        assert_eq!(all(d.dir.path()), [ASIDE]);
+    }
+
+    // Its place can be taken in the meantime. Then the app stays in the work folder, where no
+    // later sweep may remove it either.
+    #[test]
+    fn an_app_that_cannot_go_back_is_kept_for_good() {
+        let (d, at, checked) = replaced_after_the_check();
+        let work = WorkDir::create(d.dir.path(), "1.2.3").unwrap();
+        assert!(!take_in(&work, &at, OsStr::new(ASIDE), &checked));
+        std::fs::create_dir(d.at(ASIDE)).unwrap();
+        put_back(&work, &at, OsStr::new(ASIDE));
+        assert_eq!(all(&d.at(ASIDE)), [""; 0], "what came to its place stays");
+        let kept = work.path().join("previous").join(ASIDE);
+        drop(work);
+        assert!(kept.join("only").exists());
+        app(&d.bundle);
+        d.keeps(&kept.join("only"));
+    }
+
+    #[test]
+    fn the_checked_folder_itself_is_taken_in() {
+        let d = Disk::new();
+        app(&d.at(ASIDE));
+        let at = File::open(d.dir.path()).unwrap();
+        let checked = open(&at, ASIDE).unwrap();
+        let work = WorkDir::create(d.dir.path(), "1.2.3").unwrap();
+        assert!(take_in(&work, &at, OsStr::new(ASIDE), &checked));
+        // Not in `previous`, or a cut-off removal would be kept for good.
+        assert!(work.path().join(ASIDE).join("Contents/Info.plist").exists());
+        assert!(!d.at(ASIDE).exists());
     }
 }
