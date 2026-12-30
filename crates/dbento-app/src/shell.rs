@@ -2073,7 +2073,7 @@ impl Shell {
             self.preconnect(&model, cx);
         }
         let editor = tab.read(cx).editor().clone();
-        if self.covering_focus(window, cx).is_none() {
+        if !self.covered() {
             editor.update(cx, |e, cx| e.focus(window, cx));
         }
         self.show_in_explorer(ix, cx);
@@ -2363,7 +2363,7 @@ impl Shell {
         let draft = DraftSlot::new(Drafts::new(self.services.paths.drafts.clone()), draft_id);
         let height = self.editor_height.map(px);
         let snippets = self.snippet_store.clone();
-        let covering = self.covering_focus(window, cx);
+        let focus = window.focused(cx);
         let tab = cx.new(|cx| {
             let (model, draft) = (model.clone(), Some(draft));
             let mut tab = QueryTab::new(model, conn, sidebar, draft, snippets, window, cx);
@@ -2372,9 +2372,12 @@ impl Shell {
             }
             tab
         });
-        // A new tab takes the focus for its editor.
-        if let Some(dialog) = covering {
-            window.focus(&dialog, cx);
+        // A new tab takes the focus for its editor, which a dialog over it gets back.
+        if self.covered() {
+            match focus {
+                Some(focus) => window.focus(&focus, cx),
+                None => window.blur(cx),
+            }
         }
         // The status bar reads the active model, so every applied event batch re-renders; the
         // explorer's connection marks follow the sessions too. Staging an edit pins a preview

@@ -32,9 +32,10 @@ impl Shell {
         }
     }
 
-    /// The focus of a dialog that outlived a workspace change, which no tab may take from it.
-    pub(super) fn covering_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        window.focused(cx).filter(|_| self.focus_repair.covered)
+    /// Whether a dialog that outlived a workspace change covers the tabs, so none may take the
+    /// focus, even while nothing has it.
+    pub(super) fn covered(&self) -> bool {
+        self.focus_repair.covered
     }
 
     /// Judges the focus once the frame being rendered is drawn. Moving the focus redraws every

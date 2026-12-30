@@ -549,3 +549,30 @@ fn a_dialog_that_outlives_a_switch_keeps_the_keys_until_it_closes(cx: &mut TestA
         palette_answers(cx, o.win);
     }
 }
+
+#[gpui_kit::test]
+fn a_question_answered_over_a_dialog_leaves_the_keys_to_that_dialog(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let home = o.fx.dir.path().to_path_buf();
+    let other = fixture("", "");
+    folder_prompt_answers(cx, o.win, Some(other.dir.path()));
+    settle(cx, o.win);
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.open_settings(w, cx))
+    })
+    .unwrap();
+    settle(cx, o.win);
+    // As a question answered by Confirm leaves it until its closing animation ends: nothing has
+    // the focus when the switch it agreed to runs.
+    cx.update_window(o.win, |_, w, cx| {
+        w.blur(cx);
+        shell.update(cx, |s, cx| s.switch_workspace(home.clone(), w, cx));
+    })
+    .unwrap();
+    settle(cx, o.win);
+    assert_in(cx, &o, &home);
+    let before = sql(cx, &o);
+    cx.simulate_input(o.win, "x");
+    assert_eq!(sql(cx, &o), before, "nothing typed behind the dialog");
+}
