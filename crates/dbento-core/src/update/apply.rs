@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::bundle::{failed, install_bundle};
+use super::bundle::{check_bundle, failed, unpack_bundle};
 use super::{InstallError, InstallKind, Reason, Relaunch, Staged};
 
 /// Where an update for `kind` is staged: the target's own directory, so the swap is one
@@ -27,9 +27,12 @@ pub fn staging_dir(kind: &InstallKind) -> Result<PathBuf, InstallError> {
 /// On an error the staged file is removed and the install target is unchanged, unless it was
 /// moved aside and could not be put back; the error then names where it is.
 pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallError> {
-    // Windows locks are mandatory, so the hold goes before anything reads or moves the file.
     let mut staged = staged;
-    drop(staged.hold.take());
+    // Windows locks are mandatory, so the hold goes before anything reads or moves the file.
+    // An app archive is only read, on Unix, and stays locked until it is removed.
+    if !matches!(kind, InstallKind::MacApp(_)) {
+        drop(staged.hold.take());
+    }
     match kind {
         InstallKind::Standalone(target) => {
             replace_file(&staged, target)?;
@@ -40,7 +43,9 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
             Ok(Relaunch::Restart(target.clone()))
         }
         InstallKind::MacApp(bundle) => {
-            install_bundle(staged.path(), staged.version(), bundle)?;
+            if let Some(app) = unpack_app(bundle, staged)?.unpacked {
+                app.install(bundle)?;
+            }
             Ok(Relaunch::Restart(bundle.clone()))
         }
         InstallKind::WindowsNsis => hand_off_installer(&staged),
@@ -49,6 +54,47 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
             Err(InstallError::NotOwned(*r))
         }
     }
+}
+
+/// Whether the install `kind` can be replaced at all, so a hopeless download is not started:
+/// for a `.app`, the user can write to it and to the folder it is in, or
+/// [`InstallError::NotWritable`] names the one that refuses. Every other kind passes.
+pub fn check_replaceable(kind: &InstallKind) -> Result<(), InstallError> {
+    match kind {
+        InstallKind::MacApp(bundle) => check_bundle(bundle),
+        InstallKind::Standalone(_)
+        | InstallKind::AppImage(_)
+        | InstallKind::WindowsNsis
+        | InstallKind::NotOwned(_) => Ok(()),
+    }
+}
+
+/// Does the slow part of installing `staged` ahead of time: for a `.app` it unpacks the
+/// release beside the app and removes the archive, so [`install`] only swaps the two. The app
+/// is not touched, and an error leaves nothing behind. Every other kind passes through.
+///
+/// The work runs on tokio's blocking pool. Once started it ends there even if the future is
+/// dropped, and then removes what it unpacked.
+pub async fn unpack(kind: &InstallKind, staged: Staged) -> Result<Staged, InstallError> {
+    let InstallKind::MacApp(bundle) = kind else {
+        return Ok(staged);
+    };
+    let target = bundle.clone();
+    tokio::task::spawn_blocking(move || unpack_app(&target, staged))
+        .await
+        .unwrap_or_else(|e| Err(failed(bundle, bundle, std::io::Error::other(e))))
+}
+
+/// Unpacks `staged` beside `bundle` unless that is done already. The archive stays locked
+/// until it is removed.
+fn unpack_app(bundle: &Path, mut staged: Staged) -> Result<Staged, InstallError> {
+    if staged.unpacked.is_none() {
+        let app = unpack_bundle(&staged.path, &staged.version, bundle)?;
+        staged.path = app.app();
+        staged.hold = None;
+        staged.unpacked = Some(app);
+    }
+    Ok(staged)
 }
 
 /// A staged file younger than this may still be between its creation and its lock.

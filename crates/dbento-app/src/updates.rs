@@ -165,13 +165,10 @@ impl Prepared {
             }
     }
 
-    // A release that will not be installed leaves no staged file behind; failure is harmless.
+    // A release that will not be installed leaves nothing behind; failure is harmless.
     fn discard(self) {
         if let Install::Staged(_, staged) = self.how {
-            // Release the lock first, so no platform refuses to delete a file it still holds.
-            let path = staged.path().to_path_buf();
-            drop(staged);
-            let _ = std::fs::remove_file(path);
+            staged.discard();
         }
     }
 }

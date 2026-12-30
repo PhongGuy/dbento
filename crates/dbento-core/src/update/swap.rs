@@ -2,18 +2,20 @@
 //! disk can, so a kill at any moment leaves a whole app at the path.
 
 use std::fs::File;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::Path;
 
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::InstallError;
-use super::bundle::{PREVIOUS, failed};
+use super::bundle::failed;
+use super::work::{PREVIOUS, WorkDir};
 
-/// What a disk or system without the exchange answers. Nothing else may lead to the two
-/// renames, since between those no app stands at the path.
-const NO_EXCHANGE: [Errno; 4] = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOSYS];
+/// What a disk or system answers to a step it does not have. For the exchange, nothing else
+/// may lead to the two renames, since between those no app stands at the path.
+pub(super) const UNSUPPORTED: [Errno; 4] =
+    [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOSYS];
 
 /// One step on two names, each relative to its own open folder.
 type Step<'a> = &'a dyn Fn(BorrowedFd<'_>, &Path, BorrowedFd<'_>, &Path) -> Result<(), Errno>;
@@ -34,44 +36,39 @@ const DISK: Steps<'static> = Steps {
     rename: &|from, old, to, new| rustix::fs::renameat(from, old, to, new),
 };
 
-/// Puts the app at `new`, a direct child of the work folder, in the place of the one at
-/// `bundle`. The old app ends up in the work folder: under `new`'s name after an exchange,
-/// under [`PREVIOUS`] after the fallback. On an error `bundle` is as it was, unless the
-/// fallback could not move the old app back; it is then under [`PREVIOUS`] and the error
-/// names it.
-pub(super) fn swap(new: &Path, bundle: &Path) -> Result<(), InstallError> {
-    swap_with(new, bundle, DISK)
+/// Puts the app named `new` in the work folder in the place of the one at `bundle`. The old
+/// app ends up in the work folder: under `new`'s name after an exchange, under [`PREVIOUS`]
+/// after the fallback. On an error `bundle` is as it was, unless the fallback could not move
+/// the old app back; it is then under [`PREVIOUS`] and the error names it.
+pub(super) fn swap(work: &WorkDir, new: &Path, bundle: &Path) -> Result<(), InstallError> {
+    swap_with(work, new, bundle, DISK)
 }
 
-fn swap_with(new: &Path, bundle: &Path, steps: Steps<'_>) -> Result<(), InstallError> {
+fn swap_with(
+    work: &WorkDir,
+    new: &Path,
+    bundle: &Path,
+    steps: Steps<'_>,
+) -> Result<(), InstallError> {
     let refused = |e: Errno| failed(bundle, bundle, e.into());
-    let (Some(work), Some(new), Some(parent), Some(name)) = (
-        new.parent(),
-        new.file_name(),
-        bundle.parent(),
-        bundle.file_name(),
-    ) else {
+    let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name()) else {
         return Err(refused(Errno::NOENT));
     };
-    let (new, name) = (Path::new(new), Path::new(name));
-    let folder = |path: &Path, more: OFlags| -> Result<OwnedFd, InstallError> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | more;
-        rustix::fs::open(path, flags, Mode::empty()).map_err(refused)
-    };
-    // A link in the work folder's place is never followed.
-    let from = folder(work, OFlags::NOFOLLOW)?;
-    let to = folder(parent, OFlags::empty())?;
+    let name = Path::new(name);
+    let from = work.folder();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let to = rustix::fs::open(parent, flags, Mode::empty()).map_err(refused)?;
     match (steps.exchange)(from.as_fd(), new, to.as_fd(), name) {
         Ok(()) => {}
-        Err(e) if NO_EXCHANGE.contains(&e) => {
+        Err(e) if UNSUPPORTED.contains(&e) => {
             let previous = Path::new(PREVIOUS).join(name);
-            rustix::fs::mkdirat(&from, PREVIOUS, Mode::RWXU).map_err(refused)?;
+            rustix::fs::mkdirat(from, PREVIOUS, Mode::RWXU).map_err(refused)?;
             (steps.rename)(to.as_fd(), name, from.as_fd(), &previous).map_err(refused)?;
             (steps.rename)(from.as_fd(), new, to.as_fd(), name).map_err(|e| {
                 match (steps.rename)(from.as_fd(), &previous, to.as_fd(), name) {
                     Ok(()) => refused(e),
                     Err(back) => InstallError::Io {
-                        path: work.join(&previous),
+                        path: work.path().join(&previous),
                         message: format!("{e}; the app could not be put back ({back}) and is here"),
                     },
                 }
@@ -89,16 +86,21 @@ fn swap_with(new: &Path, bundle: &Path, steps: Steps<'_>) -> Result<(), InstallE
 mod tests {
     use super::{DISK, Steps, swap, swap_with};
     use crate::update::InstallError;
+    use crate::update::work::WorkDir;
     use rustix::io::Errno;
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
     /// A folder with the app installed and a new one unpacked in the work folder.
     struct Disk {
-        dir: tempfile::TempDir,
         bundle: PathBuf,
         new: PathBuf,
+        work: WorkDir,
+        dir: tempfile::TempDir,
     }
+
+    // The archive's own name differs, so a mix-up of the two names shows.
+    const NEW: &str = "New.app";
 
     fn app(path: &Path, marker: &str) {
         std::fs::create_dir_all(path).unwrap();
@@ -110,24 +112,32 @@ mod tests {
     }
 
     impl Disk {
-        // The archive's own name differs, so a mix-up of the two names shows.
         fn new() -> Disk {
             let dir = tempfile::tempdir().unwrap();
             let bundle = dir.path().join("Dbento.app");
-            let new = dir.path().join("work/New.app");
+            let work = WorkDir::create(dir.path(), "99.0.0").unwrap();
+            let new = work.path().join(NEW);
             app(&bundle, "old");
             app(&new, "new");
-            Disk { dir, bundle, new }
+            Disk {
+                bundle,
+                new,
+                work,
+                dir,
+            }
         }
 
         fn previous(&self) -> PathBuf {
-            self.dir.path().join("work/previous/Dbento.app")
+            self.work.path().join("previous/Dbento.app")
         }
 
+        /// Everything beside the work folder.
         fn beside(&self) -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(self.dir.path())
                 .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .map(|e| e.unwrap().path())
+                .filter(|p| p != self.work.path())
+                .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
                 .collect();
             names.sort();
             names
@@ -139,11 +149,11 @@ mod tests {
     #[test]
     fn the_two_apps_trade_places() {
         let d = Disk::new();
-        assert_eq!(swap(&d.new, &d.bundle), Ok(()));
+        assert_eq!(swap(&d.work, Path::new(NEW), &d.bundle), Ok(()));
         assert_eq!(marker(&d.bundle).as_deref(), Some("new"));
         assert_eq!(marker(&d.new).as_deref(), Some("old"));
-        assert!(!d.dir.path().join("work/previous").exists());
-        assert_eq!(d.beside(), ["Dbento.app", "work"]);
+        assert!(!d.work.path().join("previous").exists());
+        assert_eq!(d.beside(), ["Dbento.app"]);
     }
 
     #[test]
@@ -154,10 +164,14 @@ mod tests {
                 exchange: &|_, _, _, _| Err(e),
                 ..DISK
             };
-            assert_eq!(swap_with(&d.new, &d.bundle, steps), Ok(()), "{e:?}");
+            assert_eq!(
+                swap_with(&d.work, Path::new(NEW), &d.bundle, steps),
+                Ok(()),
+                "{e:?}"
+            );
             assert_eq!(marker(&d.bundle).as_deref(), Some("new"), "{e:?}");
             assert_eq!(marker(&d.previous()).as_deref(), Some("old"), "{e:?}");
-            assert_eq!(d.beside(), ["Dbento.app", "work"], "{e:?}");
+            assert_eq!(d.beside(), ["Dbento.app"], "{e:?}");
         }
     }
 
@@ -181,7 +195,7 @@ mod tests {
                     (DISK.rename)(a, b, c, d)
                 },
             };
-            let got = swap_with(&d.new, &d.bundle, steps);
+            let got = swap_with(&d.work, Path::new(NEW), &d.bundle, steps);
             if matches!(e, Errno::ACCESS | Errno::PERM) {
                 let dir = d.dir.path().to_path_buf();
                 assert_eq!(got, Err(InstallError::NotWritable(dir)), "{e:?}");
@@ -191,7 +205,7 @@ mod tests {
             assert_eq!(renames.get(), 0, "{e:?}");
             assert_eq!(marker(&d.bundle).as_deref(), Some("old"), "{e:?}");
             assert_eq!(marker(&d.new).as_deref(), Some("new"), "{e:?}");
-            assert_eq!(d.beside(), ["Dbento.app", "work"], "{e:?}");
+            assert_eq!(d.beside(), ["Dbento.app"], "{e:?}");
         }
     }
 
@@ -203,10 +217,10 @@ mod tests {
             exchange: &|_, _, _, _| Err(Errno::NOTSUP),
             ..DISK
         };
-        assert!(swap_with(&d.new, &d.bundle, steps).is_err());
+        assert!(swap_with(&d.work, Path::new(NEW), &d.bundle, steps).is_err());
         assert_eq!(marker(&d.bundle).as_deref(), Some("old"));
         assert!(!d.previous().exists());
-        assert_eq!(d.beside(), ["Dbento.app", "work"]);
+        assert_eq!(d.beside(), ["Dbento.app"]);
     }
 
     #[test]
@@ -223,7 +237,7 @@ mod tests {
                 (DISK.rename)(a, b, c, d)
             },
         };
-        let got = swap_with(&d.new, &d.bundle, steps);
+        let got = swap_with(&d.work, Path::new(NEW), &d.bundle, steps);
         assert_eq!(renames.get(), 3, "aside, in, and back");
         assert_eq!(marker(&d.previous()).as_deref(), Some("old"));
         let Err(InstallError::Io { path, .. }) = got else {
@@ -252,7 +266,7 @@ mod tests {
             ..DISK
         };
         mode(0o555);
-        let got = swap_with(&d.new, &d.bundle, steps);
+        let got = swap_with(&d.work, Path::new(NEW), &d.bundle, steps);
         let sibling = cfg!(target_os = "macos")
             .then(|| std::fs::rename(&d.bundle, d.dir.path().join("Other.app")));
         mode(0o755);
@@ -266,15 +280,17 @@ mod tests {
         assert_eq!(marker(&d.new).as_deref(), Some("new"));
     }
 
+    // The new app comes from the folder that was made and locked, whatever is at its path now.
     #[test]
     fn a_link_in_the_work_folders_place_is_not_followed() {
         let d = Disk::new();
-        let (work, away) = (d.dir.path().join("work"), d.dir.path().join("away"));
-        std::fs::rename(&work, &away).unwrap();
-        std::os::unix::fs::symlink(&away, &work).unwrap();
-        let got = swap(&d.new, &d.bundle);
-        assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
-        assert_eq!(marker(&d.bundle).as_deref(), Some("old"));
-        assert_eq!(marker(&away.join("New.app")).as_deref(), Some("new"));
+        let (away, planted) = (d.dir.path().join("away"), d.dir.path().join("planted"));
+        app(&planted.join(NEW), "planted");
+        std::fs::rename(d.work.path(), &away).unwrap();
+        std::os::unix::fs::symlink(&planted, d.work.path()).unwrap();
+        assert_eq!(swap(&d.work, Path::new(NEW), &d.bundle), Ok(()));
+        assert_eq!(marker(&d.bundle).as_deref(), Some("new"));
+        assert_eq!(marker(&away.join(NEW)).as_deref(), Some("old"));
+        assert_eq!(marker(&planted.join(NEW)).as_deref(), Some("planted"));
     }
 }

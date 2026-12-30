@@ -6,82 +6,148 @@ use std::path::{Path, PathBuf};
 
 use super::InstallError;
 #[cfg(unix)]
-use super::swap::swap;
+use super::swap::{UNSUPPORTED, swap};
+use super::work::WorkDir;
 
-/// The folder in the work folder where the old app stands if the disk needs two renames.
-pub(super) const PREVIOUS: &str = "previous";
-
-/// Extracts the `.app` tarball at `archive` beside `bundle` and swaps it in under the bundle's
-/// own name. The archive must be a regular file in `bundle`'s directory. Any failure leaves
-/// `bundle` as it was. The archive is always removed, and so is the work directory, unless it
-/// holds the only copy of the app.
-pub(crate) fn install_bundle(
-    archive: &Path,
-    version: &str,
-    bundle: &Path,
-) -> Result<(), InstallError> {
-    install_with(archive, version, bundle, swap)
+/// A new app unpacked beside the one it replaces, in a work folder that goes with this value.
+#[derive(Debug)]
+pub(super) struct Unpacked {
+    work: WorkDir,
+    app: OsString,
 }
 
-/// [`install_bundle`] with the swap passed in.
-fn install_with(
+impl Unpacked {
+    /// The unpacked app.
+    pub(super) fn app(&self) -> PathBuf {
+        self.work.path().join(&self.app)
+    }
+
+    /// Puts the app in the place of `bundle`, under `bundle`'s own name. Any failure leaves
+    /// `bundle` as it was, or names where the old app is if it could not be put back.
+    pub(super) fn install(self, bundle: &Path) -> Result<(), InstallError> {
+        self.install_with(bundle, swap)
+    }
+
+    /// [`Self::install`] with the swap passed in.
+    fn install_with(
+        mut self,
+        bundle: &Path,
+        swap: impl FnOnce(&WorkDir, &Path, &Path) -> Result<(), InstallError>,
+    ) -> Result<(), InstallError> {
+        if self.work.path().parent() != bundle.parent() {
+            return Err(InstallError::Io {
+                path: self.app(),
+                message: "the update was not unpacked beside the install target".into(),
+            });
+        }
+        check_bundle(bundle)?;
+        swap(&self.work, Path::new(&self.app), bundle)?;
+        self.work.spend();
+        Ok(())
+    }
+}
+
+/// Extracts the `.app` tarball at `archive` into a new work folder beside `bundle` and writes
+/// it through to the disk. The archive must be a regular file in `bundle`'s directory, and is
+/// removed whether this succeeds or not. `bundle` is not touched.
+pub(super) fn unpack_bundle(
     archive: &Path,
     version: &str,
     bundle: &Path,
-    swap: impl FnOnce(&Path, &Path) -> Result<(), InstallError>,
-) -> Result<(), InstallError> {
+) -> Result<Unpacked, InstallError> {
+    let result = unpack_beside(archive, version, bundle);
+    // Removing a link removes only the link, and a directory is never removed here.
+    if archive != bundle {
+        let _ = std::fs::remove_file(archive);
+    }
+    result
+}
+
+fn unpack_beside(archive: &Path, version: &str, bundle: &Path) -> Result<Unpacked, InstallError> {
     let parent = bundle.parent().filter(|d| !d.as_os_str().is_empty());
     let beside = parent.is_some() && archive.parent() == parent && archive != bundle;
     let regular = std::fs::symlink_metadata(archive).is_ok_and(|m| m.is_file());
     let Some(parent) = parent.filter(|_| beside && regular) else {
-        // Removing a link removes only the link, and a directory is never removed here.
-        if archive != bundle {
-            let _ = std::fs::remove_file(archive);
-        }
         return Err(InstallError::Io {
             path: archive.to_path_buf(),
             message: "the staged update is not a file beside the install target".into(),
         });
     };
-    let work = parent.join(format!(".dbento-update-{version}"));
-    // With no app in place, the work directory of a cut-off swap may hold the only copy.
+    check_bundle(bundle)?;
+    let work = WorkDir::create(parent, version).map_err(|e| failed(parent, bundle, e))?;
+    let app = extract_bundle(archive, work.path())?;
+    sync_tree(work.path()).map_err(|e| failed(work.path(), bundle, e))?;
+    Ok(Unpacked { work, app })
+}
+
+/// Whether the app at `bundle` can be replaced: it is a folder, and the user can write to it
+/// and to the folder it is in. [`InstallError::NotWritable`] names the one that refuses.
+pub(super) fn check_bundle(bundle: &Path) -> Result<(), InstallError> {
     if !std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir()) {
-        let _ = std::fs::remove_file(archive);
         return Err(InstallError::Io {
             path: bundle.to_path_buf(),
             message: "there is no app here to update".into(),
         });
     }
-    let result = extract_bundle(archive, &work, bundle).and_then(|new| swap(&new, bundle));
-    // Only a clear "not found" says that a failed swap left no original behind.
-    let original = work
-        .join(PREVIOUS)
-        .join(bundle.file_name().unwrap_or_default());
-    let gone = std::fs::symlink_metadata(original).is_err_and(|e| e.kind() == ErrorKind::NotFound);
-    if result.is_ok() || gone {
-        remove_tree(&work);
+    // Replacing the app moves it to another folder, which changes the app's folder as well.
+    #[cfg(unix)]
+    for path in bundle.parent().into_iter().chain([bundle]) {
+        use rustix::{fs::Access, io::Errno};
+        match rustix::fs::access(path, Access::WRITE_OK | Access::EXEC_OK) {
+            Ok(()) => {}
+            Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => {
+                return Err(InstallError::NotWritable(path.to_path_buf()));
+            }
+            Err(e) => return Err(failed(path, bundle, e.into())),
+        }
     }
-    let _ = std::fs::remove_file(archive);
-    result
+    Ok(())
 }
 
 /// App bundles are installed on macOS only; Linux compiles the same code to test it.
 #[cfg(not(unix))]
-fn swap(_new: &Path, bundle: &Path) -> Result<(), InstallError> {
+fn swap(_work: &WorkDir, _new: &Path, bundle: &Path) -> Result<(), InstallError> {
     let unsupported = std::io::Error::from(ErrorKind::Unsupported);
     Err(failed(bundle, bundle, unsupported))
 }
 
-/// Unpacks the gzip tarball at `archive` into a fresh `work` directory and returns the bundle
-/// it holds: the first entry's top-level directory. Archive errors name the archive.
-fn extract_bundle(archive: &Path, work: &Path, bundle: &Path) -> Result<PathBuf, InstallError> {
-    remove_tree(work);
-    #[cfg_attr(not(unix), expect(unused_mut, reason = "only unix sets a mode"))]
-    let mut dir = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.create(work).map_err(|e| failed(work, bundle, e))?;
+/// Writes every file and folder under `dir` through to the disk, so the old app is not
+/// deleted before the new one is stored. A disk that cannot do that is not an error.
+#[cfg(unix)]
+fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // The entry's own type, so a link is never followed.
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            sync(&entry.path())?;
+        }
+    }
+    sync(dir)
+}
 
+#[cfg(unix)]
+fn sync(path: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(path)?.sync_all() {
+        Err(e)
+            if rustix::io::Errno::from_io_error(&e).is_some_and(|e| UNSUPPORTED.contains(&e)) =>
+        {
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_tree(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Unpacks the gzip tarball at `archive` into the empty folder `work` and returns the name of
+/// the bundle it holds: the first entry's top-level directory. Errors name the archive.
+fn extract_bundle(archive: &Path, work: &Path) -> Result<OsString, InstallError> {
     let bad = |message: String| InstallError::Io {
         path: archive.to_path_buf(),
         message,
@@ -99,8 +165,7 @@ fn extract_bundle(archive: &Path, work: &Path, bundle: &Path) -> Result<PathBuf,
             return Err(bad("the update has a path outside its bundle".into()));
         }
     }
-    top.map(|t| work.join(t))
-        .filter(|t| std::fs::symlink_metadata(t).is_ok_and(|m| m.is_dir()))
+    top.filter(|t| std::fs::symlink_metadata(work.join(t)).is_ok_and(|m| m.is_dir()))
         .ok_or_else(|| bad("the update holds no bundle directory".into()))
 }
 
@@ -173,40 +238,6 @@ fn check_entry<R: std::io::Read>(
     }
 }
 
-/// Best-effort removal of `path` without following a link at it.
-fn remove_tree(path: &Path) {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {
-            allow_owner_write(path, &m);
-            drop(std::fs::remove_dir_all(path));
-        }
-        Ok(_) => drop(std::fs::remove_file(path)),
-        Err(_) => {}
-    }
-}
-
-/// Gives every real directory under `dir` owner write, so an update carrying a read-only
-/// directory can still be emptied. Links are never followed; `meta` is `dir`'s own lstat.
-fn allow_owner_write(dir: &Path, meta: &std::fs::Metadata) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
-        }
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if let Ok(m) = std::fs::symlink_metadata(entry.path())
-                && m.is_dir()
-            {
-                allow_owner_write(&entry.path(), &m);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (dir, meta);
-}
-
 /// The install error for an I/O failure at `path`: a refused permission is
 /// [`InstallError::NotWritable`] naming `target`'s directory, anything else is
 /// [`InstallError::Io`].
@@ -225,7 +256,7 @@ pub(crate) fn failed(path: &Path, target: &Path, e: std::io::Error) -> InstallEr
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use super::{failed, install_bundle, install_with};
+    use super::{failed, unpack_bundle};
     use crate::update::InstallError;
     use std::fs::Permissions;
     use std::io::Write as _;
@@ -233,6 +264,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const V: &str = "99.0.0";
+
+    fn install_bundle(archive: &Path, version: &str, bundle: &Path) -> Result<(), InstallError> {
+        unpack_bundle(archive, version, bundle)?.install(bundle)
+    }
 
     #[derive(Clone, Copy)]
     enum E<'a> {
@@ -571,14 +606,72 @@ mod tests {
         let bundle = bundle_in(dir.path());
         let archive = archive_in(dir.path(), &good("Dbento.app"));
         let mut kept = PathBuf::new();
-        let got = install_with(&archive, V, &bundle, |new, bundle| {
-            let previous = new.with_file_name("previous");
-            kept = previous.join("Dbento.app");
-            std::fs::create_dir(&previous).unwrap();
+        let unpacked = unpack_bundle(&archive, V, &bundle).unwrap();
+        let got = unpacked.install_with(&bundle, |work, _, bundle| {
+            kept = work.path().join("previous/Dbento.app");
+            std::fs::create_dir(work.path().join("previous")).unwrap();
             std::fs::rename(bundle, &kept).unwrap();
             Err(failed(bundle, bundle, std::io::Error::other("cut")))
         });
         assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
         assert_eq!(old_exe(&kept), b"old exe");
+    }
+
+    // With a shared work folder the second copy emptied the first one's and unpacked over it,
+    // so a half-written app could be swapped in.
+    #[test]
+    fn a_second_copy_does_not_touch_the_first_ones_new_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = bundle_in(dir.path());
+        let first = archive_in(dir.path(), &good("Dbento.app"));
+        let first = unpack_bundle(&first, V, &bundle).unwrap();
+        let mut cut = good("Dbento.app");
+        cut.truncate(cut.len() / 2);
+        let second = archive_in(dir.path(), &cut);
+        assert!(install_bundle(&second, V, &bundle).is_err());
+        assert_eq!(
+            old_exe(&first.app()),
+            b"new exe",
+            "the first copy's new app"
+        );
+        assert_eq!(first.install(&bundle), Ok(()));
+        assert_eq!(old_exe(&bundle), b"new exe");
+        assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
+    }
+
+    // The first copy is between the fallback's renames while the second unpacks and gives up.
+    #[test]
+    fn a_second_copy_does_not_delete_the_only_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = bundle_in(dir.path());
+        let archive = archive_in(dir.path(), &good("Dbento.app"));
+        let first = unpack_bundle(&archive, V, &bundle).unwrap();
+        let mut kept = PathBuf::new();
+        let got = first.install_with(&bundle, |work, _, bundle| {
+            // The second copy's check passes just before the first one's rename.
+            let archive = archive_in(dir.path(), &good("Dbento.app"));
+            kept = work.path().join("previous/Dbento.app");
+            std::fs::create_dir(work.path().join("previous")).unwrap();
+            let second = unpack_bundle(&archive, V, bundle);
+            std::fs::rename(bundle, &kept).unwrap();
+            assert!(second.unwrap().install(bundle).is_err());
+            Err(failed(bundle, bundle, std::io::Error::other("cut")))
+        });
+        assert!(got.is_err());
+        assert_eq!(old_exe(&kept), b"old exe", "the only copy of the app");
+    }
+
+    #[test]
+    fn an_app_unpacked_beside_another_target_is_refused() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (bundle, elsewhere) = (bundle_in(dir.path()), bundle_in(other.path()));
+        let archive = archive_in(dir.path(), &good("Dbento.app"));
+        let got = unpack_bundle(&archive, V, &bundle)
+            .unwrap()
+            .install(&elsewhere);
+        assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+        assert_eq!(old_exe(&elsewhere), b"old exe");
+        assert_eq!(old_exe(&bundle), b"old exe");
+        assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
     }
 }
