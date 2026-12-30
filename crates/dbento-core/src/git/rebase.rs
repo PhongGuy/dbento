@@ -128,8 +128,9 @@ pub(crate) fn pull(
         return Ok((Pulled::UpToDate, tips(&theirs, &mine)));
     }
     if fetched.ahead == 0 {
-        land(binding, &mine, &theirs, opts)?;
-        judge_landed(dir, &theirs, opts)?;
+        if land(binding, &mine, &theirs, opts)? {
+            judge_landed(dir, &theirs, opts)?;
+        }
         return Ok((Pulled::FastForwarded, tips(&mine, &theirs)));
     }
     let (base, made) = base(binding, &mine, &theirs, opts)?;
@@ -162,8 +163,11 @@ pub(crate) fn pull(
             store.add(path, *kind, put, mine.as_deref())?;
         }
     }
-    land(binding, &sides.mine, &built, opts)?;
-    let judged = judge_landed(dir, &built, opts);
+    let judged = if land(binding, &sides.mine, &built, opts)? {
+        judge_landed(dir, &built, opts)
+    } else {
+        Ok(())
+    };
     if conflicts.is_empty() {
         judged?;
         return Ok((Pulled::Rebased, tips));

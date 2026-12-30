@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::commit::{is_synced, local, with_paths};
 use super::land::{Change, Entry, changes};
+use super::rules::is_rules;
 use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot};
 use super::{GitOptions, SyncError};
 use crate::team::{Binding, Role};
@@ -47,12 +48,13 @@ impl<'a> Spots<'a> {
 /// hold, ignored ones too (`InTheWay`), a database with a log beside it (`InUse`), or a change not
 /// yet committed: `HeldInGit` when only git can settle it, `Unsaved` when a save will and
 /// `NotSynced` when none does. A file no save takes may be missing: the team's takes its place.
+/// Returns whether that changes a `.gitignore`.
 pub(super) fn refusal(
     binding: &Binding,
     from: &str,
     to: &str,
     opts: &GitOptions,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     let changes = changes(dir, from, to, opts)?;
     for c in &changes {
@@ -118,7 +120,7 @@ pub(super) fn refusal(
         let paths = names(unsaved);
         Err(SyncError::Unsaved { paths })
     } else {
-        Ok(())
+        Ok(changes.iter().any(|c| is_rules(&c.path)))
     }
 }
 

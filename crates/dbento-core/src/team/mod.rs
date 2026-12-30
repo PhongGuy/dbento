@@ -298,8 +298,10 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(ahead)));
     }
     let block = match land(binding, &mine, &theirs, opts) {
-        Ok(()) => {
-            look(&binding.dir, opts)?;
+        Ok(rules) => {
+            if rules {
+                look(&binding.dir, opts)?;
+            }
             return Ok(SyncOutcome::ReadOnly);
         }
         Err(SyncError::NotSynced { paths }) => ReadBlock::Edits(paths),
