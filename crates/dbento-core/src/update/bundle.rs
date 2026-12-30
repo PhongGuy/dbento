@@ -112,10 +112,15 @@ fn swap(_work: &WorkDir, _new: &Path, bundle: &Path) -> Result<(), InstallError>
 }
 
 /// Writes every file and folder under `dir` through to the disk, so the old app is not
-/// deleted before the new one is stored. A disk that cannot do that is not an error.
+/// deleted before the new one is stored. A disk that cannot do that is not an error, and what
+/// its own mode closes to the user is skipped.
 #[cfg(unix)]
 fn sync_tree(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
         let entry = entry?;
         // The entry's own type, so a link is never followed.
         let kind = entry.file_type()?;
@@ -130,7 +135,11 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn sync(path: &Path) -> std::io::Result<()> {
-    match std::fs::File::open(path)?.sync_all() {
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        file => file?,
+    };
+    match file.sync_all() {
         Err(e)
             if rustix::io::Errno::from_io_error(&e).is_some_and(|e| UNSUPPORTED.contains(&e)) =>
         {
@@ -672,6 +681,24 @@ mod tests {
         assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
         assert_eq!(old_exe(&elsewhere), b"old exe");
         assert_eq!(old_exe(&bundle), b"old exe");
+        assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
+    }
+
+    // Storing a file takes opening it, which its mode may forbid even its owner.
+    #[test]
+    fn an_update_with_a_file_or_folder_nobody_may_open_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = bundle_in(dir.path());
+        let body = tarball(&[
+            E::Dir("Dbento.app/"),
+            E::File("Dbento.app/shut", b"x", 0o000),
+            E::File("Dbento.app/tool", b"t", 0o755),
+            E::DirMode("Dbento.app/closed/", 0o000),
+        ]);
+        let got = install_bundle(&archive_in(dir.path(), &body), V, &bundle);
+        assert_eq!(got, Ok(()));
+        assert_eq!(mode(&bundle.join("shut")), 0o000);
+        assert_eq!(mode(&bundle.join("closed")), 0o000);
         assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
     }
 }
