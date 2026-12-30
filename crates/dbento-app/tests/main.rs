@@ -246,6 +246,7 @@ mod plan_view;
 mod preconnect;
 mod preview_tabs;
 mod proxy_form;
+mod queries_panel;
 mod query_params;
 mod query_params_saved;
 mod query_tab;

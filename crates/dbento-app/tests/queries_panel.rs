@@ -1,0 +1,296 @@
+//! The Saved queries panel on its own: what it lists, when it reads, what it asks for.
+use crate::support::{self, click_id, hover, label_of, present};
+use dbento_app::queries_panel::{Line, QueriesPanel, QueriesPanelEvent, lines};
+use dbento_app::row_color::Tag;
+use dbento_core::{Color, Workspace};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, px, size,
+};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\ncolor = \"blue\"\n[connections.srv]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\ndatabases = [\"app\"]\n";
+const FILES: [&str; 7] = [
+    "queries/top.sql",
+    "queries/lite/a.sql",
+    "queries/lite/reports/Weekly.sql",
+    "queries/old/gone.sql",
+    "queries/srv/a.sql",
+    "queries/srv/app/child.sql",
+    "queries/srv/z.sql",
+];
+
+struct Panel {
+    dir: tempfile::TempDir,
+    win: AnyWindowHandle,
+    view: Entity<QueriesPanel>,
+    asked: Rc<RefCell<Vec<QueriesPanelEvent>>>,
+}
+fn write(dir: &Path, rel: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "SELECT 1").unwrap();
+}
+fn folder(files: &[&str]) -> (tempfile::TempDir, Arc<Workspace>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("dbento.toml"), TOML).unwrap();
+    for rel in files {
+        write(dir.path(), rel);
+    }
+    let ws = Arc::new(Workspace::open(dir.path()).unwrap());
+    (dir, ws)
+}
+// The panel over a workspace holding `files`, hidden, in a window of its own.
+fn hidden(cx: &mut TestAppContext, files: &[&str]) -> Panel {
+    support::init(cx);
+    let (dir, ws) = folder(files);
+    let (win, view) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| QueriesPanel::new(Some(ws), window, cx))
+    })
+    .unwrap();
+    cx.simulate_window_resize(win, size(px(320.), px(600.)));
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let heard = Rc::clone(&asked);
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, e: &QueriesPanelEvent, _| {
+            heard.borrow_mut().push(e.clone())
+        })
+        .detach()
+    });
+    Panel {
+        dir,
+        win,
+        view,
+        asked,
+    }
+}
+fn shown(cx: &mut TestAppContext, files: &[&str]) -> Panel {
+    let p = hidden(cx, files);
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    cx.run_until_parked();
+    p
+}
+impl Panel {
+    // The drawn lines from the top: a group as "[name]", the highlighted row with a "> ".
+    fn lines(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.run_until_parked();
+        cx.update_window(self.win, |_, w, cx| {
+            w.render_frame(cx);
+            (0usize..)
+                .map_while(|n| {
+                    let text = |e: &gpui_kit::test::ElementSnapshot| e.label().unwrap().to_owned();
+                    if let Some(group) = w.try_find(("queries-group", n)) {
+                        return Some(format!("[{}]", text(&group)));
+                    }
+                    let row = w.try_find(("queries-row", n))?;
+                    let mark = if row.selected() == Some(true) {
+                        "> "
+                    } else {
+                        ""
+                    };
+                    Some(format!("{mark}{}", text(&row)))
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+    fn refresh(&self, cx: &mut TestAppContext) {
+        self.view.update(cx, |v, cx| v.refresh(cx));
+    }
+    fn reads(&self, cx: &mut TestAppContext) -> u64 {
+        self.view.read_with(cx, |v, _| v.reads())
+    }
+    fn focus_filter(&self, cx: &mut TestAppContext) {
+        let filter = self.view.read_with(cx, |v, _| v.filter_state().clone());
+        cx.update_window(self.win, |_, w, cx| filter.focus_handle(cx).focus(w, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    fn type_in(&self, cx: &mut TestAppContext, text: &str) {
+        self.focus_filter(cx);
+        cx.simulate_input(self.win, text);
+        cx.run_until_parked();
+    }
+    // The paths asked to open so far, "close" for the close request.
+    fn asked(&self) -> Vec<String> {
+        self.asked
+            .borrow()
+            .iter()
+            .map(|e| match e {
+                QueriesPanelEvent::Open(q) => q.path().display().to_string(),
+                QueriesPanelEvent::Close => "close".to_owned(),
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn queries_group_under_the_connection_their_folder_names() {
+    let (_dir, ws) = folder(&FILES);
+    let all = ws.saved_queries().unwrap();
+    let told = |filter: &str| -> Vec<String> {
+        lines(&ws, &all, filter)
+            .into_iter()
+            .map(|line| match line {
+                Line::Group { name, tag } => {
+                    format!("[{} {tag:?}]", name.as_deref().unwrap_or("-"))
+                }
+                Line::Query { text, .. } => text,
+            })
+            .collect()
+    };
+    let nested = Path::new("reports")
+        .join("Weekly.sql")
+        .display()
+        .to_string();
+    let blue = format!("[lite {:?}]", Tag::Color(Color::Blue));
+    assert_eq!(
+        told(""),
+        [
+            "[- None]",
+            "top.sql",
+            &blue,
+            "a.sql",
+            &nested,
+            "[old Unknown]",
+            "gone.sql",
+            "[srv None]",
+            "a.sql",
+            "z.sql",
+            "[srv/app None]",
+            "child.sql",
+        ],
+        "one group each, though srv/app sorts between two files of srv"
+    );
+    assert_eq!(told(" wEEKly "), [blue.as_str(), nested.as_str()]);
+    assert_eq!(told("LITE").len(), 3, "a folder matches as well");
+    assert!(told("nothing like it").is_empty());
+}
+
+#[gpui_kit::test]
+fn the_panel_lists_marks_and_opens(cx: &mut TestAppContext) {
+    let p = shown(cx, &FILES);
+    let nested = Path::new("reports")
+        .join("Weekly.sql")
+        .display()
+        .to_string();
+    assert_eq!(
+        p.lines(cx),
+        [
+            "[No connection]",
+            "top.sql",
+            "[lite]",
+            "a.sql",
+            &nested,
+            "[old]",
+            "gone.sql",
+            "[srv]",
+            "a.sql",
+            "z.sql",
+            "[srv/app]",
+            "child.sql",
+        ]
+    );
+    assert!(!present(cx, p.win, ("queries-dot", 0usize)));
+    assert_eq!(
+        label_of(cx, p.win, ("queries-dot", 2usize)).as_deref(),
+        Some("blue")
+    );
+    assert_eq!(
+        label_of(cx, p.win, ("queries-dot", 5usize)).as_deref(),
+        Some("unknown")
+    );
+    hover(cx, p.win, ("queries-row", 4usize));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let full = Path::new(FILES[2]).display().to_string();
+    assert_eq!(label_of(cx, p.win, "tooltip-text"), Some(full.clone()));
+    click_id(cx, p.win, ("queries-row", 4usize));
+    click_id(cx, p.win, "queries-close");
+    assert_eq!(p.asked(), [full, "close".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn each_empty_state_says_what_to_do(cx: &mut TestAppContext) {
+    let says = |cx: &mut TestAppContext, p: &Panel| label_of(cx, p.win, "queries-empty");
+    let p = hidden(cx, &[]);
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    cx.update_window(p.win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("queries-empty").is_none(), "nothing yet known");
+    })
+    .unwrap();
+    assert_eq!(
+        says(cx, &p).as_deref(),
+        Some("No saved queries yet. Ctrl+S saves the current one here.")
+    );
+    let p = shown(cx, &FILES);
+    p.type_in(cx, "zzz");
+    assert_eq!(says(cx, &p).as_deref(), Some("No matching queries"));
+    let (win, view) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| QueriesPanel::new(None, window, cx))
+    })
+    .unwrap();
+    view.update(cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(
+        label_of(cx, win, "queries-empty").as_deref(),
+        Some("Saved queries belong to a workspace. This file was opened on its own.")
+    );
+    assert_eq!(view.read_with(cx, |v, _| v.reads()), 0);
+}
+
+#[gpui_kit::test]
+fn a_failed_read_says_why_and_retries(cx: &mut TestAppContext) {
+    let p = hidden(cx, &[]);
+    let queries = p.dir.path().join("queries");
+    std::fs::write(&queries, "not a folder").unwrap();
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    let error = label_of(cx, p.win, "queries-error").unwrap();
+    assert!(error.contains("queries"), "{error:?}");
+    std::fs::remove_file(&queries).unwrap();
+    write(p.dir.path(), "queries/lite/a.sql");
+    click_id(cx, p.win, "queries-retry");
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql"]);
+    assert!(!present(cx, p.win, "queries-error"));
+}
+
+#[gpui_kit::test]
+fn it_reads_only_while_shown_and_one_read_at_a_time(cx: &mut TestAppContext) {
+    let p = hidden(cx, &["queries/lite/a.sql"]);
+    p.refresh(cx);
+    cx.run_until_parked();
+    assert_eq!(p.reads(cx), 0, "hidden, it reads nothing");
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(p.reads(cx), 1);
+    write(p.dir.path(), "queries/lite/b.sql");
+    p.refresh(cx);
+    p.refresh(cx);
+    assert_eq!(p.reads(cx), 1, "the running read is alone");
+    cx.run_until_parked();
+    assert_eq!(p.reads(cx), 2, "both changes share one follow-up");
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql", "b.sql"]);
+    p.view.update(cx, |v, cx| v.set_visible(false, cx));
+    write(p.dir.path(), "queries/lite/c.sql");
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql", "b.sql", "c.sql"]);
+    assert_eq!(p.reads(cx), 3, "it reads again when shown");
+}
+
+#[gpui_kit::test]
+fn a_finished_read_draws_itself(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql"]);
+    // Only looks at what the window drew on its own: forcing a frame would hide a missing redraw.
+    let drawn = |cx: &mut TestAppContext, n: usize| {
+        cx.update_window(p.win, |_, w, _| w.try_find(("queries-row", n)).is_some())
+            .unwrap()
+    };
+    assert!(drawn(cx, 1), "the first read");
+    write(p.dir.path(), "queries/lite/b.sql");
+    p.refresh(cx);
+    cx.run_until_parked();
+    assert!(drawn(cx, 2), "a later read");
+}

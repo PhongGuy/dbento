@@ -68,6 +68,7 @@ pub mod persist;
 pub mod pick_row;
 pub mod plan_view;
 pub mod proxy_form;
+pub mod queries_panel;
 pub mod query_files;
 pub mod query_tab;
 pub mod quit_save;
