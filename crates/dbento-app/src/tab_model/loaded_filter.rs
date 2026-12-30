@@ -112,8 +112,7 @@ impl TabModel {
     }
 
     /// Holds `text` for data column `col` of result `stmt` and (re)starts the rest. False, with
-    /// nothing held, where loaded rows take no filter, or when it first asks about an open editor's
-    /// text: here the user acts, while a landing comes by itself.
+    /// nothing held, where loaded rows take no filter.
     pub fn type_loaded(
         &mut self,
         stmt: usize,
@@ -122,12 +121,6 @@ impl TabModel {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.loaded_column(stmt, col).is_none() {
-            return false;
-        }
-        // Going back to the applied text moves no row.
-        let moves = self.loaded_applied(stmt, col).unwrap_or_default() != text;
-        let action = Discard::FilterLoaded(stmt, col, text.to_owned());
-        if moves && self.typed_over(&action) && !self.ask_discard(action, cx) {
             return false;
         }
         // The user went on to another result, so the first need not wait any longer.
@@ -176,17 +169,38 @@ impl TabModel {
     }
 
     /// Enter in column `col`'s field: applies what is typed, once the user agreed to drop the open
-    /// text it was held back for. False when that asks.
+    /// text it is held back for. False when that asks. A mistake in the field asks nothing, since
+    /// the text would go for no filter.
     pub fn enter_loaded(&mut self, stmt: usize, col: usize, cx: &mut Context<Self>) -> bool {
-        if self.field_held(stmt, col) && !self.editors.is_empty() {
-            let field = self.results[stmt].store.column_field(col);
-            let text = field.map_or_else(String::new, |f| f.text().to_owned());
-            if !self.type_loaded(stmt, col, &text, cx) {
+        let field = self.field_at(stmt, col);
+        let sound = field.filter(|(_, error)| error.is_none());
+        if let Some(text) = sound.map(|(text, _)| text.to_owned())
+            && self.filter_owed(stmt)
+        {
+            let action = Discard::FilterLoaded(stmt, col, text);
+            if self.typed_over(&action) && !self.ask_discard(action, cx) {
                 return false;
             }
         }
         self.apply_loaded(stmt, cx);
         true
+    }
+
+    /// Whether a field over the loaded rows of result `stmt` holds a text without a mistake that
+    /// does not filter them yet.
+    pub fn filter_owed(&self, stmt: usize) -> bool {
+        let Some(result) = self.results.get(stmt).filter(|_| self.takes_loaded(stmt)) else {
+            return false;
+        };
+        (0..result.store.columns().len())
+            .filter_map(|col| result.store.column_field(col))
+            .any(|f| f.error().is_none() && f.text() != f.applied().unwrap_or_default())
+    }
+
+    /// Notes that no editor over this tab's rows is open: a view that went with its own open
+    /// never said so.
+    pub fn forget_editors(&mut self) {
+        self.editors.clear();
     }
 
     // Whether that field's text outlasted its rest and is not applied.

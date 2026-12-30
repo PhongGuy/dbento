@@ -62,8 +62,7 @@ impl TabModel {
         let fields = open.len();
         let staged = self.edits.len();
         if fields == 0 {
-            // A view that went with its editor open never said so.
-            self.editors.clear();
+            self.forget_editors();
         }
         let Some(q) = self.discard.as_mut().filter(|q| q.id == id && !q.settled) else {
             return false;

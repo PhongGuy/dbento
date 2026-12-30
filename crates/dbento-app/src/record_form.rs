@@ -364,6 +364,12 @@ impl RecordForm {
         self.typed_value(&field, cx).is_ok()
     }
 
+    /// The name of the open field when its text could not be staged as it stands.
+    pub(crate) fn held_name(&self, cx: &App) -> Option<&str> {
+        let open = self.editing.as_ref()?;
+        (!self.stages(cx)).then_some(open.name.as_str())
+    }
+
     /// Whether a field is open on a row marked for deletion with text that is valid, so correcting
     /// it helps nothing.
     pub fn held_by_deletion(&self, cx: &App) -> bool {
@@ -466,7 +472,11 @@ impl RecordForm {
     // Tells the model whether new rows would take an open field with them.
     fn note_open(&self, open: bool, cx: &mut Context<Self>) {
         let form = cx.entity_id();
-        self.model.update(cx, |m, _| m.note_editor(form, open));
+        self.model.update(cx, |m, cx| {
+            m.note_editor(form, open);
+            // The pane may say that a filter waits for this field.
+            cx.notify();
+        });
     }
 
     /// The dim "was" line under a staged field, with Revert and, for a capped original,

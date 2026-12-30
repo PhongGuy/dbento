@@ -4260,7 +4260,7 @@ impl Render for ResultsPane {
         let strip_level = self.strip.level_for(strip_contents);
         let strip_narrow = strip_level >= STRIP_LEVELS;
         let (edit_strip, banner) = (self.edit_strip(strip_level, cx), self.edit_banner(cx));
-        let field_error = self.field_error_line(cx);
+        let field_error = (self.field_error_line(cx)).or_else(|| self.filter_waits_line(cx));
         let kept = self.kept_band(cx);
         let export = self.export_button(strip_narrow, cx);
         let value_panel = self.value_panel_button(strip_narrow, cx);
