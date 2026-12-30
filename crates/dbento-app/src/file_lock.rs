@@ -3,6 +3,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -106,6 +107,62 @@ impl Locker {
                 }
             }
         }
+    }
+}
+
+/// Keeps other processes from writing a file while this one loads, changes and saves it, through
+/// a lock on `<name>.lock` beside it, which is empty and never deleted.
+pub struct WriteLock {
+    locker: Locker,
+    wait: Duration,
+    // Set once a request got no answer: the disk may never give one, so none is made again.
+    silent: AtomicBool,
+    told: AtomicBool,
+}
+
+/// A held `WriteLock`, freed when dropped.
+pub struct WriteHeld(File);
+
+impl Drop for WriteHeld {
+    fn drop(&mut self) {
+        // A child process being started may hold a copy of the handle for a moment.
+        let _ = self.0.unlock();
+    }
+}
+
+impl WriteLock {
+    /// A lock that waits up to `wait` for another process.
+    pub fn new(wait: Duration) -> WriteLock {
+        WriteLock {
+            locker: Locker::default(),
+            wait,
+            silent: AtomicBool::new(false),
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// Locks the file at `path` against other writers. None when that cannot be had in time, which
+    /// is logged once: writing anyway may lose another's change, not writing loses ours.
+    pub fn hold(&self, path: &Path) -> Option<WriteHeld> {
+        if self.silent.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(".lock");
+        let lock = path.with_file_name(&name);
+        let why = match self.locker.lock_within(&lock, self.wait, self.wait) {
+            Locked::Held(file) => return Some(WriteHeld(file)),
+            Locked::Busy => "another process holds it".to_owned(),
+            Locked::Unavailable(e) => e.to_string(),
+            Locked::NoAnswer => {
+                self.silent.store(true, Ordering::Relaxed);
+                "the disk did not answer".to_owned()
+            }
+        };
+        if !self.told.swap(true, Ordering::Relaxed) {
+            report(&format!("writing without {}: {why}", name.display()));
+        }
+        None
     }
 }
 
@@ -277,6 +334,27 @@ mod tests {
         let busy = locker.lock_within(Path::new("a.lock"), Duration::ZERO, LONG);
         assert!(matches!(busy, Locked::Busy), "{busy:?}");
         thread::sleep(POLL * 10);
+        assert_eq!(*asked.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_write_lock_is_not_asked_for_again_once_the_disk_was_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        let asked = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&asked);
+        let lock = WriteLock {
+            locker: Locker::with_try(move |path| {
+                *count.lock().unwrap() += 1;
+                thread::sleep(Duration::from_millis(200));
+                try_take(path)
+            }),
+            ..WriteLock::new(Duration::from_millis(20))
+        };
+        assert!(lock.hold(&path).is_none());
+        // By now the late request has ended, so only the lock's own memory keeps it from asking.
+        thread::sleep(Duration::from_millis(600));
+        assert!(lock.hold(&path).is_none());
         assert_eq!(*asked.lock().unwrap(), 1);
     }
 

@@ -355,6 +355,9 @@ mod start;
 mod start_card;
 mod start_notices;
 mod state_dir;
+mod state_lock;
+#[cfg(target_os = "linux")]
+mod state_processes;
 mod state_saves;
 mod statement_states;
 mod statements;

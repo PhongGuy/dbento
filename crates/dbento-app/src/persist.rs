@@ -5,6 +5,9 @@ use serde::de::DeserializeOwned;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use crate::file_lock::WriteLock;
 
 /// A loaded value and, when the file could not be used, a message for the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +86,9 @@ pub fn save_json_with<T: Serialize>(
     Ok(())
 }
 
+// How long a write waits for another process's, well within the second a quit has.
+const LOCK_WAIT: Duration = Duration::from_millis(250);
+
 /// A change to the value of a `ChangeQueue`'s file.
 pub type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 
@@ -90,6 +96,7 @@ pub type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 /// is now, so another process's edits to fields these changes leave alone survive.
 pub struct ChangeQueue<T> {
     path: PathBuf,
+    other_writers: WriteLock,
     queued: Mutex<Vec<Change<T>>>,
     // Held through each load, replay and save, so batches reach the file in queue order; it
     // counts the writes.
@@ -101,8 +108,17 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            other_writers: WriteLock::new(LOCK_WAIT),
             queued: Mutex::default(),
             writing: Mutex::default(),
+        }
+    }
+
+    /// As `new`, waiting up to `wait` for another process that writes the file.
+    pub fn with_wait(path: PathBuf, wait: Duration) -> Self {
+        Self {
+            other_writers: WriteLock::new(wait),
+            ..Self::new(path)
         }
     }
 
@@ -121,6 +137,8 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
     pub fn write(&self) -> io::Result<()> {
         let mut writes = lock(&self.writing);
         let batch = std::mem::take(&mut *lock(&self.queued));
+        // From before the load until after the save, so no other process saves in between.
+        let _held = (!batch.is_empty()).then(|| self.other_writers.hold(&self.path));
         if batch.is_empty() {
             return Ok(());
         }
