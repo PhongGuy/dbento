@@ -23,6 +23,7 @@ mod session_binding;
 mod ssh;
 mod text_files;
 mod transaction_mode;
+mod withheld_text;
 mod workspace;
 mod workspace_extra;
 mod workspace_files;

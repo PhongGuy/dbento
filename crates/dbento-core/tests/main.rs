@@ -33,6 +33,7 @@ mod browse_sorted_my;
 mod browse_unsorted;
 mod byte_limit;
 mod client_cert;
+mod closed_renames;
 mod column_filter_browse;
 mod column_filter_my;
 mod column_filter_open;
