@@ -157,3 +157,12 @@ impl Bar {
         assert!(self.card(cx).is_some(), "{id} shows its card");
     }
 }
+/// The card's name in the frame the window drew by itself. The other helpers force a frame,
+/// which hides a redraw that was never asked for.
+pub fn card_as_drawn(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, _| {
+        w.try_find(CARD).and_then(|e| e.label().map(str::to_owned))
+    })
+    .unwrap()
+}

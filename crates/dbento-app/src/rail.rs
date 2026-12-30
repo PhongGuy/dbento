@@ -224,7 +224,7 @@ impl Rail {
                 // The space between the groups is a child of the column too.
                 let below = ix >= Entry::Settings as usize;
                 this.scroll.scroll_to_item(ix + usize::from(below));
-                cx.notify();
+                Self::redraw(cx);
             });
             let off = cx.on_blur(&focus[ix], window, move |this, _, cx| {
                 this.change_card(cx, |card| card.blurred(entry));
@@ -281,9 +281,15 @@ impl Rail {
         let before = self.card.shown();
         let answer = event(&mut self.card);
         if self.card.shown() != before {
-            cx.notify();
+            Self::redraw(cx);
         }
         answer
+    }
+
+    // Deferred, since gpui calls focus listeners while it still draws and ignores a notify then.
+    fn redraw(cx: &mut Context<Self>) {
+        let rail = cx.entity_id();
+        cx.defer(move |cx| cx.notify(rail));
     }
 
     fn key_went_down(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
