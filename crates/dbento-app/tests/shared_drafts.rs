@@ -384,6 +384,88 @@ fn a_state_file_that_cannot_be_read_is_left_as_it_is() {
 }
 
 #[gpui_kit::test]
+fn a_tab_taken_while_the_question_is_open_is_kept(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0"), ("orders", "d1")]);
+    let a = d.launch(cx);
+    a.discard(cx);
+    assert!(present(cx, a.win, DISCARD));
+    let _other = d.hold("d0");
+    click_id(cx, a.win, DISCARD);
+    assert!(d.has("d0"));
+    assert!(!d.has("d1"), "nobody has the other one");
+    assert_eq!(
+        a.notice(cx).as_deref(),
+        Some("1 tab is open in another Dbento window and was kept.")
+    );
+    assert_eq!(ids(&d.saved()).1, ["d0"], "the session still names it");
+    a.discard(cx);
+    assert!(!present(cx, a.win, DISCARD), "it is not this window's");
+}
+
+#[gpui_kit::test]
+fn a_tab_written_while_the_question_is_open_is_kept(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0")]);
+    let a = d.launch(cx);
+    a.discard(cx);
+    d.write("orders", "d0", "SELECT 'newer'");
+    click_id(cx, a.win, DISCARD);
+    assert!(d.has("d0"));
+    assert_eq!(
+        a.notice(cx).as_deref(),
+        Some("1 tab was changed in another Dbento window and was kept.")
+    );
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    assert!(!d.has("d0"), "asked about as it is now");
+}
+
+#[gpui_kit::test]
+fn a_draft_that_cannot_be_read_after_the_question_is_kept(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0")]);
+    let a = d.launch(cx);
+    a.discard(cx);
+    std::fs::write(d.other.path_of("d0").unwrap(), "{").unwrap();
+    click_id(cx, a.win, DISCARD);
+    assert!(d.has("d0"));
+}
+
+#[gpui_kit::test]
+fn a_tab_is_kept_when_locks_stop_working_after_the_question(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0")]);
+    let a = d.launch(cx);
+    a.discard(cx);
+    // No lock file can be made below a file.
+    let folder = AppPaths::in_dir(d.files.path()).drafts;
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    click_id(cx, a.win, DISCARD);
+    assert_eq!(
+        a.notice(cx).as_deref(),
+        Some("1 closed tab could not be discarded.")
+    );
+    assert_eq!(ids(&d.saved()).1, ["d0"]);
+}
+
+#[gpui_kit::test]
+fn the_question_says_when_nothing_can_tell_whether_a_tab_is_in_use(cx: &mut TestAppContext) {
+    const UNSURE: &str = "Dbento can't tell whether another window uses it.";
+    for locks in [true, false] {
+        let d = disk(&[("orders", "d0")]);
+        if !locks {
+            // No lock file can be made below a file.
+            let folder = AppPaths::in_dir(d.files.path()).drafts;
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, "").unwrap();
+        }
+        let a = d.launch(cx);
+        a.discard(cx);
+        let detail = label_of(cx, a.win, "confirm-detail").unwrap_or_default();
+        assert!(detail.contains("deleted for good"), "{detail}");
+        assert_eq!(detail.ends_with(UNSURE), !locks, "{detail}");
+    }
+}
+
+#[gpui_kit::test]
 fn a_tab_closed_here_stays_closed_while_the_others_are_kept(cx: &mut TestAppContext) {
     let d = disk(&[("lite", "d0"), ("lite", "d1")]);
     let _other = d.hold("d1");
