@@ -882,6 +882,8 @@ fn an_edit_asks_before(cx: &mut TestAppContext, close: fn(&mut TestAppContext, &
     close(cx, &o);
     assert!(present(cx, o.win, "discard-keep"), "the question shows");
     assert!(present(cx, o.win, "conn-name"), "the form stays");
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Discard"), "the button");
     click_id(cx, o.win, "discard-keep");
     assert!(
         !present(cx, o.win, "discard-keep"),

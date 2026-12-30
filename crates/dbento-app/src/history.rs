@@ -31,8 +31,14 @@ impl HistoryLog {
     /// Queues `entries` and writes the queue in order off the main thread; notifies once
     /// something was written.
     pub fn append(&mut self, entries: Vec<HistoryEntry>, cx: &mut Context<Self>) {
+        self.write(entries, cx).detach();
+    }
+
+    /// `append`, as a task that ends once `entries` are written. Dropping it stops the write,
+    /// which leaves them to the next one.
+    pub(crate) fn write(&mut self, entries: Vec<HistoryEntry>, cx: &mut Context<Self>) -> Task<()> {
         if entries.is_empty() {
-            return;
+            return Task::ready(());
         }
         lock(&self.queue).extend(entries);
         let (path, history, queue) = (
@@ -51,7 +57,6 @@ impl HistoryLog {
                 }
             });
         })
-        .detach();
     }
 
     /// Up to `limit` entries matching `filter`, newest first, read off the main thread; none

@@ -59,6 +59,7 @@ use crate::keymap::{
     VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
 use crate::link::ConnectFailure;
+use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
@@ -86,6 +87,7 @@ pub use crate::labels::group_digits;
 
 mod column_filter;
 mod filter_chip;
+mod history_step;
 
 pub use filter_chip::filters_text;
 
@@ -394,13 +396,14 @@ fn icon_button(
 /// `button` under a tooltip of `tip` and its `keys`, which the kit button's own cannot show.
 fn keyed_tip(
     id: &'static str,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     keys: Option<SharedString>,
     button: Button,
 ) -> AnyElement {
+    let tip = tip.into();
     div()
         .id(SharedString::from(format!("{id}-tip")))
-        .tooltip(move |window, cx| theme::tooltip_keys(tip, keys.clone(), window, cx))
+        .tooltip(move |window, cx| theme::tooltip_keys(tip.clone(), keys.clone(), window, cx))
         .child(button)
         .into_any_element()
 }
@@ -2561,12 +2564,14 @@ impl ResultsPane {
         };
         let whole = m.whole_export(stmt).is_some();
         let store = store.snapshot();
+        let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
                 .background_spawn(
                     async move { export_rows(&store, &format, &path, escape_formulas) },
                 )
                 .await;
+            drop(held);
             let notice = match written {
                 Ok(w) => {
                     let done = Done {
@@ -3621,7 +3626,8 @@ impl ResultsPane {
     }
 
     /// The ghost `undo-edits` or (`redo`) `redo-edits` icon button with its keys in the
-    /// tooltip; disabled unless `enabled` (`strip_actions`, which waits for open editors).
+    /// tooltip; disabled unless `enabled` (`strip_actions`, which waits for open editors), when
+    /// the tooltip says which field a step waits for.
     fn history_button(
         &self,
         redo: bool,
@@ -3637,13 +3643,13 @@ impl ResultsPane {
         let (tip, keys) = strip_tip(id, cx).unwrap_or(("", None));
         let button = icon_button(id, icon, tip, enabled, cx)
             .when(narrow, |b| b.w(NARROW_BUTTON))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.any_editor_open(cx) {
-                    this.model
-                        .update(cx, |m, cx| if redo { m.redo(cx) } else { m.undo(cx) });
-                }
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.step_history(redo, window, cx);
             }));
-        keyed_tip(id, tip, keys, button)
+        match self.step_held(redo, cx) {
+            Some(held) => keyed_tip(id, held, None, button),
+            None => keyed_tip(id, tip, keys, button),
+        }
     }
 
     /// While a whole-result export runs: its row count so far, only an icon with it as tooltip
@@ -4951,17 +4957,12 @@ impl Render for ResultsPane {
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
                 this.save_edits(window, cx);
             }))
-            // An open cell or field editor's own Ctrl+Z undoes typing; a history step under it
-            // would change the value it edits, so both keys do nothing until it closes.
-            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
-                if !this.any_editor_open(cx) {
-                    this.model.update(cx, |m, cx| m.undo(cx));
-                }
+            // An open cell or field editor's own Ctrl+Z undoes its typing first.
+            .on_action(cx.listener(|this, _: &UndoEdit, window, cx| {
+                this.step_history(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
-                if !this.any_editor_open(cx) {
-                    this.model.update(cx, |m, cx| m.redo(cx));
-                }
+            .on_action(cx.listener(|this, _: &RedoEdit, window, cx| {
+                this.step_history(true, window, cx);
             }))
             // Drawn without a size, so it holds the focus but never takes it from a click.
             .child(

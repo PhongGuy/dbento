@@ -104,6 +104,8 @@ fn closing_an_edited_tab_asks_and_keep_keeps_it(cx: &mut TestAppContext) {
     set(cx, &o, 0, "SELECT 42");
     click(cx, &o, ("tab-close", 0usize));
     wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-dialog"));
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Close"));
     click(cx, &o, "discard-keep");
     assert_eq!(
         (count(cx, &o), sql_of(cx, &o, 0)),

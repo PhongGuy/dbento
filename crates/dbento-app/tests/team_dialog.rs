@@ -110,7 +110,7 @@ fn a_closing_window_forgets_the_team_password_and_the_dialog(cx: &mut TestAppCon
     let input = dialog.read_with(cx, |d, _| d.input(TeamField::Password).clone());
     cx.update_window(s.win, |_, w, cx| {
         assert_eq!(input.read(cx).value(), "Q9z-team");
-        s.shell.update(cx, |sh, cx| sh.request_close(w, cx));
+        s.shell.update(cx, |sh, cx| sh.close_unasked(w, cx));
         assert_eq!(input.read(cx).value(), "", "the password is emptied");
         assert!(s.shell.read(cx).team_dialog().is_none());
         w.render_frame(cx);
