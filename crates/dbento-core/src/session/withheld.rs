@@ -24,6 +24,14 @@ pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
     conn.login_fields().first().map(|field| field.key())
 }
 
+/// The SSH `login` as `conn` may show it to the person signing in: masked with a flagged field.
+pub(crate) fn login_shown<'a>(conn: &ConnectionConfig, login: &'a str) -> Cow<'a, str> {
+    match first_flagged(conn) {
+        Some(_) => Cow::Owned(shown_login(login)),
+        None => Cow::Borrowed(login),
+    }
+}
+
 impl ConnectError {
     /// This error as `conn` may show it: unchanged, or, with a flagged field, its kind and address
     /// with fixed words in place of its message. Every variant is built anew and each field named,

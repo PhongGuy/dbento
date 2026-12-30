@@ -119,6 +119,7 @@ mod libsql_exec;
 mod libsql_limits;
 mod libsql_read_only;
 mod login_in_field;
+mod login_sign_in;
 mod lost_write;
 mod merge_ask;
 mod mongo_catalog;

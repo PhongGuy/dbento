@@ -45,6 +45,7 @@ mod mssql;
 mod my_proxy;
 mod my_ways;
 mod mysql;
+mod planted_ssh;
 pub mod potluck;
 #[cfg(feature = "redis")]
 mod redis;
@@ -77,6 +78,7 @@ pub use mssql::*;
 pub use my_proxy::*;
 pub use my_ways::*;
 pub use mysql::*;
+pub use planted_ssh::PlantedSsh;
 #[cfg(feature = "s3")]
 pub use s3::*;
 #[cfg(unix)]

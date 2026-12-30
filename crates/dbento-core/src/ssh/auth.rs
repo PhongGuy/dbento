@@ -8,6 +8,7 @@ use super::{IdentityAgent, SshEnv};
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
+use crate::session::withheld::login_shown;
 use crate::workspace::{ConnectionConfig, SshAuth};
 use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
@@ -618,10 +619,12 @@ impl<'h, H: Handler> Tries<'h, H> {
         mode: KbdMode,
     ) -> Result<bool, ConnectError> {
         let who = login.login();
+        // The person is told where the question comes from, never what a flagged field holds.
+        let shown = login_shown(conn, &who);
         let own_budget = Budget::default();
         let round = Round {
             connection: conn.name(),
-            login: &who,
+            login: &shown,
             hop: login.hop,
             mode,
             stored: login.password,
