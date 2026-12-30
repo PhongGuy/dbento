@@ -1198,6 +1198,154 @@ mod named {
         }
         assert!(more.lines().count() <= 4, "{more}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_stopped_between_staging_and_commit_leaves_the_question() {
+        // Git is gone right after the staging, or something else holds the index from the commit on.
+        let gone = "case \" $* \" in *' update-index --add '*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; \
+                    exit 143;; esac\n[ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        let locked =
+            "case \" $* \" in *' commit '*) : > .git/index.lock;; esac\nexec \"$real\" \"$@\"";
+        for body in [gone, locked] {
+            let sb = Sandbox::new();
+            let w = trade(&sb, JOIN);
+            stays(&sb, &w, &[J]);
+            let yes = question(&sb, &w);
+            sync(&sb, &w, &sb.wrapped(body).share(yes)).unwrap_err();
+            let _ = fs::remove_file(w.join(".git/index.lock"));
+            // A no after that must hold, whether or not a sync came first.
+            assert!(keep(&sb, &w).is_some(), "nothing to say no to: {body}");
+            synced(&sb, &w);
+            assert_eq!(sent(&sb), 0, "{body}");
+            assert_eq!(told_kept(&sb, &w), [J]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_was_made_but_ended_badly_leaves_no_staged_delete() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        stays(&sb, &w, &[J]);
+        let yes = question(&sb, &w);
+        let body =
+            "case \" $* \" in *' commit '*) \"$real\" \"$@\"; exit 1;; esac\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(body).share(yes)).unwrap_err();
+        assert_eq!(staged(&sb, &w), "");
+        synced(&sb, &w);
+        assert_eq!(sent(&sb), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_commit_leaves_nothing_staged() {
+        use std::time::{Duration, Instant};
+
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        stays(&sb, &w, &[J]);
+        let yes = question(&sb, &w);
+        let at = sb.path().join("at-commit");
+        let body = format!(
+            "case \" $* \" in *' commit '*) : > '{}'; exec sleep 30;; esac\nexec \"$real\" \"$@\"",
+            at.display()
+        );
+        let flag = dbento_core::CancelFlag::new();
+        let opts = sb.wrapped(&body).cancel(flag.clone()).share(yes.clone());
+        std::thread::scope(|s| {
+            let run = s.spawn(|| sync(&sb, &w, &opts));
+            let end = Instant::now() + Duration::from_secs(20);
+            while !at.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.cancel();
+            run.join().unwrap().unwrap_err();
+        });
+        assert!(at.exists(), "the commit was reached");
+        assert_eq!(staged(&sb, &w), "");
+        assert_eq!(question(&sb, &w), yes);
+    }
+
+    #[test]
+    fn a_former_reader_in_a_linked_work_tree_is_asked_too() {
+        for own in [false, true] {
+            let sb = Sandbox::new();
+            let w = ruled(&sb, "*.tmp\n");
+            let line = if own { "queries/trade-journal/\n" } else { "" };
+            write(&w, EXCLUDE, &format!("{JOIN}{line}"));
+            sb.git(&w, &["checkout", "-q", "-b", "side"]);
+            sb.git(&w, &["worktree", "add", "-q", "../w2", "main"]);
+            let w2 = sb.path().join("w2");
+            write(&w2, J, "one\n");
+            if own {
+                stays(&sb, &w2, &[]);
+                assert_eq!(sent(&sb), 0);
+                continue;
+            }
+            stays(&sb, &w2, &[J]);
+            let yes = question(&sb, &w2);
+            share(&sb, &w2, yes).unwrap();
+            assert!(has(&sb, &[J]));
+        }
+    }
+
+    #[test]
+    fn one_staged_by_hand_goes_alone() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        write(&w, J2, "two\n");
+        stays(&sb, &w, &[J, J2]);
+        sb.git(&w, &["add", "-f", J]);
+        stays(&sb, &w, &[J2]);
+        assert!(has(&sb, &[J]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_between_staging_and_commit_leaves_the_question_about_any_file() {
+        let gone = "case \" $* \" in *' add --path'*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; \
+                    exit 143;; esac\n[ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        for no in [true, false] {
+            let sb = Sandbox::new();
+            let w = hidden(&sb);
+            write(&w, RULES, "*.tmp\n");
+            stays(&sb, &w, &[OWN]);
+            let yes = question(&sb, &w);
+            sync(&sb, &w, &sb.wrapped(gone).share(yes)).unwrap_err();
+            assert_eq!(staged(&sb, &w).trim(), OWN, "the set-up");
+            // One staged by hand has no such mark, whatever a rule said of it.
+            write(&w, "queries/private/by-hand.sql", "x\n");
+            sb.git(&w, &["add", "queries/private/by-hand.sql"]);
+            if no {
+                assert!(keep(&sb, &w).is_some());
+                stays(&sb, &w, &[]);
+            } else {
+                synced(&sb, &w);
+                assert_eq!(held(&sb, &w), [OWN]);
+            }
+            assert!(!has(&sb, &[OWN]));
+            assert!(has(&sb, &["queries/private/by-hand.sql"]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_became_a_link_is_the_one_that_is_told() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        stays(&sb, &w, &[J]);
+        let yes = question(&sb, &w);
+        let folder = w.join("queries/trade-journal");
+        fs::rename(&folder, sb.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(sb.path().join("elsewhere"), &folder).unwrap();
+        let refused = share(&sb, &w, yes).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("queries/trade-journal is a link"),
+            "{refused}"
+        );
+        assert_eq!(sent(&sb), 0);
+    }
 }
 
 #[cfg(unix)]

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::commit::{
-    WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, with_identity, with_paths,
+    WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
 use super::land::undo_landing;
 use super::left_out::{by_name, hidden, is_no_other, named_folder, our_name};
@@ -709,6 +709,10 @@ pub(crate) fn keep_here(
     let _lock = repo_lock(dir, opts)?;
     undo_landing(dir, opts)?;
     let mut book = Notebook::open(dir, opts)?;
+    // On another branch, or amid a merge, the index is not the one of a save.
+    if ensure_on_branch(binding, opts).is_ok() {
+        book.unstage_unsaved(dir, opts)?;
+    }
     book.look(dir, opts)?;
     book.landed(binding, opts)?;
     let unsent = book.note.unsent(binding, opts)?;
@@ -1138,21 +1142,52 @@ impl Notebook {
         Ok(())
     }
 
-    /// Writes down which private files the commit that comes next takes along: those of `new` that an
-    /// entry covers, and those the user `agreed` to. Before it, so that no stop leaves one untold.
+    /// Writes down that the user has said yes to `files`, which are staged next.
+    pub(super) fn agree(&mut self, files: &[Vec<u8>]) -> Result<(), SyncError> {
+        for path in files {
+            self.note.send(path, Sent::Yes);
+        }
+        self.save()
+    }
+
+    /// Writes down which other private files the commit that comes next takes along: those of `new`
+    /// that an entry covers. Before it, so that no stop leaves one untold.
     pub(super) fn sends<'a>(
         &mut self,
         new: impl Iterator<Item = &'a [u8]>,
-        agreed: &[Vec<u8>],
     ) -> Result<(), SyncError> {
         for path in new {
-            if self.note.answer(path).is_some() {
+            if self.note.answer(path).is_some() && !self.note.sent.contains_key(path) {
                 self.note.send(path, Sent::Alone);
             }
         }
-        for path in agreed {
-            self.note.send(path, Sent::Yes);
+        self.save()
+    }
+
+    /// Takes the files of a yes that came into no commit out of the index again, as a stopped save
+    /// leaves them there, and forgets the yes. One that was staged by hand stays. `HEAD` has to be the
+    /// bound branch.
+    pub(super) fn unstage_unsaved(
+        &mut self,
+        dir: &Path,
+        opts: &GitOptions,
+    ) -> Result<(), SyncError> {
+        let sent = self.note.sent.iter();
+        let yes =
+            sent.filter(|(path, how)| **how == Sent::Yes && !self.note.moved.contains_key(*path));
+        let mut left: Vec<Vec<u8>> = yes.map(|(path, _)| path.clone()).collect();
+        if left.is_empty() {
+            return Ok(());
         }
+        if let Some(head) = rev(dir, "HEAD", opts)? {
+            let saved = files_of(dir, &head, opts)?;
+            left.retain(|path| !saved.contains(path));
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        unstage(dir, left.iter().map(Vec::as_slice), opts)?;
+        self.note.sent.retain(|path, _| !left.contains(path));
         self.save()
     }
 

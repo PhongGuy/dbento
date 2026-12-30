@@ -59,9 +59,11 @@ pub(super) const ALWAYS_LOCAL: [&str; 14] = [
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
 /// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
-/// by hand stays staged. So do those that a rule hid before, unless the options carry the yes to them:
-/// the note tells which. A repository the team holds goes only when its checkout descends from the
-/// commit they have. After an error the new files are unstaged again, as far as git can.
+/// by hand stays staged. Those that a rule hid before, and saved queries that only the name of their
+/// folder keeps here, stay local too, unless the options carry the yes to them: the note tells which.
+/// `Unsaved` also tells that one of a yes was swapped meanwhile; the rest is in a commit then. A
+/// repository the team holds goes only when its checkout descends from the commit they have. After an
+/// error the new files are unstaged again, as far as git can, and the next save does it otherwise.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -80,6 +82,7 @@ pub fn commit_pending(
     if !held.is_empty() {
         undo_deletes(dir, opts)?;
     }
+    Notebook::open(dir, opts)?.unstage_unsaved(dir, opts)?;
     let rules = held.iter().map(|h| h.path.as_slice());
     let rules = rules.filter(|path| is_rules(path) && *path != GITIGNORE.as_bytes());
     let mut ruled: Vec<&[u8]> = rules.chain([GITIGNORE.as_bytes()]).collect();
@@ -132,13 +135,10 @@ pub fn commit_pending(
         }
     }
     if !unasked.is_empty() {
-        let paths = unasked
-            .iter()
-            .map(|p| String::from_utf8_lossy(p).into_owned());
-        return Err(SyncError::Unsaved {
-            paths: paths.collect(),
-        });
+        return Err(unsaved(&unasked));
     }
+    // Before any of them is staged, so that no stop leaves one there that nobody asks about.
+    book.agree(&yes)?;
     let settle = |book: &mut Notebook| {
         // The commit is made, and a note that lags behind it only asks more.
         let Ok(Some((made, rules))) = made_on(dir, head.as_deref(), opts) else {
@@ -155,7 +155,7 @@ pub fn commit_pending(
         }
     };
     if new.is_empty() && exact.is_empty() {
-        let saved = commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts)?;
+        let saved = commit_staged(binding, message, &held, &usable, &mut book, opts)?;
         if saved {
             settle(&mut book);
         }
@@ -168,39 +168,43 @@ pub fn commit_pending(
         }
         add_exactly(dir, &exact, opts)
     };
-    let saved = add()
-        .and_then(|()| commit_staged(binding, message, &held, &usable, (&mut book, &yes), opts));
+    let saved =
+        add().and_then(|()| commit_staged(binding, message, &held, &usable, &mut book, opts));
     // Left staged, a file the user ignores from now on would still go to the team. A cancel must not
     // stop this, and the first error is the one to tell.
     let steady = &GitOptions {
         cancel: None,
         ..opts.clone()
     };
-    if saved.is_err() && !new.is_empty() {
-        let _ = local(&with_paths(&["reset", "-q"], &list), dir, steady);
-    }
-    if !exact.is_empty() {
-        if let Ok(true) = saved {
-            match files_of(dir, "HEAD", steady) {
-                Ok(made) => exact.retain(|path| !made.contains(path)),
-                Err(_) => exact.clear(),
-            }
+    let undo = match saved {
+        Err(_) => [new, exact.clone()].concat(),
+        Ok(_) if exact.is_empty() => Vec::new(),
+        Ok(_) => {
+            let made = files_of(dir, "HEAD", steady).unwrap_or_default();
+            exact.retain(|path| !made.contains(path));
+            exact.clone()
         }
-        let _ = unstage(dir, &exact, steady);
+    };
+    if !undo.is_empty() && unstage(dir, undo.iter().map(Vec::as_slice), steady).is_ok() {
+        let _ = book.unstage_unsaved(dir, steady);
     }
     if let Ok(true) = saved {
         settle(&mut book);
     }
     // One that became something else after it was staged is in no commit, so the yes to it is not done.
     if saved.is_ok() && !exact.is_empty() {
-        let paths = exact
-            .iter()
-            .map(|p| String::from_utf8_lossy(p).into_owned());
-        return Err(SyncError::Unsaved {
-            paths: paths.collect(),
-        });
+        return Err(unsaved(&exact));
     }
     saved
+}
+
+fn unsaved(files: &[Vec<u8>]) -> SyncError {
+    let paths = files
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).into_owned());
+    SyncError::Unsaved {
+        paths: paths.collect(),
+    }
 }
 
 /// Stages exactly `files`, whatever the rules say, as `add` takes none that they hide. Refuses when
@@ -209,23 +213,21 @@ fn add_exactly(dir: &Path, files: &[Vec<u8>], opts: &GitOptions) -> Result<(), S
     refuse_swapped(dir, files.iter().map(Vec::as_slice))?;
     let there = files.iter().filter(|path| is_plain_file(dir, path));
     let there: Vec<&[u8]> = there.map(Vec::as_slice).collect();
-    feed_index(dir, "--add", &there, opts)
-}
-
-/// Takes exactly `files`, which the index did not hold before, out of it again.
-fn unstage(dir: &Path, files: &[Vec<u8>], opts: &GitOptions) -> Result<(), SyncError> {
-    let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
-    feed_index(dir, "--force-remove", &files, opts)
-}
-
-/// `update-index` with `how` for exactly `files`.
-fn feed_index(dir: &Path, how: &str, files: &[&[u8]], opts: &GitOptions) -> Result<(), SyncError> {
-    if files.is_empty() {
-        return Ok(());
+    if !there.is_empty() {
+        let args = ["update-index", "--add", "-z", "--stdin"];
+        run::git_fed(&args, dir, File::open(pathspec_file(there)?)?, opts)?;
     }
-    let list = pathspec_file(files.iter().copied())?;
-    let args = ["update-index", how, "-z", "--stdin"];
-    run::git_fed(&args, dir, File::open(&list)?, opts)?;
+    Ok(())
+}
+
+/// Puts `files` in the index back to what `HEAD` has, which may be nothing.
+pub(super) fn unstage<'a>(
+    dir: &Path,
+    files: impl IntoIterator<Item = &'a [u8]>,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    let list = pathspec_file(files)?;
+    local(&with_paths(&["reset", "-q"], &list), dir, opts)?;
     Ok(())
 }
 
@@ -376,7 +378,7 @@ fn commit_staged(
     message: &str,
     held: &[Held],
     roots: &[&str],
-    (book, yes): (&mut Notebook, &[Vec<u8>]),
+    book: &mut Notebook,
     opts: &GitOptions,
 ) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
@@ -400,7 +402,7 @@ fn commit_staged(
     // would turn the untouched ones into files.
     let old: HashSet<&[u8]> = held.iter().map(|h| h.path.as_slice()).collect();
     let new = named.iter().copied();
-    book.sends(new.filter(|path| !old.contains(path)), yes)?;
+    book.sends(new.filter(|path| !old.contains(path)))?;
     let list = pathspec_file(named)?;
     // Nobody is there to sign it.
     let commit = [
@@ -436,8 +438,7 @@ fn undo_deletes(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
         .filter(|path| is_committable(dir, path))
         .collect();
     if !there.is_empty() {
-        let list = pathspec_file(there)?;
-        local(&with_paths(&["reset", "-q"], &list), dir, opts)?;
+        unstage(dir, there, opts)?;
     }
     Ok(())
 }

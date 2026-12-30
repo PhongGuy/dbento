@@ -240,6 +240,13 @@ pub(super) fn refuse_swapped<'a>(
 ) -> Result<(), SyncError> {
     for path in paths {
         if !is_plain_file(dir, path) && spot(dir, path)? != Spot::Missing {
+            // It may be a folder above it that is something else.
+            let mut folders = folders_of(path).map(|(_, folder)| folder);
+            let is_dir = |at: &[u8]| {
+                let meta = on_disk(dir, at).symlink_metadata();
+                meta.is_ok_and(|meta| meta.is_dir())
+            };
+            let path = folders.find(|folder| !is_dir(folder)).unwrap_or(path);
             let there = on_disk(dir, path).symlink_metadata();
             return Err(linked_file(path, there.map_or(Found::Other, found)));
         }
