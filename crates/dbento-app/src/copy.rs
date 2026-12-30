@@ -68,9 +68,9 @@ pub struct CopyBlock {
     cols: Vec<usize>,
 }
 
-/// The block range `sel` covers: its shown rows (table rows below `inserted` are inserted rows
-/// and left out) over its visible data columns, mapped through `view`; whole rows take every
-/// visible column. None when no shown row or column is covered.
+/// The block range `sel` covers: its shown rows over its visible data columns, mapped through
+/// `view`; whole rows take every visible column. Table rows below `inserted` are inserted rows and
+/// left out, as are the rows `sel` excludes. None when no shown row or column is covered.
 pub fn range_block(
     store: &ResultStore,
     sel: &GridSelection,
@@ -82,9 +82,11 @@ pub fn range_block(
     let rows: Vec<u64> = sel
         .rows()
         .into_iter()
-        .filter_map(|r| r.checked_sub(inserted))
-        .map(|r| r as u64)
-        .filter(|&r| r < store.shown())
+        .filter_map(|r| Some((r, r.checked_sub(inserted)? as u64)))
+        .filter(|&(r, shown)| {
+            (store.loaded_row(shown)).is_some_and(|loaded| !sel.excludes(r, loaded))
+        })
+        .map(|(_, shown)| shown)
         .collect();
     let data = |ix: usize| match view {
         Some(view) => view.data_col(ix),

@@ -88,9 +88,11 @@ pub use crate::labels::group_digits;
 mod column_filter;
 mod edited_cell;
 mod filter_chip;
+mod follow;
 mod history_step;
 
 pub use filter_chip::filters_text;
+pub use follow::{Followed, row_pitch};
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
 pub fn format_rows(n: u64) -> String {

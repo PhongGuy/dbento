@@ -453,7 +453,7 @@ impl ResultStore {
 
     /// The loaded row each shown row reads; None while the loaded rows show as they came. A
     /// filter's order already follows the local sort.
-    fn shown_order(&self) -> Option<&Arc<Vec<u32>>> {
+    pub fn shown_order(&self) -> Option<&Arc<Vec<u32>>> {
         let sorted = self.local.as_ref().map(|local| &local.order);
         (self.passed.as_ref()).map_or(sorted, |passed| Some(&passed.order))
     }
