@@ -146,9 +146,9 @@ pub(crate) fn user(field: ImportField, user: &str) -> Result<(), SkipReason> {
     refuse(field, either(user, |u| u.contains(':') || is_login(u)))
 }
 
-/// Passes an SSH host for `field` unless it holds a `:` and is no IPv6 address.
+/// Passes an SSH host for `field` unless it holds a `:`, escaped or not, and is no IPv6 address.
 pub(crate) fn ssh_host(field: ImportField, host: &str) -> Result<(), SkipReason> {
-    refuse(field, host.contains(':') && !is_ipv6(host))
+    refuse(field, either(host, |h| h.contains(':')) && !is_ipv6(host))
 }
 
 /// Passes a jump host before it is joined to its user, where an `@` would move what stands in
@@ -249,5 +249,42 @@ pub(crate) fn label(name: &str, index: usize) -> Label<'_> {
             base: name,
             withheld,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The table the workspace's own rule is tested against, so the two can't drift apart.
+    const CASES: &str = include_str!("../../../dbento-workspace/tests/login_cases.tsv");
+
+    #[test]
+    fn the_import_refuses_every_flagged_case() {
+        let mut wrong = Vec::new();
+        for line in CASES.lines().skip(1) {
+            let columns: Vec<&str> = line.split('\t').collect();
+            let [kind, value, verdict, import, _] = columns[..] else {
+                panic!("five columns: {line}");
+            };
+            let judged = match kind {
+                "host" => host(value),
+                "ssh_host" => ssh_host(ImportField::SshHost, value),
+                "user" => user(ImportField::User, value),
+                "name" => text(ImportField::Database, value),
+                "path" => text(ImportField::Path, value).and(identity_file(value)),
+                // No importer reads these two.
+                "uri" | "key" => {
+                    assert_eq!(import, "-", "{line}");
+                    continue;
+                }
+                _ => panic!("unknown kind in {line}"),
+            };
+            assert!(verdict != "login" || import == "refused", "{line}");
+            if judged.is_err() != (import == "refused") {
+                wrong.push(line);
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

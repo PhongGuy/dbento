@@ -3039,6 +3039,12 @@ impl ConnectionConfig {
         }
     }
 
+    /// `path` as written, before it is resolved against the workspace.
+    #[doc(hidden)]
+    pub fn written_path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
     /// Where the secret comes from; SQLite connections have none.
     pub fn secret_source(&self) -> &SecretSource {
         &self.secret_source

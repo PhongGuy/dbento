@@ -1,0 +1,69 @@
+kind	text	verdict	import	note
+host	app:hunter2@db	login	refused	
+host	app@db	login	refused	
+host	hunter2@db	login	refused	
+host	u%3Ahunter2%40db	login	refused	
+host	app%40db	login	refused	
+host	db;Password=hunter2	login	refused	
+host	db;PWD=hunter2	login	refused	
+host	//u:hunter2@h	login	refused	
+host	postgres://u:hunter2@h/d	login	refused	
+host	@name	login	refused	
+host	db.example.com	clean	passes	
+host	db:5432	clean	refused	stricter: the import wants the port in its own field
+host	SRV\X	clean	refused	stricter: the import reads no instance names
+host	a.example,b.example	clean	refused	stricter: one host only
+host	/run/a@b	clean	refused	stricter: a socket path may not hold an @
+host	/var/run/postgresql	clean	passes	
+host	::1	clean	passes	
+host	[::1]	clean	passes	
+host	fe80::1%eth0	clean	passes	
+host	fe80::1%40	clean	refused	stricter: the zone is also an escaped @
+ssh_host	u:hunter2@bastion	login	refused	
+ssh_host	u%3Ahunter2%40bastion	login	refused	
+ssh_host	u:hunter2%40bastion	login	refused	
+ssh_host	me@bastion	clean	passes	
+ssh_host	ssh://me@bastion:22	clean	refused	stricter: the import wants a bare host
+ssh_host	ssh://u:hunter2@bastion:22	login	refused	
+ssh_host	bastion	clean	passes	
+ssh_host	bastion:22	clean	refused	stricter: the import wants the port in its own field
+ssh_host	fe80::1%40	clean	refused	stricter: the zone is also an escaped @
+user	app:hunter2	login	refused	
+user	app%3Ahunter2	login	refused	
+user	app%3ahunter2	login	refused	
+user	user@server	clean	passes	
+user	DOMAIN\u	clean	passes	
+user	100%	clean	passes	
+name	u:hunter2@h	login	refused	
+name	u%3Ahunter2%40h	login	refused	
+name	me@u:hunter2@h	login	refused	
+name	password=hunter2	login	refused	
+name	h;Pwd=hunter2	login	refused	
+name	x?password%3Dhunter2	login	refused	
+name	postgres://u:hunter2@h/d	login	refused	
+name	shop	clean	passes	
+name	a@b	clean	passes	
+name	a:b	clean	passes	
+name	C:\me@x\a.db	clean	passes	
+name	C:/me@x/a.db	clean	passes	
+name	/srv/a:b@c	clean	passes	
+path	postgres://u:hunter2@h/d	login	refused	
+path	postgres://u:hun/hunter2@h/d	login	refused	
+path	postgres%3A//u:hunter2@h	login	refused	
+path	postgres://h/d?user=u&password=hunter2	login	refused	
+path	//u:hunter2@h	login	refused	
+path	/w/postgres://u:hunter2@h/d	login	refused	
+path	a@b.db	clean	passes	
+path	C:\me@x\a.db	clean	passes	
+path	/srv/a:b@c.db	clean	passes	
+path	data/shop.db	clean	passes	
+path	~/.ssh/id_ed25519	clean	passes	
+uri	mongodb://app%3Ahunter2@h/d	login	-	
+uri	mongodb://app%3Ahunter2%40h/d	login	-	
+uri	mongodb://app@h:27017/d	clean	-	
+uri	mongodb://app%40corp@h:27017/d	clean	-	
+uri	mongodb://h:27017/d%40x?authSource=a%40b	clean	-	
+key	AKIAEXAMPLE:hunter2	login	-	
+key	asiaexample%3Ahunter2	login	-	
+key	AKIAEXAMPLE	clean	-	
+key	minio:admin	clean	-	

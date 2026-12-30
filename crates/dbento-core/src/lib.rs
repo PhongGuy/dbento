@@ -27,11 +27,11 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 mod workspace;
 pub use workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
-    ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
-    SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration, inherited_color,
-    is_env_secret_name, parse_duration, proxy_engine, read_text_file, valid_database_name,
-    write_text_atomic,
+    FormattedDuration, HiddenColumn, InitError, JumpSpec, LoginField, MAX_QUERY_FILE_BYTES,
+    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin,
+    SecretSource, SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration,
+    inherited_color, is_env_secret_name, parse_duration, proxy_engine, read_text_file,
+    valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]
