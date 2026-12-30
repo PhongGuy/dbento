@@ -18,14 +18,13 @@ use dbento_core::{
     ConnectionSpec, Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind,
     FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey,
     ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow, QueryFileError, QueryLanguage,
-    RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
+    RelationKind, RelationRef, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
     SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
     WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow, bind_ca,
     bind_key_from_disk, connect, display_key, file_session_dir, file_workspace, move_secret,
     plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
-    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
-    seen_workspace, sniff, suggested_file_name, team_carry_private, team_logout,
-    tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    resolve_key_passphrase, resolve_secret, secret_env_var, seen_text, sniff, suggested_file_name,
+    team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -106,8 +105,8 @@ use crate::query_tab::{
 };
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
-    adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
-    rename_keys, stays_line, still_renamed,
+    OldList, Probed, adopt_held, env_lines, env_notice, move_ask, not_moved_text, probe_all,
+    stays_line, still_renamed,
 };
 use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
 use crate::results::ResultLedger;
@@ -4436,7 +4435,6 @@ impl Shell {
         let session = dir.as_ref().and(self.saved.session(ws.dir()));
         let previous = session.and_then(|s| s.seen.clone());
         let ws = Arc::new(ws);
-        let opened = Arc::clone(&ws);
         let services = self.services.clone();
         let untrusted = self.file.is_some();
         let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, untrusted, window, cx));
@@ -4607,10 +4605,9 @@ impl Shell {
         // A rename made while this folder was not open moves its secrets now, unless
         // the window is closing or the list is the one last installed.
         if !self.closing
-            && let Some(p) = previous.filter(|p| Some(p) != self.seen.as_ref())
-            && let Some(old) = seen_workspace(&p, &opened)
+            && let Some(seen) = previous.filter(|p| Some(p) != self.seen.as_ref())
         {
-            self.carry_renamed_secrets(Arc::new(old), window, cx);
+            self.carry_renamed_secrets(OldList::Stored(seen), window, cx);
         }
     }
 
@@ -5374,98 +5371,77 @@ impl Shell {
         cx.notify();
     }
 
-    // After an outside edit replaced `old`, moves keychain secrets of renamed connections to
-    // their new names off the UI thread, one rename at a time in name order; a SameLogin
-    // rename asks first, and variables that cannot be renamed are listed once at the end.
-    fn carry_renamed_secrets(
-        &mut self,
-        old: Arc<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    // After dbento.toml changed from `old`, moves keychain secrets of renamed connections to
+    // their new names off the UI thread, one rename at a time in name order. What nothing proves
+    // is asked about first, and variables that cannot be renamed are listed once at the end.
+    fn carry_renamed_secrets(&mut self, old: OldList, window: &mut Window, cx: &mut Context<Self>) {
         let Some(new) = self.workspace.clone() else {
             return;
         };
-        let dir = new.dir().to_path_buf();
         let home = self.services.ssh.home().cloned();
         let store = Arc::clone(&self.services.store);
         let env = Arc::clone(&self.services.env);
         cx.spawn_in(window, async move |this, cx| {
-            // Resolving an SSH login reads ~/.ssh/config, so pairing the keys runs off the UI
-            // thread like the keychain's reads.
-            let probing = Arc::clone(&store);
+            let (probing, listed) = (Arc::clone(&store), Arc::clone(&new));
             let jobs = cx
                 .background_executor()
                 .spawn(async move {
-                    secret_renames(&old, &new)
-                        .into_iter()
-                        .map(|r| {
-                            // The password and AI pairs bind to their CA first; an unreadable
-                            // CA reports as a failed probe, so nothing moves.
-                            let keys = rename_keys(&old, &new, &r, home.as_ref());
-                            let (keys, held) = match bind_rename_keys(keys.clone()) {
-                                Ok(bound) => {
-                                    let held = probe(&*probing, &bound);
-                                    (bound, held)
-                                }
-                                Err(e) => (keys, Err(e)),
-                            };
-                            let asked = new.declared(&r.to).cloned();
-                            (r, keys, asked, held)
-                        })
-                        .collect::<Vec<_>>()
+                    let renames = old.renames(&listed, home.as_ref());
+                    probe_all(&*probing, renames)
                 })
                 .await;
-            if jobs.is_empty() {
-                return;
-            }
             let mut lines = Vec::new();
-            for (r, keys, asked, held) in jobs {
+            for Probed { rename, keys, held } in jobs {
                 let held = match held {
                     Ok(held) => held,
                     Err(e) => {
-                        let detail = not_moved_text(&e, &r.to, None);
+                        let detail = not_moved_text(&e, &rename.to, None);
                         let _ = cx.update(|w, cx| show_error("Password not moved", detail, w, cx));
                         continue;
                     }
                 };
-                lines.extend(env_lines(&r, held, &env));
-                // Said before the movable check, so a rename that moves nothing still says it.
-                if let Some(line) = stays_line(&r, &keys, held) {
+                lines.extend(env_lines(&rename, held.found, &env));
+                // Said before any move, so a rename that moves nothing still says it.
+                if let Some(line) = stays_line(&rename, &keys, held.found) {
                     let _ = cx.update(|w, cx| show_error("SSH password not moved", line, w, cx));
                 }
-                if !held.movable() {
-                    continue;
-                }
-                if r.matched != RenameMatch::Exact {
-                    let Ok(reply) = this.update_in(cx, |_, w, cx| ask(move_ask(&r, held), w, cx))
-                    else {
-                        return;
-                    };
-                    if reply.recv().await != Ok(1) {
+                for (slots, asks) in [(held.silent, false), (held.ask, true)] {
+                    if !slots.movable() {
                         continue;
                     }
-                }
-                // The file may have changed while this or an earlier question was open.
-                let Ok(still) = this.update(cx, |s, _| {
-                    s.workspace
-                        .as_deref()
-                        .zip(asked.as_ref())
-                        .is_some_and(|(now, a)| still_renamed(now, &dir, &r, a))
-                }) else {
-                    return;
-                };
-                if !still {
-                    continue;
-                }
-                let store = Arc::clone(&store);
-                let moved = cx
-                    .background_executor()
-                    .spawn(async move { adopt_held(&*store, &keys, held) })
-                    .await;
-                if let Err(e) = moved {
-                    let detail = not_moved_text(&e, &r.to, Some(held));
-                    let _ = cx.update(|w, cx| show_error("Password not moved", detail, w, cx));
+                    if asks {
+                        let Ok(reply) =
+                            this.update_in(cx, |_, w, cx| ask(move_ask(&rename, slots), w, cx))
+                        else {
+                            return;
+                        };
+                        if reply.recv().await != Ok(1) {
+                            continue;
+                        }
+                    }
+                    // The file may have changed while this or an earlier question was open.
+                    let Ok(still) = this.update(cx, |s, _| {
+                        s.workspace
+                            .as_deref()
+                            .zip(new.declared(&rename.to))
+                            .is_some_and(|(now, asked)| {
+                                still_renamed(now, new.dir(), &rename, asked)
+                            })
+                    }) else {
+                        return;
+                    };
+                    if !still {
+                        continue;
+                    }
+                    let (store, keys) = (Arc::clone(&store), keys.clone());
+                    let moved = cx
+                        .background_executor()
+                        .spawn(async move { adopt_held(&*store, &keys, slots) })
+                        .await;
+                    if let Err(e) = moved {
+                        let detail = not_moved_text(&e, &rename.to, Some(slots));
+                        let _ = cx.update(|w, cx| show_error("Password not moved", detail, w, cx));
+                    }
                 }
             }
             if !lines.is_empty() {
@@ -5508,7 +5484,8 @@ impl Shell {
                     Ok(ws) => {
                         self.toml_problem = None;
                         self.install_workspace(ws, window, cx);
-                        self.carry_renamed_secrets(Arc::clone(&current), window, cx);
+                        let old = OldList::Installed(Arc::clone(&current));
+                        self.carry_renamed_secrets(old, window, cx);
                         None
                     }
                     Err(e) => Some(open_problem(e)),
