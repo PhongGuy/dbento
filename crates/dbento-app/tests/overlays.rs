@@ -11,6 +11,7 @@ use gpui_kit::{
     AppContext as _, InputEvent as _, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     TestAppContext,
 };
+use std::time::Duration;
 
 #[gpui_kit::test]
 fn two_corrupt_startup_files_share_one_readable_toast(cx: &mut TestAppContext) {
@@ -35,6 +36,22 @@ fn two_corrupt_startup_files_share_one_readable_toast(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(toasts, 1, "one toast, not a stack whose lower card hides");
+}
+
+#[gpui_kit::test]
+fn opening_a_dialog_hides_the_showing_tooltip(cx: &mut TestAppContext) {
+    let o = support::opened(cx, "", "", 0);
+    support::hover(cx, o.win, "query-save");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    assert!(
+        present(cx, o.win, "tooltip"),
+        "the hovered button shows its tooltip"
+    );
+    cx.update_window(o.win, |_, w, cx| {
+        w.open_dialog(cx, |d, _, _| d.title("Modal"))
+    })
+    .unwrap();
+    assert!(!present(cx, o.win, "tooltip"), "the dialog hides it");
 }
 
 #[gpui_kit::test]
