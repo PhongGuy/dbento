@@ -5,12 +5,16 @@ use std::path::PathBuf;
 use async_channel::Sender;
 
 use crate::at_stake::{act, asked, closed};
-use crate::support::{Opened, click_id, fixture, label_of, opened, present, wait_real};
+use crate::snippet_store::write_snippet;
+use crate::support::{
+    Opened, click_id, files_changed, fixture, label_of, opened, present, rewrite, wait_real,
+};
 use crate::value_panel::{browsing_v, press, select};
 use dbento_app::app::AppPaths;
 use dbento_app::drafts::Drafts;
 use dbento_app::open_work::{self, Hold, ImportStage, Work};
 use dbento_app::shell::{QUIT_CAP, TXN_END_CAP};
+use dbento_core::Engine;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 
@@ -235,6 +239,27 @@ fn a_switch_that_came_while_closing_opens_after_keep_open(cx: &mut TestAppContex
         .shell
         .read_with(cx, |s, _| s.workspace().unwrap().dir().to_path_buf());
     assert_eq!(open, other.ws.dir());
+}
+
+#[gpui_kit::test]
+fn files_changed_under_the_late_question_are_read_after_keep_open(cx: &mut TestAppContext) {
+    let o = typed_late(cx, false);
+    let more = "[connections.aaa]\nengine = \"sqlite\"\npath = \"data/app.db\"\n";
+    rewrite(&o.fx, "", more);
+    write_snippet(o.fx.dir.path(), "zap.sql", "SELECT 1");
+    files_changed(cx, &o);
+    let known = |cx: &mut TestAppContext| {
+        o.shell.read_with(cx, |s, cx| {
+            let set = s.snippet_store().read(cx).set();
+            (
+                s.workspace().unwrap().connection("aaa").is_some(),
+                !set.offers(Engine::Sqlite, "zap", true).is_empty(),
+            )
+        })
+    };
+    assert_eq!(known(cx), (false, false), "nothing is read while it closes");
+    click_id(cx, o.win, "discard-keep");
+    wait_real(cx, "both files", |cx| known(cx) == (true, true));
 }
 
 #[gpui_kit::test]

@@ -140,7 +140,7 @@ impl Shell {
     }
 
     /// Takes the window back from a close whose sessions may have ended: each tab is as Disconnect
-    /// leaves it, and the explorer and the team sync start anew.
+    /// leaves it, the explorer and the team sync start anew, and the workspace files are reread.
     pub(super) fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closing = false;
         // The wait still under way belongs to a close that is off, so it removes nothing.
@@ -157,6 +157,8 @@ impl Shell {
             && let Some(ws) = self.workspace.clone()
         {
             self.start_team(ws.dir(), window, cx);
+            // Changes to the files went unheard while the window closed.
+            self.reread_workspace_files(window, cx);
         }
         self.sync_links(cx);
         cx.notify();
