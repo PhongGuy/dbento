@@ -13,16 +13,14 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
     ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, TestSupportExt, UniformListScrollHandle, Window, div, px, uniform_list,
+    Task, TestSupportExt, UniformListScrollHandle, Window, div, uniform_list,
 };
 
 use crate::keymap::{SaveQuery, all_keys_for, plus_keys};
 use crate::row_color::{Tag, tag_dot};
 use crate::scroll::scroll_list;
+use crate::settings::active_metrics;
 use crate::{theme, ui};
-
-// Groups and files share one height, as dense as the explorer's rows.
-const ROW_HEIGHT: f32 = 24.;
 
 /// One line of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,12 +197,14 @@ impl QueriesPanel {
 
     fn render_lines(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (dim, hover) = (theme::dim(cx), cx.theme().list_hover);
+        // Groups and files share one height, the explorer's, which follows the density setting.
+        let height = active_metrics(cx).tree_row;
         let end = range.end.min(self.lines.len());
         (range.start.min(end)..end)
             .map(|n| {
                 let row = div()
                     .w_full()
-                    .h(px(ROW_HEIGHT))
+                    .h(height)
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -212,16 +212,22 @@ impl QueriesPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_sm();
+                let cell = div()
+                    .id(("queries-text", n))
+                    .test_support()
+                    .min_w_0()
+                    .truncate();
                 match &self.lines[n] {
                     Line::Group { name, tag } => {
                         let name = name.as_deref().unwrap_or("No connection");
                         let name = SharedString::from(name.to_owned());
                         row.id(("queries-group", n))
+                            .role(Role::Group)
                             .aria_label(name.clone())
                             .test_support()
                             .text_color(dim)
                             .child(tag_dot("queries-dot", n, *tag))
-                            .child(div().min_w_0().truncate().child(name))
+                            .child(cell.child(name))
                             .into_any_element()
                     }
                     Line::Query { query, text } => {
@@ -229,15 +235,17 @@ impl QueriesPanel {
                         let path = SharedString::from(query.path().display().to_string());
                         let open = QueriesPanelEvent::Open(query.clone());
                         row.id(("queries-row", n))
+                            .role(Role::ListBoxOption)
                             .aria_label(text.clone())
                             .test_support()
-                            // Behind the group's mark, so files line up with its name.
-                            .pl(px(26.))
                             .cursor_pointer()
                             .hover(|s| s.bg(hover))
                             .tooltip(move |window, cx| theme::tooltip(path.clone(), window, cx))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
-                            .child(div().min_w_0().truncate().child(text))
+                            // The space of a group's mark, so files line up with its name.
+                            .child(tag_dot("queries-dot", n, Tag::None))
+                            // A long path loses its start, never the file's name.
+                            .child(cell.text_ellipsis_start().child(text))
                             .into_any_element()
                     }
                 }
@@ -298,7 +306,11 @@ impl QueriesPanel {
                 )
                 .flex_1()
                 .min_h_0();
-                return Some(scroll_list(list, &self.scroll).into_any_element());
+                let list = scroll_list(list, &self.scroll)
+                    .role(Role::ListBox)
+                    .aria_label("Saved queries")
+                    .test_support();
+                return Some(list.into_any_element());
             }
         };
         let empty = message("queries-empty", why)

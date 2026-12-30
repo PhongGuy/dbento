@@ -3,10 +3,11 @@ use crate::support::{self, click_id, hover, label_of, present};
 use dbento_app::keymap;
 use dbento_app::queries_panel::{Line, QueriesPanel, QueriesPanelEvent, lines};
 use dbento_app::row_color::Tag;
+use dbento_app::settings::{self, Density, Settings};
 use dbento_core::{Color, Workspace};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, px, size,
+    AnyWindowHandle, AppContext as _, Entity, Focusable as _, Role, TestAppContext, px, size,
 };
 use std::cell::RefCell;
 use std::path::Path;
@@ -314,5 +315,69 @@ fn the_empty_text_names_the_save_key_as_bound_now(cx: &mut TestAppContext) {
         std::fs::write(&file, format!(r#"{{"query.save": {keys}}}"#)).unwrap();
         cx.update(|cx| keymap::install_user(Some(file.clone()), cx));
         assert_eq!(label_of(cx, p.win, "queries-empty").as_deref(), Some(says));
+    }
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_finds_the_list_its_groups_and_files(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql"]);
+    cx.update_window(p.win, |_, w, cx| {
+        w.render_frame(cx);
+        let list = w.find_all_by_role(Role::ListBox);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].label(), Some("Saved queries"));
+        assert_eq!(w.find(("queries-group", 0usize)).role(), Some(Role::Group));
+        assert_eq!(
+            w.find(("queries-row", 1usize)).role(),
+            Some(Role::ListBoxOption)
+        );
+    })
+    .unwrap();
+}
+
+// Draws the panel at `density` and an interface font of `font` px, then looks at it.
+fn at(
+    cx: &mut TestAppContext,
+    p: &Panel,
+    density: Density,
+    font: u8,
+    look: impl FnOnce(&mut gpui_kit::Window),
+) {
+    let mut s = Settings::default();
+    s.density = density;
+    s.ui_font.size = font;
+    cx.update(|cx| settings::apply(&s, cx));
+    cx.run_until_parked();
+    cx.update_window(p.win, |_, w, cx| {
+        w.render_frame(cx);
+        look(w)
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn rows_are_as_high_as_the_explorers(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql"]);
+    for (density, font, height) in [
+        (Density::Default, 12, 26.),
+        (Density::Compact, 12, 22.),
+        (Density::Compact, 16, 24.),
+    ] {
+        at(cx, &p, density, font, |w| {
+            for id in [("queries-group", 0usize), ("queries-row", 1usize)] {
+                assert_eq!(w.find(id).bounds().size.height, px(height), "{id:?}");
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn files_line_up_with_their_groups_name_at_every_font_size(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql"]);
+    for font in [12, 16] {
+        at(cx, &p, Density::Default, font, |w| {
+            let left = |n: usize| w.find(("queries-text", n)).bounds().left();
+            assert_eq!(left(1), left(0), "at {font} px");
+        });
     }
 }
