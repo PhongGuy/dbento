@@ -442,6 +442,7 @@ impl TabModel {
         self.browse = Some(state);
         typed.retain(|column, text| text != self.applied_text(column));
         self.drafts = typed;
+        self.apply_held(cx);
         true
     }
 

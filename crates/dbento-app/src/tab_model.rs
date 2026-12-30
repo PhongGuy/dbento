@@ -867,6 +867,8 @@ pub struct TabModel {
     stream_lifetime: Option<Duration>,
     /// The grid's vertical offset at the last automatic Fetch or continuation; 0.0 is the top.
     last_auto_y: f32,
+    /// A Pull too waits for the grid to scroll off `last_auto_y`.
+    pull_held: bool,
     /// A Fetch or continuation failed or was stopped, so nothing loads by itself until the
     /// user asks for more or runs again.
     auto_blocked: bool,
@@ -1145,6 +1147,7 @@ impl TabModel {
             load_on_scroll: true,
             stream_lifetime: Some(runner::DEFAULT_STREAM_LIFE),
             last_auto_y: 0.0,
+            pull_held: false,
             auto_blocked: false,
             auto_load_rows: AUTO_LOAD_ROWS,
             ledger: ResultLedger::new(),
@@ -1358,6 +1361,7 @@ impl TabModel {
         self.resting = None;
         self.append = None;
         self.last_auto_y = 0.0;
+        self.pull_held = false;
         self.auto_blocked = false;
         self.ticking = None;
         self.executing = None;
@@ -1916,6 +1920,7 @@ impl TabModel {
         self.fresh_runs += 1;
         self.fresh_keeps = false;
         self.results.clear();
+        self.resting = None;
         self.started.clear();
         self.cap = None;
         self.notice = None;
@@ -1929,6 +1934,7 @@ impl TabModel {
         self.first_rows = None;
         self.waited = None;
         self.last_auto_y = 0.0;
+        self.pull_held = false;
         self.auto_blocked = false;
         self.edit_history.clear();
         // No field is left to show them, and the next Enter would apply them unseen.
@@ -3354,6 +3360,7 @@ impl TabModel {
         self.announce_fresh = false;
         self.count_next = None;
         self.keep_next = false;
+        self.apply_held(cx);
         if browsed {
             cx.emit(BrowseEvent::Cleared);
         }
@@ -4858,6 +4865,12 @@ impl TabModel {
     /// edits, which keep their table. On failure a tab with filters holds them unrun with the
     /// reason, and one without emits `BrowseEvent::Unavailable`. The pump calls it after events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
+        self.land_browse(cx);
+        self.apply_held(cx);
+    }
+
+    // `flush_browse` without the column filter that waited for the table.
+    fn land_browse(&mut self, cx: &mut Context<Self>) {
         let Some((rel, landed)) = self.target_landed.take() else {
             return;
         };
@@ -5085,6 +5098,14 @@ impl TabModel {
     /// a kept offset loads nothing until the grid scrolls off it.
     pub fn set_auto_y(&mut self, y: f32) {
         self.last_auto_y = y;
+        self.pull_held = false;
+    }
+
+    /// `set_auto_y` for the same rows shown anew, as when a column filter changes: a Pull waits for
+    /// the scroll as well.
+    pub fn hold_auto_load(&mut self, y: f32) {
+        self.last_auto_y = y;
+        self.pull_held = true;
     }
 
     /// Whether a run is in progress and not parked on its last result or at its row cap. A
@@ -5384,18 +5405,20 @@ impl TabModel {
 
     /// `scroll_load(ix)` as seen from the grid's vertical offset `y`. A Fetch or continuation
     /// waits for the grid to scroll off the offset the last one started at, so a re-render or a
-    /// park expiry alone never starts one; a Pull goes at any offset.
+    /// park expiry alone never starts one; a Pull goes at any offset unless `hold_auto_load`
+    /// holds it.
     pub fn scroll_load_at(&self, ix: usize, y: f32) -> Option<ScrollLoad> {
         let load = self.scroll_load(ix)?;
         let scrolled = (y - self.last_auto_y).abs() > 0.5;
-        (load == ScrollLoad::Pull || scrolled).then_some(load)
+        let free = load == ScrollLoad::Pull && !self.pull_held;
+        (free || scrolled).then_some(load)
     }
 
     /// Starts what `scroll_load_at(ix, y)` names, remembering `y` for a Fetch or continuation.
     pub fn load_on_scroll_at(&mut self, ix: usize, y: f32, cx: &mut Context<Self>) -> bool {
         match self.scroll_load_at(ix, y) {
             None => return false,
-            Some(ScrollLoad::Pull) => {}
+            Some(ScrollLoad::Pull) => self.pull_held = false,
             Some(_) => self.last_auto_y = y,
         }
         self.load_on_scroll(ix, cx)

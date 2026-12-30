@@ -154,6 +154,31 @@ fn the_inspector_reads_the_row_shown_there_now(cx: &mut TestAppContext) {
     );
 }
 
+/// Lets the grid draw a while, then says how many rows are loaded.
+fn settled(cx: &mut TestAppContext, o: &Opened) -> u64 {
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"), "the grid is drawn");
+    }
+    let m = o.model(cx);
+    m.read_with(cx, |m, _| m.results()[0].store.rows())
+}
+
+/// Filters the `loaded` rows, scrolls to the end, clears the filter, then scrolls again.
+fn clear_at_the_end(cx: &mut TestAppContext, o: &Opened, loaded: u64) {
+    let m = o.model(cx);
+    let last = loaded as usize - 5;
+    narrow(cx, &m, 0, 0, &format!("<={last}"));
+    m.update(cx, |m, _| m.set_load_on_scroll(true));
+    grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(last - 1, cx));
+    assert_eq!(settled(cx, o), loaded, "the pause holds at the end");
+    assert_ne!(grid_offset(cx, o), 0.0, "the grid scrolled");
+    m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
+    assert_eq!(settled(cx, o), loaded, "clearing is no scroll");
+    grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(loaded as usize - 1, cx));
+    wait_real(cx, "the rows a scroll loads", |cx| settled(cx, o) > loaded);
+}
+
 #[gpui_kit::test]
 fn clearing_a_filter_at_the_end_of_the_grid_loads_nothing(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
@@ -163,17 +188,20 @@ fn clearing_a_filter_at_the_end_of_the_grid_loads_nothing(cx: &mut TestAppContex
     wait_real(cx, "the park at the cap", |cx| {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
-    narrow(cx, &m, 0, 0, "<=95");
-    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(94, cx));
-    let settle = |cx: &mut TestAppContext| {
-        for _ in 0..5 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            assert!(present(cx, o.win, "result-grid"));
-        }
-        m.read_with(cx, |m, _| m.results()[0].store.rows())
-    };
-    assert_eq!(settle(cx), 100, "the pause holds at the end");
-    assert_ne!(grid_offset(cx, &o), 0.0, "the grid scrolled");
-    m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
-    assert_eq!(settle(cx), 100, "clearing is no scroll");
+    clear_at_the_end(cx, &o, 100);
+}
+
+#[gpui_kit::test]
+fn clearing_a_filter_over_the_first_rows_loads_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    // The grid would pull past the first rows before a filter could hold it.
+    m.update(cx, |m, _| {
+        m.set_max_rows(Some(10_000));
+        m.set_load_on_scroll(false);
+    });
+    o.run(cx, MANY);
+    wait_real(cx, "the pause", |cx| m.read_with(cx, |m, _| m.has_more()));
+    let loaded = m.read_with(cx, |m, _| m.results()[0].store.rows());
+    clear_at_the_end(cx, &o, loaded);
 }

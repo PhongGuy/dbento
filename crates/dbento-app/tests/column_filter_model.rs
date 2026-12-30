@@ -3,10 +3,10 @@ use crate::support;
 use crate::support::loaded_filter::{QUERY, T, firsts, narrow, queried, rest};
 use crate::support::{MANY, fixture, opened, ready, spec, wait_real};
 use dbento_app::results_pane::{auto_pause_compact, auto_pause_short, auto_pause_text};
-use dbento_app::runner::{Event, StatementEnd};
+use dbento_app::runner::{Event, RunnerTuning, StatementEnd};
 use dbento_app::tab_model::{AutoPause, CapView, FILTER_DEBOUNCE, ScrollLoad, TabModel};
 use dbento_core::{Engine, ExplainMode, RelationRef, explain_request};
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AppContext as _, Context, Entity, TestAppContext};
 use std::time::Duration;
 
 const BROWSE: &str = "SELECT *\nFROM main.t\nORDER BY id ASC";
@@ -266,6 +266,172 @@ fn a_filtered_result_loads_nothing_by_itself(cx: &mut TestAppContext) {
         m.read_with(cx, |m, _| m.auto_load_paused(0)),
         Some(AutoPause::LocalSort)
     );
+}
+
+#[gpui_kit::test]
+fn a_text_held_for_a_table_applies_once_the_table_is_dropped(cx: &mut TestAppContext) {
+    type Drops = fn(&mut TabModel, &mut Context<TabModel>);
+    let stopped: Drops = |m, cx| {
+        m.cancel();
+        m.flush_browse(cx);
+    };
+    for (how, drops) in [
+        ("stopped", stopped),
+        ("cleared", |m, cx| m.clear_browse(cx)),
+    ] {
+        let o = queried(cx);
+        let m = o.model(cx);
+        m.update(cx, |m, cx| {
+            assert!(m.type_loaded(0, 1, "ann", cx));
+            m.load_target(RelationRef::new("main", "t"), cx);
+            m.apply_loaded(0, cx);
+            let store = &m.results()[0].store;
+            assert!(!store.holds_filter(), "{how}: other rows are on their way");
+            assert_eq!(store.column_field(1).unwrap().text(), "ann", "{how}");
+            drops(m, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(firsts(cx, &m, 0), ["1", "3"], "{how}: the rows follow");
+    }
+}
+
+#[gpui_kit::test]
+fn a_text_cleared_while_a_table_is_on_its_way_stays_cleared(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.type_loaded(0, 1, "ann", cx));
+        m.load_target(RelationRef::new("main", "t"), cx);
+        m.apply_loaded(0, cx);
+        m.clear_loaded_filters(0, cx);
+        m.cancel();
+        m.flush_browse(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(firsts(cx, &m, 0), ["1", "2", "3"]);
+}
+
+#[gpui_kit::test]
+fn a_text_held_for_a_table_goes_with_the_rows_it_replaces(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    let run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert!(m.type_loaded(0, 1, "ann", cx));
+        m.load_target(RelationRef::new("main", "t"), cx);
+        m.apply_loaded(0, cx);
+    });
+    wait_real(cx, "the table's rows", |cx| {
+        m.read_with(cx, |m, _| m.run_id() != run && !m.running())
+    });
+    rest(cx);
+    assert_eq!(firsts(cx, &m, 0), ["1", "2", "3"]);
+    m.read_with(cx, |m, _| {
+        assert!(m.browse().is_some());
+        assert!(m.results()[0].store.column_field(1).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_tab_closed_during_a_scan_is_let_go(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = bare(cx, &fx, QUERY);
+    m.update(cx, |m, cx| {
+        assert!(m.type_loaded(0, 1, "ann", cx));
+        m.apply_loaded(0, cx);
+        drop(m.close(cx));
+    });
+    let weak = m.downgrade();
+    drop(m);
+    rest(cx);
+    assert!(weak.upgrade().is_none(), "the scan keeps no tab");
+}
+
+#[gpui_kit::test]
+fn a_result_closed_during_the_rest_or_a_scan_stays_empty(cx: &mut TestAppContext) {
+    for scanning in [false, true] {
+        let o = opened(cx, T, "", 0);
+        o.run(cx, "SELECT id, name FROM t; SELECT id, name FROM t");
+        o.idle(cx);
+        let m = o.model(cx);
+        m.update(cx, |m, cx| {
+            assert!(m.type_loaded(0, 1, "ann", cx));
+            if scanning {
+                m.apply_loaded(0, cx);
+            }
+            assert!(m.close_result(0, cx));
+        });
+        rest(cx);
+        m.read_with(cx, |m, _| {
+            let store = &m.results()[0].store;
+            assert!(store.released() && !store.holds_filter(), "{scanning}");
+            assert_eq!(store.shown(), 0, "{scanning}");
+        });
+        assert_eq!(firsts(cx, &m, 1), ["1", "2", "3"], "{scanning}");
+    }
+}
+
+#[gpui_kit::test]
+fn rows_that_pour_in_during_a_scan_are_scanned_too(cx: &mut TestAppContext) {
+    let (_, batches) = support::batches(MANY);
+    support::init(cx);
+    support::init_tokio(cx);
+    let fx = fixture("", "");
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), RunnerTuning::default()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.run(MANY.into(), cx)
+    });
+    wait_real(cx, "the pause", |cx| m.read_with(cx, |m, _| m.has_more()));
+    let loaded = m.update(cx, |m, cx| {
+        assert!(m.type_loaded(0, 0, "=5", cx));
+        m.apply_loaded(0, cx);
+        // More than a landing tests on the main thread, before the scan gets a turn.
+        for batch in std::iter::repeat_n(&batches, 5).flatten() {
+            m.apply(Event::Batch {
+                run_id: m.run_id(),
+                stmt: 0,
+                batch: batch.clone(),
+            });
+        }
+        m.results()[0].store.rows()
+    });
+    assert!(loaded > 25_000);
+    cx.run_until_parked();
+    assert_eq!(firsts(cx, &m, 0), ["5"; 6]);
+}
+
+#[gpui_kit::test]
+fn rows_asked_for_under_a_filter_are_filtered(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    let fx = fixture("", "");
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), RunnerTuning::default()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.run(MANY.into(), cx)
+    });
+    let counts = |cx: &mut TestAppContext| {
+        m.read_with(cx, |m, _| {
+            let store = &m.results()[0].store;
+            (store.rows(), store.shown())
+        })
+    };
+    wait_real(cx, "the pause", |cx| m.read_with(cx, |m, _| m.has_more()));
+    let (first, _) = counts(cx);
+    narrow(cx, &m, 0, 0, ">4990");
+    assert_eq!(counts(cx), (first, 0));
+    m.update(cx, |m, _| m.pull());
+    wait_real(cx, "the next batch", |cx| {
+        m.read_with(cx, |m, _| m.has_more())
+    });
+    let (rows, shown) = counts(cx);
+    assert!(rows > first && rows < 5_000 && shown == 0, "{rows} {shown}");
+    m.update(cx, |m, _| m.fetch_all());
+    wait_real(cx, "every row", |cx| {
+        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
+    });
+    assert_eq!(counts(cx), (5_000, 10));
 }
 
 #[test]

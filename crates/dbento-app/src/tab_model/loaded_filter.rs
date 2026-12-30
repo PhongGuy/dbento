@@ -11,9 +11,12 @@ use crate::results::FilterScan;
 /// How long typing rests before it filters the loaded rows.
 pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// Typed text of one result that waits for its rest to end; dropping it calls that off.
+/// Typed text of one result that waits for its rest to end, and then for a table on its way;
+/// dropping it calls that off.
 pub(super) struct Resting {
     stmt: usize,
+    /// The rest is over and only the table holds the text back.
+    over: bool,
     _timer: Task<()>,
 }
 
@@ -24,9 +27,13 @@ impl TabModel {
         self.open_result(stmt).is_some_and(|r| {
             r.plan.is_none() && !r.store.released() && !r.store.columns().is_empty()
         }) && self.message_view.is_none()
-            && self.unstarted.is_none()
-            && self.target_on_its_way().is_none()
+            && !self.awaits_other_rows()
             && (stmt != 0 || !self.browse_result() && self.edits.is_empty())
+    }
+
+    // Whether a table asked for, or its run, is about to replace the rows.
+    fn awaits_other_rows(&self) -> bool {
+        self.unstarted.is_some() || self.target_on_its_way().is_some()
     }
 
     /// Holds `text` for data column `col` of result `stmt` and (re)starts the rest. False, with
@@ -59,16 +66,24 @@ impl TabModel {
         });
         self.resting = Some(Resting {
             stmt,
+            over: false,
             _timer: timer,
         });
         cx.notify();
         true
     }
 
-    /// Filters by what is typed now rather than after the rest.
+    /// Filters by what is typed now rather than after the rest; while a table is on its way, once
+    /// that is dropped.
     pub fn apply_loaded(&mut self, stmt: usize, cx: &mut Context<Self>) {
+        if self.awaits_other_rows() {
+            if let Some(resting) = self.resting.as_mut().filter(|r| r.stmt == stmt) {
+                resting.over = true;
+            }
+            return;
+        }
         self.end_rest(stmt);
-        // Edits or a table may have come during the rest.
+        // Edits may have come during the rest.
         if !self.takes_loaded(stmt) {
             return;
         }
@@ -84,6 +99,13 @@ impl TabModel {
         if let Some(result) = self.results.get_mut(stmt) {
             result.store.clear_column_filters();
             cx.notify();
+        }
+    }
+
+    // Applies the text that outlasted its rest, unless a table is still on its way.
+    pub(super) fn apply_held(&mut self, cx: &mut Context<Self>) {
+        if let Some(stmt) = self.resting.as_ref().filter(|r| r.over).map(|r| r.stmt) {
+            self.apply_loaded(stmt, cx);
         }
     }
 

@@ -3178,7 +3178,7 @@ impl ResultsPane {
                 t.clear_selection(cx);
             });
             let y = f32::from(self.scroll_handle.offset().y);
-            self.model.update(cx, |m, _| m.set_auto_y(y));
+            self.model.update(cx, |m, _| m.hold_auto_load(y));
         }
         // The record view follows the displayed result and stays on one of its rows.
         if self.view == ResultView::Record {
