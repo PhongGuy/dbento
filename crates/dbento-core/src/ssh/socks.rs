@@ -17,7 +17,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::Dialer;
 use super::stream::{self, DialError};
-use crate::ConnectError;
+use crate::session::{ConnectCause, ConnectError, io_cause};
 
 /// How long a client has to finish its handshake once it holds a slot.
 pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
@@ -40,6 +40,7 @@ pub(crate) struct SocksEndpoint {
 /// typed error when the dialler gave one.
 struct Refused {
     why: String,
+    cause: ConnectCause,
     route: Option<ConnectError>,
 }
 
@@ -104,6 +105,11 @@ impl SocksEndpoint {
     /// Why the most recent CONNECT could not reach its target, if one could not.
     pub(crate) fn last_refusal(&self) -> Option<String> {
         self.refused(|r| Some(r.why.clone()))
+    }
+
+    /// The cause of the most recent refused CONNECT.
+    pub(crate) fn last_cause(&self) -> Option<ConnectCause> {
+        self.refused(|r| Some(r.cause))
     }
 
     /// The typed error of the most recent refused CONNECT, when its dialler gave one.
@@ -200,10 +206,12 @@ impl Serve {
                 let refused = match e {
                     DialError::Route(e) => Refused {
                         why: e.to_string(),
+                        cause: e.cause(),
                         route: Some(e),
                     },
                     DialError::Io(e) => Refused {
                         why: e.to_string(),
+                        cause: io_cause(&e),
                         route: None,
                     },
                 };

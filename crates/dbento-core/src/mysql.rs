@@ -43,7 +43,7 @@ use crate::session::withheld::{because, first_flagged};
 use crate::session::{
     CancelHandle, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
     ExtendError, Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo,
-    StreamItem, TlsSetting, TruncatedBy, refused,
+    StreamItem, TlsSetting, TruncatedBy, dial_cause,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
@@ -1530,12 +1530,15 @@ impl Driver for MysqlDriver {
         let (c, server, fence, fold_names, opened_on) =
             tokio::time::timeout(CONNECT_TIMEOUT, handshake)
                 .await
-                .map_err(|_| {
-                    ConnectError::open(format!(
+                .map_err(|_| ConnectError::Open {
+                    message: format!(
                         "{}: the server did not answer within {} s",
                         conn.display_target(),
                         CONNECT_TIMEOUT.as_secs()
-                    ))
+                    ),
+                    cause: ConnectCause::TimedOut {
+                        after: CONNECT_TIMEOUT,
+                    },
                 })??;
         let door = Arc::new(KillDoor {
             dial,
@@ -3513,9 +3516,9 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
         other @ (mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)
         | mysql_async::Error::Other(_)
-        | mysql_async::Error::Url(_)) => (format!("{target}: {other}"), ConnectCause::Other),
+        | mysql_async::Error::Url(_)) => (format!("{target}: {other}"), dial_cause(e)),
     };
-    if refused(e) {
+    if cause == ConnectCause::NothingListens {
         let address = format!(
             "{}:{}",
             conn.host().unwrap_or_default(),

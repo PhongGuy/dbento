@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::libsql::cursor::Cursor;
 use crate::postgres::rustls_config;
-use crate::session::refused;
+use crate::session::{ConnectCause, dial_cause};
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
 use crate::workspace::ConnectionConfig;
@@ -528,7 +528,7 @@ impl Client {
             .await
             .map_err(|e| match e {
                 DialError::Io(e) => HttpError::Io {
-                    refused: refused(&e),
+                    refused: dial_cause(&e) == ConnectCause::NothingListens,
                     message: e.to_string(),
                 },
                 DialError::Route(e) => HttpError::Io {
@@ -604,7 +604,7 @@ fn hyper_error(e: &hyper::Error) -> HttpError {
         HttpError::Protocol(e.to_string())
     } else {
         HttpError::Io {
-            refused: refused(e),
+            refused: dial_cause(e) == ConnectCause::NothingListens,
             message: e.to_string(),
         }
     }

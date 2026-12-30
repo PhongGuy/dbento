@@ -20,8 +20,9 @@ use crate::objects::{
     finish,
 };
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Handed, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    CancelHandle, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
+    ExtendError, Flavor, Handed, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo,
+    StreamItem,
 };
 use crate::value::ColumnInfo;
 
@@ -253,12 +254,15 @@ impl Driver for SurrealDriver {
             logged.map(|logged| (rpc, logged))
         })
         .await
-        .map_err(|_| {
-            ConnectError::open(format!(
+        .map_err(|_| ConnectError::Open {
+            message: format!(
                 "{}: the server did not answer within {} s",
                 conn.display_target(),
                 CONNECT_TIMEOUT.as_secs()
-            ))
+            ),
+            cause: ConnectCause::TimedOut {
+                after: CONNECT_TIMEOUT,
+            },
         })?;
         let (rpc, logged) = opened?;
         let drain_bound = params.bounds.drain.unwrap_or(DRAIN_CAP);

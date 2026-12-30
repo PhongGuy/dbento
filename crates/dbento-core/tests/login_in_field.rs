@@ -160,14 +160,19 @@ async fn a_flagged_host_behind_ssh_is_not_refused() {
     assert_eq!(
         e.to_string(),
         format!(
-            "cannot reach the SSH server 127.0.0.1:{port}: could not connect. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
+            "cannot reach the SSH server 127.0.0.1:{port}: nothing accepts connections there. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
         )
     );
     let proxied = workspace(&format!(
         "{flagged}\nproxy = {{ type = \"http\", host = \"127.0.0.1\", port = {port} }}"
     ));
     let e = failed(open(&proxied, SessionOptions::default()).await);
-    assert!(matches!(e, ConnectError::ProxyConnect { .. }), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "cannot reach the database through the proxy 127.0.0.1:{port}: nothing accepts connections there. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
+        )
+    );
 }
 
 #[cfg(unix)]
@@ -227,13 +232,15 @@ async fn a_70_byte_user_cut_by_postgres_does_not_leak() {
 #[tokio::test]
 async fn a_refused_login_is_named_for_a_flagged_user() {
     let (pg, my) = tokio::join!(pg_db(), mysql_db());
+    // The user exists, as MySQL asks an unknown one for a sign-in method the driver may not have.
+    let user = my.login("app:hunter2").await;
     let servers = [
         ("postgres", pg.host(), pg.port(), pg.database()),
         ("mysql", my.host(), my.port(), my.database()),
     ];
     for (engine, host, port, database) in servers {
         let ws = workspace(&format!(
-            "engine = \"{engine}\"\nhost = \"{host}\"\nport = {port}\nuser = \"app:hunter2\"\ndatabase = \"{database}\"\ntls = \"off\""
+            "engine = \"{engine}\"\nhost = \"{host}\"\nport = {port}\nuser = \"{user}\"\ndatabase = \"{database}\"\ntls = \"off\""
         ));
         let conn = ws.declared("c").unwrap();
         let wrong = Some(Secret::new("wrong"));
@@ -335,4 +342,40 @@ async fn unreadable_ssh_settings_are_named() {
         failed(open(&ws, opts).await).to_string(),
         "cannot reach the SSH server b: the SSH settings could not be read. The error message is withheld, because `user` may hold a password."
     );
+}
+
+/// How a connect to `port` with a flagged user fails.
+async fn flagged_at(engine: &str, port: u16) -> String {
+    let ws = workspace(&format!(
+        "engine = \"{engine}\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"app:hunter2\"\ndatabase = \"0\"\ntls = \"off\""
+    ));
+    let conn = ws.declared("c").unwrap();
+    let secret = Some(Secret::new("pw"));
+    failed(connect(&ws, conn, secret, SessionOptions::default()).await).to_string()
+}
+
+#[tokio::test]
+async fn a_timeout_and_a_closed_port_are_named() {
+    const W: &str = "The error message is withheld, because `user` may hold a password.";
+    // It takes the connection into its backlog and never says a word.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let engines = ["postgres", "mysql", "redis"];
+    let (pg, my, redis) = tokio::join!(
+        flagged_at(engines[0], port),
+        flagged_at(engines[1], port),
+        flagged_at(engines[2], port)
+    );
+    for (engine, late) in engines.into_iter().zip([pg, my, redis]) {
+        assert_eq!(
+            late,
+            format!("cannot open the database: the server did not answer within 10 s. {W}"),
+            "{engine}"
+        );
+        assert_eq!(
+            flagged_at(engine, closed_port()).await,
+            format!("cannot open the database: nothing accepts connections there. {W}"),
+            "{engine}"
+        );
+    }
 }

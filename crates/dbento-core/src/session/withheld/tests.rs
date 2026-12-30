@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::because;
-use crate::session::{AiAccessError, ConnectCause, ConnectError, HostKeyProblem, TlsSetting};
+use crate::session::{
+    AiAccessError, ConnectCause, ConnectError, HostKeyProblem, TlsSetting, io_cause,
+};
 use crate::{ConnectionConfig, HostKey, Workspace};
 
 const CANARY: &str = "hunter2";
@@ -511,4 +513,31 @@ fn an_unflagged_error_never_shows_its_cause() {
     {
         assert_eq!(e.withheld(&plain()).to_string(), other.to_string());
     }
+}
+
+#[tokio::test]
+async fn a_lookup_of_an_invalid_name_is_host_not_found() {
+    let e = tokio::net::TcpStream::connect(("dbento.invalid", 1))
+        .await
+        .expect_err("the name is reserved");
+    assert_eq!(io_cause(&e), ConnectCause::HostNotFound, "{e:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_windows_lookup_codes_are_host_not_found() {
+    for code in 11001..=11004 {
+        let e = std::io::Error::from_raw_os_error(code);
+        assert_eq!(io_cause(&e), ConnectCause::HostNotFound, "{code}");
+    }
+    let e = std::io::Error::from_raw_os_error(11005);
+    assert_eq!(io_cause(&e), ConnectCause::Other);
+}
+
+#[test]
+fn a_custom_io_error_is_other() {
+    let e = std::io::Error::other("failed to lookup address information: connection refused");
+    assert_eq!(io_cause(&e), ConnectCause::Other);
+    let e = std::io::Error::from_raw_os_error(i32::MAX);
+    assert_eq!(io_cause(&e), ConnectCause::Other, "an unknown OS code");
 }

@@ -70,6 +70,7 @@ impl ConnectCause {
 
 impl ConnectError {
     /// The cause this error names, for a wrapper that puts it into an error of its own.
+    #[cfg(any(test, feature = "mongodb", feature = "dynamodb"))]
     pub(crate) fn cause(&self) -> ConnectCause {
         match self {
             ConnectError::Open { cause, .. }

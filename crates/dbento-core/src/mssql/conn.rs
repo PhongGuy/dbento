@@ -29,8 +29,8 @@ use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
 use crate::session::{
-    Classification, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits, OnTruncate,
-    Outcome, Prepared, ServerInfo, TruncatedBy, Writes,
+    Classification, ConnectCause, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits,
+    OnTruncate, Outcome, Prepared, ServerInfo, TruncatedBy, Writes, io_cause,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -246,10 +246,15 @@ pub(crate) async fn start(
 
 /// A login or switch that outran `CONNECT_TIMEOUT`.
 fn unanswered(target: &str) -> ConnectError {
-    ConnectError::open(format!(
-        "{target}: the server did not answer within {} s",
-        CONNECT_TIMEOUT.as_secs()
-    ))
+    ConnectError::Open {
+        message: format!(
+            "{target}: the server did not answer within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ),
+        cause: ConnectCause::TimedOut {
+            after: CONNECT_TIMEOUT,
+        },
+    }
 }
 
 /// What `start` hands the driver: the request channel, the server, the cancel, and whether
@@ -274,7 +279,10 @@ async fn login(
     let failed = |e: &dyn Display| ConnectError::open(format!("{target}: {e}"));
     let refused = |e: tiberius::error::Error| connect_error(host, target, &e);
     let stream = dial(dialer, &to.0, to.1).await.map_err(|e| match e {
-        DialError::Io(e) => failed(&e),
+        DialError::Io(e) => ConnectError::Open {
+            message: format!("{target}: {e}"),
+            cause: io_cause(&e),
+        },
         DialError::Route(e) => e,
     })?;
     let mut client = Client::connect(config, stream.compat_write())

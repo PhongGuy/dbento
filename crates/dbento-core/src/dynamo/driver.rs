@@ -23,8 +23,8 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, 
 use crate::objects::RelationObjects;
 use crate::reached::AwsWho;
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
+    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
+    ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
 };
 use crate::ssh::Dialer;
 use crate::value::ColumnInfo;
@@ -99,10 +99,13 @@ impl DynamoSession {
         let client = DynamoClient::new(settings, http);
         match tokio::time::timeout(PING_BOUND, client.list_tables(None, Some(1))).await {
             Err(_) => {
-                return Err(ConnectError::open(format!(
-                    "{target}: the endpoint did not answer within {} s",
-                    PING_BOUND.as_secs()
-                )));
+                return Err(ConnectError::Open {
+                    message: format!(
+                        "{target}: the endpoint did not answer within {} s",
+                        PING_BOUND.as_secs()
+                    ),
+                    cause: ConnectCause::TimedOut { after: PING_BOUND },
+                });
             }
             Ok(Err(e)) => {
                 if let Some(failure) = connect_error(e, &target, &refused_hint) {

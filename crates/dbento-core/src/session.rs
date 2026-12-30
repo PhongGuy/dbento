@@ -686,18 +686,39 @@ fn host_key_refusal(
     }
 }
 
-/// Whether a refused TCP connect sits anywhere in `e`'s chain of sources.
-pub(crate) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(e);
-    while let Some(c) = cause {
-        if c.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-        {
-            return true;
-        }
-        cause = c.source();
+/// The cause that the kind or the OS code of `e` names. Its text is never read.
+pub(crate) fn io_cause(e: &std::io::Error) -> ConnectCause {
+    if e.kind() == std::io::ErrorKind::ConnectionRefused {
+        ConnectCause::NothingListens
+    } else if lookup_failed(e) {
+        ConnectCause::HostNotFound
+    } else {
+        ConnectCause::Other
     }
-    false
+}
+
+/// Whether `e` is a failed name lookup. The standard library has no public kind for one: it comes
+/// without an OS code, and with the kind that a code unknown to it gets.
+#[cfg(not(windows))]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    let unknown = std::io::Error::from_raw_os_error(i32::MAX).kind();
+    e.raw_os_error().is_none() && e.kind() == unknown
+}
+
+/// Whether `e` is a failed name lookup: WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY or
+/// WSANO_DATA.
+#[cfg(windows)]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(11001..=11004))
+}
+
+/// The first cause an I/O error in `e`'s chain of sources names.
+pub(crate) fn dial_cause(e: &(dyn std::error::Error + 'static)) -> ConnectCause {
+    std::iter::successors(Some(e), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .map(io_cause)
+        .find(|cause| *cause != ConnectCause::Other)
+        .unwrap_or_default()
 }
 
 /// Why a MySQL or MariaDB session ended when it was lost inside a transaction that had written.

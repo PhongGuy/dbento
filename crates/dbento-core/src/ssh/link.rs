@@ -11,7 +11,7 @@ use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
 use crate::reached::SshRoute;
 use crate::secrets::SshSecrets;
-use crate::session::{ConnectCause, ConnectError, refuse_login_proxy};
+use crate::session::{ConnectCause, ConnectError, io_cause, refuse_login_proxy};
 use crate::workspace::{ConnectionConfig, Workspace};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
@@ -686,7 +686,7 @@ impl<'a> Endpoint<'a> {
     }
 
     /// A failure to reach this server, marked with its place on the route for a jump host.
-    fn unreachable(&self, why: String) -> ConnectError {
+    fn unreachable(&self, why: String, cause: ConnectCause) -> ConnectError {
         let message = match self.hop {
             Some((n, m)) => format!("{why} (jump host {n} of {m})"),
             None => why,
@@ -694,7 +694,7 @@ impl<'a> Endpoint<'a> {
         ConnectError::SshConnect {
             address: self.address(),
             message,
-            cause: ConnectCause::Other,
+            cause,
         }
     }
 
@@ -752,9 +752,12 @@ async fn within_budget<T>(
         tokio::select! {
             done = &mut work => return done,
             () = tokio::time::sleep(left) => {
+                let late = ConnectCause::TimedOut {
+                    after: end.connect_timeout,
+                };
                 // Until the proxy has opened the tunnel, the silence is the proxy's.
                 if let (Some(route), None) = (end.route, end.routed.get()) {
-                    return Err(end.proxy_unreachable(route.address(), "timed out", ConnectCause::Other));
+                    return Err(end.proxy_unreachable(route.address(), "timed out", late));
                 }
                 let secs = end.connect_timeout.as_secs();
                 // A proxy that started but never answered usually said why on its stderr.
@@ -764,7 +767,7 @@ async fn within_budget<T>(
                 } else {
                     format!("no answer within {secs} s; ProxyCommand stderr: {tail}")
                 };
-                return Err(end.unreachable(why));
+                return Err(end.unreachable(why, late));
             }
             _ = paused.wait_for(|open| *open > 0) => left = left.saturating_sub(started.elapsed()),
         }
@@ -871,7 +874,7 @@ async fn key_exchange(
     advertise: bool,
 ) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>, Option<Guard>), ConnectError> {
     let address = end.address();
-    let files = known_files(env).map_err(|e| end.unreachable(e))?;
+    let files = known_files(env).map_err(|e| end.unreachable(e, ConnectCause::Other))?;
     let id = Identity {
         host: end.host_name,
         port: end.port,
@@ -926,7 +929,7 @@ async fn key_exchange(
         (None, None, None) => {
             let stream = tokio::net::TcpStream::connect((end.host_name, end.port))
                 .await
-                .map_err(|e| end.unreachable(e.to_string()))?;
+                .map_err(|e| end.unreachable(e.to_string(), io_cause(&e)))?;
             // Nagle only delays the small packets of a query round trip.
             let _ = stream.set_nodelay(true);
             client::connect_stream(config, stream, checker).await
@@ -970,7 +973,7 @@ async fn key_exchange(
             // there is never a guard to fire.
             #[cfg(unix)]
             drop(guard);
-            Err(end.unreachable(why))
+            Err(end.unreachable(why, ConnectCause::Other))
         }
     }
 }
@@ -986,8 +989,8 @@ async fn proxy_exchange(
     checker: Checker,
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
     use super::proxy;
-    let (stream, report) =
-        proxy::spawn(env.shell(), command, env.home().dir()).map_err(|e| end.unreachable(e))?;
+    let (stream, report) = proxy::spawn(env.shell(), command, env.home().dir())
+        .map_err(|e| end.unreachable(e, ConnectCause::Other))?;
     let _ = end.proxy.set(report);
     let guard = stream.guard();
     Ok((client::connect_stream(config, stream, checker).await, guard))
@@ -1002,7 +1005,10 @@ async fn proxy_exchange(
     _config: Arc<client::Config>,
     _checker: Checker,
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
-    Err(end.unreachable("ProxyCommand is not supported on Windows".to_owned()))
+    Err(end.unreachable(
+        "ProxyCommand is not supported on Windows".to_owned(),
+        ConnectCause::Other,
+    ))
 }
 
 /// The host-key error a failed handshake stands for, when the key was what failed it.

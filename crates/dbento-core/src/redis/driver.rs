@@ -37,7 +37,7 @@ use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls
 use crate::session::{
     CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
     ExtendError, Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
-    TlsSetting, Writes,
+    TlsSetting, Writes, io_cause,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
@@ -932,7 +932,10 @@ async fn tunneled(
     let channel = dial(dialer, host, conn.port().unwrap_or(6379))
         .await
         .map_err(|e| match e {
-            DialError::Io(e) => ConnectError::open(format!("{target}: {e}")),
+            DialError::Io(e) => ConnectError::Open {
+                message: format!("{target}: {e}"),
+                cause: io_cause(&e),
+            },
             DialError::Route(e) => e,
         })?;
     let settings = redis_settings(conn, secret)?;
@@ -1097,12 +1100,17 @@ pub(super) async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// `f`, or a failed connect when it has not finished within `CONNECT_TIMEOUT`.
 async fn within<T>(target: &str, f: impl Future<Output = T>) -> Result<T, ConnectError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, f).await.map_err(|_| {
-        ConnectError::open(format!(
-            "{target}: the server did not answer within {} s",
-            CONNECT_TIMEOUT.as_secs()
-        ))
-    })
+    tokio::time::timeout(CONNECT_TIMEOUT, f)
+        .await
+        .map_err(|_| ConnectError::Open {
+            message: format!(
+                "{target}: the server did not answer within {} s",
+                CONNECT_TIMEOUT.as_secs()
+            ),
+            cause: ConnectCause::TimedOut {
+                after: CONNECT_TIMEOUT,
+            },
+        })
 }
 
 /// One connect-time call; an error reply fails the connect like a transport error, and an ACL
@@ -1153,7 +1161,18 @@ fn open_error(target: &str, e: RedisError) -> ConnectError {
             reason: format!("{target}: {}", too_old("a version before 6.0")),
         };
     }
-    ConnectError::open(format!("{target}: {e}"))
+    // redis-rs bounds its own connect too, by the same limit.
+    let cause = if e.is_timeout() {
+        ConnectCause::TimedOut {
+            after: CONNECT_TIMEOUT,
+        }
+    } else {
+        stored::<std::io::Error>(&e).map_or(ConnectCause::Other, io_cause)
+    };
+    ConnectError::Open {
+        message: format!("{target}: {e}"),
+        cause,
+    }
 }
 
 /// A failed dial: a rustls failure under `tls = "verify"` is `Tls` naming both ways out; anything
@@ -1167,15 +1186,19 @@ fn dial_error(conn: &ConnectionConfig, target: &str, e: RedisError) -> ConnectEr
     }
 }
 
-/// The rustls error behind `e`, stored directly (a config failure) or inside an `io::Error`
-/// (a handshake failure). `source()` alone hides both: it yields the `Arc` that holds them.
-pub(super) fn rustls_cause(e: &RedisError) -> Option<&rustls::Error> {
+/// The `T` that `e` keeps. `source()` alone hides it: it yields the `Arc` that holds it.
+fn stored<T: std::error::Error + 'static>(e: &RedisError) -> Option<&T> {
     type Stored = std::sync::Arc<dyn std::error::Error + Send + Sync>;
     let inner: &(dyn std::error::Error + 'static) =
         &**std::error::Error::source(e)?.downcast_ref::<Stored>()?;
-    inner.downcast_ref::<rustls::Error>().or_else(|| {
-        inner
-            .downcast_ref::<std::io::Error>()?
+    inner.downcast_ref::<T>()
+}
+
+/// The rustls error behind `e`, stored directly (a config failure) or inside an `io::Error`
+/// (a handshake failure).
+pub(super) fn rustls_cause(e: &RedisError) -> Option<&rustls::Error> {
+    stored::<rustls::Error>(e).or_else(|| {
+        stored::<std::io::Error>(e)?
             .get_ref()?
             .downcast_ref::<rustls::Error>()
     })

@@ -55,7 +55,7 @@ use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
     CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, DRAIN_CAP, Driver,
     ExecuteError, ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting,
-    TruncatedBy, Writes, earlier_failed, refused,
+    TruncatedBy, Writes, dial_cause, earlier_failed, io_cause,
 };
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -184,7 +184,8 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         message.push_str(": ");
         message.push_str(&chain);
     }
-    if refused(&e) {
+    let cause = dial_cause(&e);
+    if cause == ConnectCause::NothingListens {
         let address = format!(
             "{}:{}",
             conn.host().unwrap_or_default(),
@@ -192,18 +193,23 @@ fn connect_error(conn: &ConnectionConfig, e: tokio_postgres::Error) -> ConnectEr
         );
         return ConnectError::Refused { address, message };
     }
-    ConnectError::open(message)
+    ConnectError::Open { message, cause }
 }
 
 /// The connect did not finish within `CONNECT_TIMEOUT`, naming the host and port.
 fn timed_out(conn: &ConnectionConfig) -> ConnectError {
     let host = conn.host().unwrap_or_default();
     let port = conn.port().map(|p| format!(":{p}")).unwrap_or_default();
-    ConnectError::open(format!(
-        "{}: host {host}{port} did not answer within {} s",
-        conn.display_target(),
-        CONNECT_TIMEOUT.as_secs()
-    ))
+    ConnectError::Open {
+        message: format!(
+            "{}: host {host}{port} did not answer within {} s",
+            conn.display_target(),
+            CONNECT_TIMEOUT.as_secs()
+        ),
+        cause: ConnectCause::TimedOut {
+            after: CONNECT_TIMEOUT,
+        },
+    }
 }
 
 /// The two ways out of a refused server certificate, one wording for every engine's hint.
@@ -2121,7 +2127,10 @@ impl Driver for PgDriver {
                     let stream = dial(&params.dialer, host, port)
                         .await
                         .map_err(|e| match e {
-                            DialError::Io(e) => ConnectError::open(format!("{host}:{port}: {e}")),
+                            DialError::Io(e) => ConnectError::Open {
+                                message: format!("{host}:{port}: {e}"),
+                                cause: io_cause(&e),
+                            },
                             DialError::Route(e) => e,
                         })?;
                     match tls {

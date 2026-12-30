@@ -824,12 +824,15 @@ async fn within<T>(
     target: String,
     f: impl Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, ConnectError> {
-    tokio::time::timeout(limit, f).await.map_err(|_| {
-        ConnectError::open(format!(
-            "{target}: the server did not answer within {} s",
-            limit.as_secs()
-        ))
-    })?
+    tokio::time::timeout(limit, f)
+        .await
+        .map_err(|_| ConnectError::Open {
+            message: format!(
+                "{target}: the server did not answer within {} s",
+                limit.as_secs()
+            ),
+            cause: ConnectCause::TimedOut { after: limit },
+        })?
 }
 
 /// The driver's proxy settings for `ep`: its loopback port and its login.
@@ -870,6 +873,7 @@ impl Route {
 /// What the SOCKS endpoint recorded of its last refused CONNECT.
 struct Refusal {
     message: String,
+    cause: ConnectCause,
     route: Option<ConnectError>,
 }
 
@@ -877,6 +881,7 @@ impl Refusal {
     fn of(ep: &SocksEndpoint) -> Option<Refusal> {
         Some(Refusal {
             message: ep.last_refusal()?,
+            cause: ep.last_cause()?,
             route: ep.last_route_error(),
         })
     }
@@ -885,9 +890,9 @@ impl Refusal {
     fn into_error(self) -> ConnectError {
         match self.route {
             Some(e @ (ConnectError::ProxyConnect { .. } | ConnectError::ProxyAuth { .. })) => e,
-            route => ConnectError::SshTunnel {
+            Some(_) | None => ConnectError::SshTunnel {
                 message: self.message,
-                cause: route.map_or(ConnectCause::Other, |e| e.cause()),
+                cause: self.cause,
             },
         }
     }

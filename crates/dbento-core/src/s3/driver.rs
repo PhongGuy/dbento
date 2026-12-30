@@ -19,8 +19,8 @@ use crate::aws::https_client;
 use crate::aws::identity::{AwsFiles, identify};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
-    CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Limits, Prepared, ReadOnlyEnforcement, StreamItem, Writes,
+    CancelHandle, Classification, ConnectCause, ConnectError, ConnectParams, Driver, ExecuteError,
+    ExtendError, Limits, Prepared, ReadOnlyEnforcement, StreamItem, Writes,
 };
 use crate::value::ColumnInfo;
 
@@ -71,12 +71,16 @@ impl S3Session {
                 None => client.list_buckets().await.err().map(classify),
             }
         };
-        let failure = tokio::time::timeout(PING_BOUND, ping).await.map_err(|_| {
-            ConnectError::open(format!(
-                "the endpoint did not answer within {} s",
-                PING_BOUND.as_secs()
-            ))
-        })?;
+        let failure =
+            tokio::time::timeout(PING_BOUND, ping)
+                .await
+                .map_err(|_| ConnectError::Open {
+                    message: format!(
+                        "the endpoint did not answer within {} s",
+                        PING_BOUND.as_secs()
+                    ),
+                    cause: ConnectCause::TimedOut { after: PING_BOUND },
+                })?;
         if let Some(refusal) = failure.and_then(|f| connect_refusal(f, client.auth_hint())) {
             return Err(refusal);
         }
