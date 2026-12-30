@@ -378,3 +378,115 @@ fn a_rule_that_comes_back_does_not_undo_an_answer() {
     synced(&sb, &w);
     assert_eq!(keep(&sb, &w), None);
 }
+
+#[cfg(unix)]
+mod running {
+    use std::sync::Arc;
+
+    use dbento_core::{MemoryTokenStore, ServerUrl, SyncState, SyncStatus, TeamAccount, TeamSync};
+    use dbento_core::{TokenStore as _, team_sync};
+
+    use super::*;
+    use crate::live::{Live, live};
+
+    fn names(status: &SyncStatus) -> Vec<String> {
+        let held = status.held_back.as_ref();
+        held.map(|held| held.paths()).unwrap_or_default()
+    }
+
+    /// A running sync that asks about [`OWN`].
+    fn asking() -> (Live, TeamSync, HeldBack) {
+        let l = live("write");
+        write(&l.ws, RULES, HIDE);
+        write(&l.ws, OWN, "my own\n");
+        team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &l.sb.options()).unwrap();
+        write(&l.ws, RULES, "*.tmp\n");
+        let sync = l.start(l.config());
+        let asked = l.seen.wait(0, |s| {
+            s.state == SyncState::Synced && !s.waiting && names(s) == [OWN]
+        });
+        (l, sync, asked.held_back.unwrap())
+    }
+
+    #[test]
+    fn a_no_tells_what_it_means_until_the_next_question() {
+        let (l, sync, _) = asking();
+        let from = l.seen.mark();
+        sync.keep_here();
+        let got = l.seen.wait(from, |s| s.held_back.is_none());
+        let said = "Kept here. New files in queries/private/ stay here too.";
+        assert_eq!(
+            got.kept_here.map(|kept| kept.to_string()),
+            Some(said.into())
+        );
+        write(&l.ws, "queries/new.sql", "new\n");
+        let from = l.seen.mark();
+        sync.flush();
+        let got = l
+            .seen
+            .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+        assert!(got.held_back.is_none() && got.kept_here.is_some());
+        assert!(l.origin_show("queries/new.sql").is_some());
+        assert_eq!(l.origin_show(OWN), None);
+        write(&l.ws, RULES, "queries/x.sql\n");
+        write(&l.ws, "queries/x.sql", "mine\n");
+        let from = l.seen.mark();
+        sync.flush();
+        l.seen
+            .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+        write(&l.ws, RULES, "*.tmp\n");
+        sync.flush();
+        let got = l.seen.wait(from, |s| s.held_back.is_some());
+        assert_eq!(names(&got), ["queries/x.sql"]);
+        assert_eq!(got.kept_here, None);
+    }
+
+    #[test]
+    fn a_yes_syncs_at_once_and_one_to_other_files_asks_again() {
+        let (l, sync, asked) = asking();
+        write(&l.ws, TWO, "two\n");
+        let from = l.seen.mark();
+        sync.share(asked);
+        let got = l.seen.wait(from, |s| {
+            s.state == SyncState::Synced && names(s).len() == 2
+        });
+        assert_eq!(l.origin_show(OWN), None);
+        let from = l.seen.mark();
+        sync.share(got.held_back.unwrap());
+        l.seen.wait(from, |s| {
+            s.state == SyncState::Synced && s.held_back.is_none()
+        });
+        assert_eq!(l.origin_show(OWN).as_deref(), Some("my own\n"));
+        assert_eq!(l.origin_show(TWO).as_deref(), Some("two\n"));
+    }
+
+    #[test]
+    fn both_answers_count_while_signed_out() {
+        for share in [true, false] {
+            let (l, sync, asked) = asking();
+            let account = TeamAccount::new(ServerUrl::parse(l.stub.uri()).unwrap(), "ada");
+            let token = l.tokens.get(&account).unwrap().unwrap();
+            let tokens: &Arc<MemoryTokenStore> = &l.tokens;
+            tokens.delete(&account).unwrap();
+            let from = l.seen.mark();
+            write(&l.ws, A, "edited\n");
+            sync.flush();
+            l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+            let from = l.seen.mark();
+            if share {
+                sync.share(asked);
+            } else {
+                sync.keep_here();
+            }
+            l.seen.wait(from, |s| {
+                s.state == SyncState::SignedOut && s.held_back.is_none()
+            });
+            tokens.set(&account, &token).unwrap();
+            let from = l.seen.mark();
+            sync.retry();
+            l.seen
+                .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+            assert_eq!(l.origin_show(OWN).is_some(), share);
+        }
+    }
+}
