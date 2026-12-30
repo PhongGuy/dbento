@@ -169,14 +169,12 @@ impl TabModel {
     }
 
     /// Enter in column `col`'s field: applies what is typed, once the user agreed to drop the open
-    /// text it is held back for. False when that asks. A mistake in the field asks nothing, since
-    /// the text would go for no filter.
+    /// text it is held back for, in this field or another one. False when that asks. With only
+    /// mistakes typed it asks nothing, since the text would go for no filter.
     pub fn enter_loaded(&mut self, stmt: usize, col: usize, cx: &mut Context<Self>) -> bool {
-        let field = self.field_at(stmt, col);
-        let sound = field.filter(|(_, error)| error.is_none());
-        if let Some(text) = sound.map(|(text, _)| text.to_owned())
-            && self.filter_owed(stmt)
-        {
+        if self.filter_owed(stmt) {
+            let field = self.field_at(stmt, col);
+            let text = field.map_or_else(String::new, |(text, _)| text.to_owned());
             let action = Discard::FilterLoaded(stmt, col, text);
             if self.typed_over(&action) && !self.ask_discard(action, cx) {
                 return false;

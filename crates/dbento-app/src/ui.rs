@@ -262,6 +262,14 @@ impl IntoElement for MenuButton {
 
 impl DropdownMenu for MenuButton {}
 
+/// `text` cut to its first `max` characters and "…" when it is longer.
+pub fn clip_name(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}\u{2026}", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// A 22 px label chip on the raised fill with a hairline edge, named by its label for
 /// tests and assistive tech. Callers add icons with `.child`. The observed wrapper is the
 /// plain `Stateful<Div>` outside test builds.

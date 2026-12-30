@@ -7,10 +7,10 @@ use crate::open_editors::{
 };
 use crate::support::filter::{FIELD, pane, selection, typed};
 use crate::support::loaded_filter::{narrow, rest, shown};
-use crate::support::{Opened, click_id, exec, label_of, opened, present, wait_real};
+use crate::support::{Opened, click_id, exec, label_of, launched, opened, present, wait_real};
 use dbento_app::results_pane::{ResultView, ResultsPane};
 use dbento_app::tab_model::Fence;
-use dbento_core::{EditValue, RelationRef};
+use dbento_core::{EditValue, RelationKind, RelationRef};
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, Window, px};
@@ -148,7 +148,7 @@ fn drops(what: Open) -> String {
 }
 fn waits_for(what: Open) -> String {
     let column = column(what);
-    format!("Filter waits for text in \"{column}\". Enter drops that text.")
+    format!("Filter waits. Enter in it drops text in \"{column}\".")
 }
 
 #[gpui_kit::test]
@@ -219,6 +219,28 @@ fn enter_on_a_mistake_drops_no_text(cx: &mut TestAppContext) {
     assert_eq!(inspected(cx, &o), Some((2, "zz".into())));
 }
 
+/// A sound filter waits in one field, so Enter in the one with a mistake asks for it all the same,
+/// as the strip says.
+#[gpui_kit::test]
+fn enter_on_a_mistake_asks_for_the_filter_that_waits_beside_it(cx: &mut TestAppContext) {
+    let o = left_open(cx, Open::Inspector);
+    type_letter(cx, &o);
+    on_pane(cx, &o, |p, w, cx| p.open_column_filter(0, w, cx));
+    cx.simulate_input(o.win, ">");
+    cx.run_until_parked();
+    assert_eq!(waits(cx, &o), Some(waits_for(Open::Inspector)));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
+    click_id(cx, o.win, "discard-edits");
+    rest(cx);
+    assert_eq!((shown(cx, &o), inspected(cx, &o)), (1, None));
+    enter(cx, &o);
+    assert!(
+        present(cx, o.win, "column-filter-error"),
+        "then the mistake"
+    );
+}
+
 /// Leaving the field asks nothing, and Enter in any field asks for what waits in another.
 #[gpui_kit::test]
 fn a_waiting_filter_is_left_and_asked_for_from_another_field(cx: &mut TestAppContext) {
@@ -255,8 +277,38 @@ fn the_strip_goes_with_the_text(cx: &mut TestAppContext) {
 fn the_strip_takes_two_lines_at_most_in_a_narrow_window(cx: &mut TestAppContext) {
     let o = left_open(cx, Open::Cell);
     type_letter(cx, &o);
+    two_lines_at_480(cx, &o);
+}
+
+#[gpui_kit::test]
+fn the_strip_and_the_question_cut_a_long_name(cx: &mut TestAppContext) {
+    let name = "customer_".repeat(7)[..60].to_owned();
+    let table = format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, {name} TEXT); INSERT INTO t VALUES (1, 'b'), (2, 'a');"
+    );
+    let o = launched(cx, &table, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, T_SQL);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_cell(cx, &o, 0);
+    edit_sql(cx, &o);
+    type_letter(cx, &o);
+    let cut = |chars: usize| format!("{}\u{2026}", &name[..chars]);
+    let says = format!("Filter waits. Enter in it drops text in \"{}\".", cut(20));
+    assert_eq!(waits(cx, &o), Some(says));
+    two_lines_at_480(cx, &o);
+    enter(cx, &o);
+    let says = format!(
+        "Filtering drops text in the open field \"{}\" that cannot be staged.",
+        cut(40)
+    );
+    assert_eq!(question(cx, &o), Some(says));
+}
+
+fn two_lines_at_480(cx: &mut TestAppContext, o: &Opened) {
     let size = |cx: &mut TestAppContext, width: f32| {
-        crate::support::resize(cx, &o, width);
+        crate::support::resize(cx, o, width);
         let at = cx
             .update_window(o.win, |_, w, cx| {
                 w.render_frame(cx);

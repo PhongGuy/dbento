@@ -303,10 +303,10 @@ const LABEL_CLAUSE_CHARS: usize = 40;
 
 /// "Filter: <clause>", the clause cut to 40 chars plus "…".
 pub fn filter_label(clause: &str) -> String {
-    match clause.char_indices().nth(LABEL_CLAUSE_CHARS) {
-        Some((cut, _)) => format!("Filter: {}\u{2026}", &clause[..cut]),
-        None => format!("Filter: {clause}"),
-    }
+    format!(
+        "Filter: {}",
+        crate::ui::clip_name(clause, LABEL_CLAUSE_CHARS)
+    )
 }
 
 /// The engine the statement's result ran on, with the browse target, else `single_source`

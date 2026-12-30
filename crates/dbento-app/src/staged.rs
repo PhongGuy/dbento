@@ -656,10 +656,14 @@ pub fn discard_fields_title(n: usize) -> String {
     }
 }
 
+/// The most of a column's name in a question.
+const QUESTION_NAME_CHARS: usize = 40;
+
 /// The sentence saying that `verb` drops the text of the open fields `names`: the first one's
-/// name and how many more there are. None for none.
+/// name, cut when long, and how many more there are. None for none.
 pub fn field_detail(verb: &str, names: &[&str]) -> Option<String> {
     let (first, rest) = names.split_first()?;
+    let first = crate::ui::clip_name(first, QUESTION_NAME_CHARS);
     let more = match rest.len() {
         0 => String::new(),
         n => format!(" and {n} more"),
