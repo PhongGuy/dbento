@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use dbento_core::{Engine, ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{App, AppContext as _, Context, Task};
 
-use crate::quit_save::Job;
+use crate::quit_save::{Job, report};
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::Aftermath;
 
@@ -175,7 +175,7 @@ fn write_queue(
             Ok(()) => written += 1,
             Err(e) if !warned => {
                 warned = true;
-                eprintln!("dbento: cannot write the query history: {e}");
+                report(&format!("cannot write the query history: {e}"));
             }
             Err(_) => {}
         }
@@ -188,7 +188,7 @@ fn opened<'a>(path: &std::path::Path, slot: &'a mut Option<History>) -> Option<&
     if slot.is_none() {
         match History::open(path) {
             Ok(h) => *slot = Some(h),
-            Err(e) => eprintln!("dbento: cannot write the query history: {e}"),
+            Err(e) => report(&format!("cannot write the query history: {e}")),
         }
     }
     slot.as_mut()

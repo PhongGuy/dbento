@@ -216,7 +216,7 @@ fn tab_disk(tab: &Entity<QueryTab>, cx: &App) -> Option<TabDisk> {
 // A failed save of the app state is logged, never fatal.
 fn save_state(file: &ChangeQueue<SavedState>) {
     if let Err(e) = file.write() {
-        eprintln!("dbento: cannot save the app state: {e}");
+        crate::quit_save::report(&format!("cannot save the app state: {e}"));
     }
 }
 

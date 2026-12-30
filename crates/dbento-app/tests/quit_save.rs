@@ -2,7 +2,7 @@
 use crate::support::{self, LONG, Opened, opened, present, wait_real};
 use crate::update_arm::{IMAGE, prepare, rig_with};
 use dbento_app::app::{AppPaths, SavedState, WindowState};
-use dbento_app::drafts::{Draft, Drafts};
+use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
 use dbento_app::persist::load_json;
 use dbento_app::quit_save::{self, Job, run_bounded};
 use dbento_app::updates::Launcher;
@@ -145,6 +145,38 @@ fn a_blocked_job_costs_only_the_limit_and_the_jobs_before_it_ran() {
     assert!(took >= Duration::from_millis(200), "gave up after {took:?}");
     assert!(took < Duration::from_secs(2), "waited {took:?}");
     assert!(seen.try_recv().is_ok(), "the job before it ran");
+}
+
+#[test]
+fn a_job_that_panics_costs_only_itself() {
+    let (ran, seen) = mpsc::channel();
+    let jobs: Vec<Job> = vec![
+        Box::new(|| panic!("a job that breaks")),
+        Box::new(move || ran.send(()).unwrap()),
+    ];
+    assert!(!run_bounded(jobs, Duration::from_secs(20)), "one failed");
+    assert!(seen.try_recv().is_ok(), "the job after it ran");
+}
+
+#[gpui_kit::test]
+fn a_quit_writes_only_the_drafts_that_changed(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    set(cx, &o, "SELECT 1");
+    cx.executor().advance_clock(DRAFT_DEBOUNCE);
+    wait_real(cx, "the draft", |_| texts(&o) == ["SELECT 1"]);
+    let resting = drafts(&o).remove(0);
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.open_connection(0, w, cx))
+    })
+    .unwrap();
+    set(cx, &o, "SELECT 2");
+    // The stamp tells a second write from the first.
+    std::thread::sleep(Duration::from_millis(5));
+    cx.quit();
+    let kept = drafts(&o);
+    assert_eq!(kept.len(), 2);
+    assert!(kept.contains(&resting), "written again: {kept:?}");
+    assert!(kept.iter().any(|d| d.sql == "SELECT 2"));
 }
 
 #[test]

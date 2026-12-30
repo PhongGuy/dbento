@@ -2,6 +2,7 @@
 //! drafts, the window's layout and state, and the history still queued. Nothing is asked.
 
 use std::io::Write as _;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -69,16 +70,19 @@ fn save(cx: &mut App) {
 }
 
 /// Runs `jobs` in order on a helper thread and waits at most `limit`; whether all of them
-/// ended. False as well when the thread cannot start.
+/// ended without a panic, which costs only its own job. False as well when the thread cannot
+/// start.
 pub fn run_bounded(jobs: Vec<Job>, limit: Duration) -> bool {
     let (done, ended) = mpsc::channel();
     let helper = thread::Builder::new()
         .name("dbento-quit-save".into())
         .spawn(move || {
-            jobs.into_iter().for_each(|job| job());
-            let _ = done.send(());
+            // Each job owns what it writes, so one that breaks leaves nothing half done for the rest.
+            let ran = |job: Job| panic::catch_unwind(AssertUnwindSafe(job)).is_ok();
+            let failed = jobs.into_iter().filter_map(|job| (!ran(job)).then_some(()));
+            let _ = done.send(failed.count() == 0);
         });
-    helper.is_ok() && ended.recv_timeout(limit).is_ok()
+    helper.is_ok() && ended.recv_timeout(limit) == Ok(true)
 }
 
 /// Says `what` on stderr, which may be gone after a hangup: a failed print must not panic here.
