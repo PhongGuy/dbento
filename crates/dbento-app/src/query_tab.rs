@@ -756,6 +756,8 @@ pub enum QueryTabEvent {
     CloseResults(Vec<usize>),
     /// The object tab asked to download its object to a file the user picks.
     DownloadObject(ObjectKey),
+    /// The tab's discard question left the screen.
+    DiscardSettled,
 }
 
 /// The file a query tab edits and saves to.
@@ -2035,6 +2037,11 @@ impl QueryTab {
 }
 
 impl QueryTab {
+    /// Whether the tab's discard question is on screen.
+    pub(crate) fn asks_discard(&self) -> bool {
+        self.discarding.is_some()
+    }
+
     /// Asks Keep or Discard once per discard question, and closes a dialog whose question
     /// went away unanswered. Keep after typing writes the browse SQL back; Keep after a
     /// filter puts the applied filter back into its input.
@@ -2056,6 +2063,7 @@ impl QueryTab {
         if self.discarding.is_some() && self.discarding != current {
             self.discarding = None;
             self.discarding_dialog.close(window, cx);
+            cx.emit(QueryTabEvent::DiscardSettled);
         }
         let Some((id, title, detail)) = pending else {
             return;
@@ -2094,6 +2102,7 @@ impl QueryTab {
                     this.discarding = None;
                 }
                 this.answer_discard(id, discard, window, cx);
+                cx.emit(QueryTabEvent::DiscardSettled);
             });
         })
         .detach();

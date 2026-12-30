@@ -125,11 +125,13 @@ impl Shell {
                 ScriptTarget::File(db) => {
                     let real = database_file(db).ok();
                     if real.is_some() && self.file.as_ref().map(|f| &f.path) == real.as_ref() {
+                        self.waiting = None;
                         return self.bind_script_to_file(script, text, window, cx);
                     }
                 }
                 ScriptTarget::Connection { workspace, conn } => {
                     if std::fs::canonicalize(workspace).is_ok_and(|real| real == ws.dir()) {
+                        self.waiting = None;
                         return self.bind_script_to(conn, script, text, window, cx);
                     }
                 }
@@ -143,7 +145,7 @@ impl Shell {
         if self.cannot_open(&into, window, cx) {
             return;
         }
-        if self.closing || self.question_up() {
+        if self.closing || self.question_up(cx) {
             return self.wait_to_open(into, cx);
         }
         self.waiting = None;
@@ -158,8 +160,8 @@ impl Shell {
     /// Closes the workspace and opens `exit.into` once every open transaction has ended and work
     /// not in `agreed` was asked about. Every answer comes back here, so it ends only what was
     /// named, and a target that went away meanwhile is refused with the workspace left as it is.
-    /// While another question is on screen or the window closes, what was to open waits; nothing
-    /// happens once another workspace is open.
+    /// While another question is on screen, or the window closes or waits for a Commit to close,
+    /// what was to open waits; nothing happens once another workspace is open.
     pub(super) fn leave_workspace_for(
         &mut self,
         mut exit: Exit,
@@ -172,7 +174,7 @@ impl Shell {
         if about_file && let Some(newer) = self.waiting.take_if(|w| matches!(w, Open::File(_))) {
             exit.into = newer;
         }
-        if self.closing {
+        if self.closing || self.commit_waiting {
             return self.wait_unless_newer(exit.into, cx);
         }
         let dir = exit.dir.as_deref();
@@ -182,7 +184,7 @@ impl Shell {
         let verb = exit.verb;
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
-            if self.question_up() {
+            if self.question_up(cx) {
                 return self.wait_unless_newer(exit.into, cx);
             }
             self.ask_txn(open, verb, window, cx, move |shell, window, cx| {
@@ -193,7 +195,7 @@ impl Shell {
         }
         let now = self.stakes(Leaving::Workspace, window, cx);
         if !now.is_nothing() && !agreed.is_some_and(|a| now.within(&a)) {
-            if self.question_up() {
+            if self.question_up(cx) {
                 return self.wait_unless_newer(exit.into, cx);
             }
             let (title, go, detail) = now.question(verb);
@@ -250,23 +252,31 @@ impl Shell {
         true
     }
 
-    /// Whether a question that decides about open work is on screen or still being carried out.
-    pub(super) fn question_up(&self) -> bool {
-        self.asking.is_some() || self.txn_asking
+    /// Whether a question that decides about open work is on screen or still being carried out,
+    /// or a close waits for a Commit and may ask one next. A tab's own discard question counts.
+    pub(super) fn question_up(&self, cx: &App) -> bool {
+        self.asking.is_some()
+            || self.txn_asking
+            || self.commit_waiting
+            || self.tabs.iter().any(|t| t.read(cx).asks_discard())
+    }
+
+    /// Puts the folder `dir` in the recent list, whether or not it opens.
+    pub(super) fn remember_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            self.update_saved(move |s| s.remember_workspace(&real), cx);
+            self.refresh_recents();
+        }
     }
 
     /// Keeps `open`, the newest request, until the question on screen is answered; it goes with
     /// the window if that closes. A folder joins the recent list now, so it can be found then.
     pub(super) fn wait_to_open(&mut self, open: Open, cx: &mut Context<Self>) {
-        if let Open::Workspace(dir) = &open
-            && let Ok(real) = std::fs::canonicalize(dir)
-        {
-            self.update_saved(move |s| s.remember_workspace(&real), cx);
-            self.refresh_recents();
+        if let Open::Workspace(dir) = &open {
+            self.remember_folder(dir, cx);
         }
-        if !matches!(open, Open::Welcome) {
-            self.waiting = Some(open);
-        }
+        // Closing the workspace is asked for again rather than kept, but it is newer too.
+        self.waiting = (!matches!(open, Open::Welcome)).then_some(open);
     }
 
     // `wait_to_open` for a request that may be older than the one waiting already.
@@ -279,7 +289,7 @@ impl Shell {
     /// Lets the waiting request go its normal way, once no question, wait or error is left that
     /// it could open over.
     pub(super) fn open_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing || self.question_up() || self.commit_waiting || self.telling > 0 {
+        if self.closing || self.question_up(cx) || self.telling > 0 {
             return;
         }
         match self.waiting.take() {

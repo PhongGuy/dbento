@@ -3,16 +3,20 @@
 use std::path::PathBuf;
 
 use crate::at_stake::{act, asked, closed};
+use crate::open_editors::{clicked, type_in_field};
+use crate::support::team::team_fx_with;
 use crate::support::{
-    Fx, Opened, app_sqlite, click_id, fixture, label_of, launched, present, script_file, wait_real,
+    Fx, Opened, app_sqlite, click_id, fixture, form, label_of, launched, present, script_file,
+    wait_real,
 };
 use crate::txn_prompts;
 use dbento_app::app::{AppPaths, SavedState};
-use dbento_app::open_work::{self, ImportStage, Work};
+use dbento_app::open_work::{self, Hold, ImportStage, Work};
 use dbento_app::persist::load_json;
 use dbento_app::shell::TXN_END_CAP;
+use dbento_app::team_dialog::{TeamDialogEvent, TeamDialogMode};
 use dbento_core::RelationKind;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a');";
 const SWITCHING: &str = "Switching workspaces drops it.";
@@ -39,6 +43,16 @@ fn request(cx: &mut TestAppContext, o: &Opened, path: PathBuf) {
     act(cx, o.win, &o.shell, |s, w, cx| {
         s.open_requested(path, w, cx)
     });
+}
+/// Work that only the end of the window would lose, so a switch asks nothing about it.
+fn importing(cx: &mut TestAppContext, win: AnyWindowHandle) -> Hold {
+    let (table, stage) = ("t".to_owned(), ImportStage::Waiting);
+    let import = Work::Import { table, stage };
+    cx.update_window(win, |_, w, cx| open_work::hold(import, |_| true, w, cx))
+        .unwrap()
+}
+fn file(cx: &mut TestAppContext, o: &Opened) -> Option<PathBuf> {
+    (o.shell).read_with(cx, |s, _| s.file().map(|f| f.path.clone()))
 }
 fn folder(cx: &mut TestAppContext, o: &Opened) -> Option<PathBuf> {
     (o.shell).read_with(cx, |s, _| s.workspace().map(|w| w.dir().to_path_buf()))
@@ -201,11 +215,7 @@ fn a_waiting_request_opens_once_the_error_over_the_window_is_read(cx: &mut TestA
     let other = fixture("", "");
     switch(cx, &o, &other);
     // Its Commit is sent under the question and never answered.
-    let (table, stage) = ("t".to_owned(), ImportStage::Waiting);
-    let import = Work::Import { table, stage };
-    let import = cx
-        .update_window(o.win, |_, w, cx| open_work::hold(import, |_| true, w, cx))
-        .unwrap();
+    let import = importing(cx, o.win);
     let _silent = import.commit_sent();
     click_id(cx, o.win, "discard-close");
     cx.executor().advance_clock(TXN_END_CAP);
@@ -216,4 +226,154 @@ fn a_waiting_request_opens_once_the_error_over_the_window_is_read(cx: &mut TestA
     assert_eq!(asked(cx, o.win).as_deref(), Some(SWITCHING));
     click_id(cx, o.win, "discard-close");
     assert!(is_open(cx, &o, &other));
+}
+
+#[gpui_kit::test]
+fn a_switch_waits_though_the_workspace_has_nothing_at_stake(cx: &mut TestAppContext) {
+    // An unchanged form is at stake for nobody, but closing it would close the question too.
+    for with_form in [false, true] {
+        let (o, other) = (launched(cx, T, ""), fixture("", ""));
+        let _import = importing(cx, o.win);
+        if with_form {
+            click_id(cx, o.win, "connection-new");
+            form(cx, &o);
+        }
+        close(cx, &o);
+        let closing = asked(cx, o.win);
+        assert!(closing.is_some(), "the import is at stake");
+        switch(cx, &o, &other);
+        assert_eq!(asked(cx, o.win), closing, "still up, form: {with_form}");
+        assert!(is_open(cx, &o, &o.fx), "nothing opens under it");
+        click_id(cx, o.win, "discard-keep");
+        assert!(is_open(cx, &o, &other), "form: {with_form}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_request_during_the_wait_for_a_commit_opens_after_it_failed(cx: &mut TestAppContext) {
+    let (other, d) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (script, db) = (
+        script_file(d.path(), "q.sql", b"SELECT 1"),
+        app_sqlite(d.path()),
+    );
+    for what in ["folder", "file", "script"] {
+        let o = launched(cx, T, "");
+        if what == "script" {
+            request(cx, &o, script.clone());
+            crate::support::wait_picker(cx, o.win);
+            click_id(cx, o.win, "target-choose");
+        }
+        let import = importing(cx, o.win);
+        let answer = import.commit_sent();
+        close(cx, &o);
+        match what {
+            "folder" => switch(cx, &o, &other),
+            "file" => request(cx, &o, db.clone()),
+            _ => {
+                let to = db.clone();
+                cx.simulate_path_prompt_response(move |_| Some(vec![to]));
+                cx.run_until_parked();
+            }
+        }
+        assert!(is_open(cx, &o, &o.fx), "the {what} waits");
+        answer.try_send(false).unwrap();
+        drop(import);
+        wait_real(cx, "the error", |cx| present(cx, o.win, "save-error-ok"));
+        assert!(is_open(cx, &o, &o.fx), "the {what} waits for the error");
+        click_id(cx, o.win, "save-error-ok");
+        if what == "folder" {
+            assert!(is_open(cx, &o, &other));
+        } else {
+            assert_eq!(file(cx, &o).as_ref(), Some(&db), "the {what}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_request_for_what_is_open_ends_an_older_waiting_one(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let [db, older] = ["open", "older"].map(|name| {
+        let dir = d.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        app_sqlite(&dir)
+    });
+    for in_file in [false, true] {
+        let o = launched(cx, T, "");
+        if in_file {
+            request(cx, &o, db.clone());
+            assert_eq!(file(cx, &o).as_ref(), Some(&db));
+        }
+        let _import = importing(cx, o.win);
+        close(cx, &o);
+        request(cx, &o, older.clone());
+        if in_file {
+            request(cx, &o, db.clone());
+        } else {
+            switch(cx, &o, &o.fx);
+        }
+        click_id(cx, o.win, "discard-keep");
+        assert_eq!(file(cx, &o), in_file.then(|| db.clone()));
+        assert_eq!(asked(cx, o.win), None);
+    }
+}
+
+#[gpui_kit::test]
+fn a_joined_folder_is_in_the_recent_list_whatever_becomes_of_its_question(cx: &mut TestAppContext) {
+    let fx = team_fx_with("write", false);
+    for keep in [false, true] {
+        let o = staged(cx);
+        cx.update(|cx| dbento_app::team::install(fx.hooks(), cx));
+        act(cx, o.win, &o.shell, |s, w, cx| {
+            s.open_team_dialog(TeamDialogMode::Join, w, cx)
+        });
+        let dialog = (o.shell).read_with(cx, |s, _| s.team_dialog().cloned());
+        let other = fixture("", "");
+        let to = other.dir.path().to_path_buf();
+        (dialog.unwrap()).update(cx, |_, cx| cx.emit(TeamDialogEvent::Joined(to)));
+        assert_eq!(asked(cx, o.win).as_deref(), Some(SWITCHING));
+        if keep {
+            click_id(cx, o.win, "discard-keep");
+        }
+        // Without an answer the close withdraws the question.
+        close(cx, &o);
+        click_id(cx, o.win, "discard-close");
+        wait_real(cx, "the window to close", closed);
+        let saved: SavedState = load_json(&AppPaths::in_dir(o.files.path()).state).value;
+        let dir = other.ws.dir().to_path_buf();
+        assert!(saved.recent_workspaces.contains(&dir), "keep: {keep}");
+        assert_ne!(saved.last_workspace, Some(dir), "it never opened");
+    }
+}
+
+#[gpui_kit::test]
+fn a_switch_waits_for_the_tabs_own_question(cx: &mut TestAppContext) {
+    for discard in [false, true] {
+        let (o, other) = (clicked(cx, ""), fixture("", ""));
+        type_in_field(cx, &o, 2, "zz");
+        click_id(cx, o.win, "run-all");
+        let running = asked(cx, o.win);
+        assert_eq!(
+            running.as_deref(),
+            Some("Running drops text in an open field that cannot be staged.")
+        );
+        switch(cx, &o, &other);
+        assert_eq!(asked(cx, o.win), running, "no second question");
+        assert!(is_open(cx, &o, &o.fx));
+        if discard {
+            click_id(cx, o.win, "discard-edits");
+        } else {
+            click_id(cx, o.win, "discard-keep");
+            assert_eq!(
+                asked(cx, o.win).as_deref(),
+                Some("Switching workspaces drops text in an open field that cannot be staged.")
+            );
+        }
+        assert!(!present(cx, o.win, "discard-edits"), "the first is gone");
+        // The run that Discard let through may still be asked about.
+        if present(cx, o.win, "discard-close") {
+            click_id(cx, o.win, "discard-close");
+        }
+        assert!(is_open(cx, &o, &other), "discard: {discard}");
+        assert_eq!(asked(cx, o.win), None, "nothing is left over it");
+    }
 }

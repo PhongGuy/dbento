@@ -2466,6 +2466,7 @@ impl Shell {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
                 this.download_object(&name, key.clone(), window, cx);
             }
+            QueryTabEvent::DiscardSettled => this.open_waiting(window, cx),
         });
         // A filter, a sort or leaving the browse changes what the session restores.
         let weak = tab.downgrade();
@@ -4129,11 +4130,16 @@ impl Shell {
         if let (Some(dir), Some(ws)) = (&target, &self.workspace)
             && std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir())
         {
+            // Already there, so what an older request asked for is off.
+            self.waiting = None;
             return;
         }
         let into = target.map_or(Open::Welcome, Open::Workspace);
         if self.cannot_open(&into, window, cx) {
             return;
+        }
+        if self.question_up(cx) {
+            return self.wait_to_open(into, cx);
         }
         let verb = if matches!(into, Open::Welcome) {
             "Closing the workspace"
@@ -4170,9 +4176,10 @@ impl Shell {
         };
         let open = self.file.as_ref().map(|f| &f.path);
         if open.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == canonical)) {
+            self.waiting = None;
             return;
         }
-        if self.question_up() {
+        if self.question_up(cx) {
             return self.wait_to_open(Open::File(canonical), cx);
         }
         self.waiting = None;
@@ -6998,6 +7005,8 @@ impl Shell {
                 TeamDialogEvent::Joined(folder) => {
                     let folder = folder.clone();
                     this.close_team_dialog(window, cx);
+                    // Found again in the recent list, whatever becomes of the switch.
+                    this.remember_folder(&folder, cx);
                     this.switch_workspace(folder, window, cx);
                 }
             },
