@@ -119,7 +119,7 @@ const WAYS: [Way; 17] = [
         "reconnect",
         |cx, o| {
             let m = o.model(cx);
-            let ws = m.read_with(cx, |m, _| m.spec().workspace.clone());
+            let ws = m.read_with(cx, |m, _| std::sync::Arc::clone(&m.spec().workspace));
             drop(m.update(cx, |m, cx| m.reconnect(ws, cx)));
         },
         [Stays, Stays],
