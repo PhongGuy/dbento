@@ -55,6 +55,7 @@ pub mod nav;
 pub mod new_index;
 pub mod object_view;
 pub mod objects;
+pub mod open_work;
 pub mod os_open;
 pub mod palette;
 pub mod param_memory;

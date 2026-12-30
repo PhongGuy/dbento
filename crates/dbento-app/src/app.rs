@@ -359,7 +359,8 @@ impl SavedState {
     }
 
     /// Puts `file` first among the recent files, once, keeping at most [`MAX_RECENT_FILES`];
-    /// a file pushed out loses its tab session too. `files` is [`AppPaths::files`].
+    /// a file pushed out loses its tab session too, but never its drafts. `files` is
+    /// [`AppPaths::files`].
     pub fn remember_file(&mut self, file: RecentFile, files: &Path) {
         for evicted in self.evicted_by(&file.path) {
             self.forget_file(&evicted, files);
@@ -368,7 +369,7 @@ impl SavedState {
         self.recent_files.insert(0, file);
     }
 
-    /// Drops `path` from the recent files, with its tab session.
+    /// Drops `path` from the recent files, with its tab session; its drafts stay.
     pub fn forget_file(&mut self, path: &Path, files: &Path) {
         self.recent_files.retain(|f| f.path != path);
         let dir = dbento_core::file_session_dir(files, path);

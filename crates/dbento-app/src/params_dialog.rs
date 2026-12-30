@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use crate::confirm::{ChoiceStyle, dialog_top, footer, text_frame, title_row, with_keys};
+use crate::open_work::{self, DialogSlot, Work};
 use crate::ui;
 
 /// One placeholder to ask for: its label as written and the value it starts with.
@@ -25,14 +26,20 @@ pub struct ParamRow {
     pub prefill: Option<ParamValue>,
 }
 
-// One row's state for the dialog's life: the field and whether NULL is ticked.
+// One row's state for the dialog's life: the field, whether NULL is ticked and how both began.
 struct Field {
     label: SharedString,
     input: Entity<InputState>,
     null: Rc<Cell<bool>>,
+    first: (String, bool),
 }
 
 impl Field {
+    fn touched(&self, cx: &App) -> bool {
+        let (text, null) = &self.first;
+        self.null.get() != *null || self.input.read(cx).value() != text.as_str()
+    }
+
     // A ticked row is NULL whatever its text; otherwise its text, the empty string included.
     fn value(&self, cx: &App) -> ParamValue {
         if self.null.get() {
@@ -44,12 +51,13 @@ impl Field {
 }
 
 /// The prompt: `params-dialog`; per row n `param-field-<n>` (labelled as written) and `param-null-<n>`;
-/// `params-run` (Enter) and `params-cancel` (Escape). Yields one value per row, or closes on cancel.
+/// `params-run` (Enter) and `params-cancel` (Escape). Yields one value per row, or closes on
+/// cancel; the slot closes it unanswered.
 pub fn ask_params(
     rows: Vec<ParamRow>,
     window: &mut Window,
     cx: &mut App,
-) -> async_channel::Receiver<Vec<ParamValue>> {
+) -> (async_channel::Receiver<Vec<ParamValue>>, DialogSlot) {
     let (tx, rx) = async_channel::bounded(1);
     // The fields are made once, here: the builder runs every frame and must not reset them.
     let fields: Rc<Vec<Field>> = Rc::new(
@@ -62,15 +70,23 @@ pub fn ask_params(
                 };
                 Field {
                     label: row.label.into(),
-                    input: cx.new(|cx| InputState::new(window, cx).default_value(text)),
+                    input: cx.new(|cx| InputState::new(window, cx).default_value(text.clone())),
                     null: Rc::new(Cell::new(null)),
+                    first: (text, null),
                 }
             })
             .collect(),
     );
     let focused = Rc::new(Cell::new(false));
+    // Values already sent are with the run, not in the dialog.
+    let at_risk = {
+        let (tx, fields) = (tx.clone(), Rc::clone(&fields));
+        move |cx: &App| tx.is_empty() && !tx.is_closed() && fields.iter().any(|f| f.touched(cx))
+    };
+    let held = open_work::hold(Work::Params, at_risk, window, cx);
+    let slot = held.dialog();
     window.defer(cx, move |window, cx| {
-        window.open_dialog(cx, move |dialog, window, cx| {
+        held.open(window, cx, move |dialog, window, cx| {
             if !focused.replace(true)
                 && let Some(first) = fields.first()
             {
@@ -133,7 +149,7 @@ pub fn ask_params(
                 )
         });
     });
-    rx
+    (rx, slot)
 }
 
 // One placeholder's line: its label, the field it is named by, and the NULL toggle.

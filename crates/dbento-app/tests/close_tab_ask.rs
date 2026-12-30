@@ -115,7 +115,8 @@ fn closing_an_edited_saved_query_offers_save_discard_and_keep(cx: &mut TestAppCo
         Some("Changes to a.sql are not saved.")
     );
     assert!(present(cx, o.win, "discard-save"));
-    assert!(present(cx, o.win, "discard-close"));
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Discard"));
     click_id(cx, o.win, "discard-keep");
     assert_eq!(tabs(cx, &o), n, "Keep keeps the tab");
     assert_eq!(fs::read_to_string(&file).unwrap(), "SELECT 1");

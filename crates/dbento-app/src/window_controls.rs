@@ -15,8 +15,8 @@ use std::rc::Rc;
 /// The title bar's close action, shared by the kit's button and the copy above dialogs.
 pub type CloseAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-// Clear of any realistic stack of dialogs, which take priority 10 plus their depth.
-const ABOVE_DIALOGS: usize = 1_000;
+// Above every dialog of the stack: one painted later would take the focus on a press here.
+const ABOVE_DIALOGS: usize = gpui_kit::base::TOP_PRIORITY;
 
 /// The controls a window draws itself beside the always-present close button.
 #[non_exhaustive]

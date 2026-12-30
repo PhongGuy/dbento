@@ -200,8 +200,10 @@ fn close_others_speaks_of_one_tab_when_one_closes(cx: &mut TestAppContext) {
     });
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing the tab drops them.")
+        Some("Closing the tab drops it.")
     );
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Discard"));
 }
 
 #[gpui_kit::test]

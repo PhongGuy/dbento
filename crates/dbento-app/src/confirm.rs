@@ -23,6 +23,7 @@ use gpui_kit::{
 };
 
 use crate::carriage_return::{Code, ReturnMarks, code_ranges, shown_ranges};
+use crate::open_work::{self, DialogSlot, Work};
 use crate::pick_row::{ConnectionPick, pick_row};
 use crate::scroll::ScrollArea as _;
 use crate::staged::PREVIEW_LINES;
@@ -358,17 +359,8 @@ pub struct Asked {
     pub answer: async_channel::Receiver<usize>,
     /// The ranges of the shown SQL coloured as code where the grammar reads a comment.
     pub code: Vec<Range<usize>>,
-    buttons: Rc<Vec<FocusHandle>>,
-}
-
-impl Asked {
-    /// Closes the dialog while one of its buttons holds focus. Focus elsewhere means another
-    /// dialog sits on top, and closing then would take the wrong one.
-    pub fn close(&self, window: &mut Window, cx: &mut App) {
-        if self.buttons.iter().any(|h| h.is_focused(window)) {
-            window.close_dialog(cx);
-        }
-    }
+    /// Closes the dialog unanswered, wherever it is on the stack.
+    pub dialog: DialogSlot,
 }
 
 /// Opens the modal over `window` on the next effect cycle, so a popup menu that restores focus
@@ -402,10 +394,11 @@ fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut
     // One focus handle per button for the dialog's life, so Enter can tell which one holds focus.
     let handles: Rc<Vec<FocusHandle>> =
         Rc::new(spec.choices.iter().map(|_| cx.focus_handle()).collect());
+    let slot = DialogSlot::default();
     let asked = Asked {
         answer: rx,
         code: code.clone(),
-        buttons: Rc::clone(&handles),
+        dialog: slot.clone(),
     };
     window.defer(cx, move |window, cx| {
         // The builder runs every frame, so the preview's editor is made once, here, and each
@@ -415,7 +408,7 @@ fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut
             .sql
             .as_ref()
             .map(|sql| code_preview(sql, language, code, window, cx));
-        window.open_dialog(cx, move |dialog, window, cx| {
+        slot.open(window, cx, move |dialog, window, cx| {
             // Once the first frame holding the buttons is drawn, focus the first button (Cancel
             // beside a danger choice), so Space never answers Run.
             if !focused.replace(true) {
@@ -783,8 +776,16 @@ pub fn ask_text_confirming(
     let input = cx.new(|cx| InputState::new(window, cx).default_value(spec.initial.clone()));
     let focused = Rc::new(Cell::new(false));
     let problem: Rc<RefCell<Option<Shown>>> = Rc::default();
+    // A text already sent is with whoever asked, not in the dialog.
+    let at_risk = {
+        let (tx, input, initial) = (tx.clone(), input.clone(), spec.initial.clone());
+        move |cx: &App| {
+            tx.is_empty() && !tx.is_closed() && input.read(cx).value() != initial.as_str()
+        }
+    };
+    let held = open_work::hold(Work::Name(spec.title.clone()), at_risk, window, cx);
     window.defer(cx, move |window, cx| {
-        window.open_dialog(cx, move |dialog, window, cx| {
+        held.open(window, cx, move |dialog, window, cx| {
             if !focused.replace(true) {
                 input.update(cx, |i, cx| {
                     i.focus(window, cx);

@@ -149,6 +149,8 @@ fn disconnect_with_staged_edits_asks_first(cx: &mut TestAppContext) {
         wait_real(cx, "the question", |cx| {
             present(cx, o.win, "confirm-dialog")
         });
+        let button = label_of(cx, o.win, "discard-close");
+        assert_eq!(button.as_deref(), Some("Discard"));
         click_id(cx, o.win, answer);
         assert_eq!(m.read_with(cx, |m, _| m.edits().len()), staged, "{answer}");
         assert_eq!(

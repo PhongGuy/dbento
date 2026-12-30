@@ -176,7 +176,7 @@ fn text_in_an_open_editor_is_staged_and_asked_about(cx: &mut TestAppContext) {
             let at = format!("{way:?}, record: {record}");
             assert!(!left(cx, &o), "{at} waits for the answer");
             let says = label_of(cx, o.win, "confirm-detail");
-            assert_eq!(says, Some(format!("{} drops them.", way.verb())), "{at}");
+            assert_eq!(says, Some(format!("{} drops it.", way.verb())), "{at}");
             click_id(cx, o.win, "discard-keep");
             let m = o.model(cx);
             let cell = m.read_with(cx, |m, _| m.edits().cell(0, 1).cloned());
@@ -225,7 +225,7 @@ fn an_open_cell_editor_beside_a_typed_filter_still_asks(cx: &mut TestAppContext)
         leave(cx, &o, way, &db, other.ws.dir());
         assert!(!left(cx, &o), "{way:?} waits for the answer");
         let says = label_of(cx, o.win, "confirm-detail");
-        let want = format!("{} drops them.", way.verb());
+        let want = format!("{} drops it.", way.verb());
         assert_eq!(says, Some(want), "{way:?} names the edit alone");
         click_id(cx, o.win, "discard-keep");
         let cell = (o.model(cx)).read_with(cx, |m, _| m.edits().cell(0, 1).cloned());

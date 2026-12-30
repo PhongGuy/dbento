@@ -75,6 +75,8 @@ fn quit_asks_while_a_statement_runs_and_close_cancels_it(cx: &mut TestAppContext
         asked(cx, &o).as_deref(),
         Some("Closing Dbento cancels the statement running in Query 1.")
     );
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Close"));
     assert!(!closed(cx));
     click_id(cx, o.win, "discard-close");
     wait_real(cx, "the window to close", closed);
@@ -140,8 +142,10 @@ fn staged_edits_and_a_running_statement_share_one_question(cx: &mut TestAppConte
     quit(cx, &o);
     assert_eq!(
         asked(cx, &o).as_deref(),
-        Some("Closing Dbento drops them. Closing Dbento cancels the statement running in Query 2.")
+        Some("Closing Dbento drops it. Closing Dbento cancels the statement running in Query 2.")
     );
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Discard"));
     click_id(cx, o.win, "discard-close");
     wait_real(cx, "the window to close", closed);
 }
@@ -159,6 +163,8 @@ fn disconnect_asks_while_a_statement_runs_on_that_connection(cx: &mut TestAppCon
         asked(cx, &o).as_deref(),
         Some("Disconnecting cancels the statement running in Query 1.")
     );
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Disconnect"));
     click_id(cx, o.win, "discard-keep");
     assert!(m.read_with(cx, |m, _| m.running() && m.events().is_some()));
     disconnect(cx, &o, "lite");

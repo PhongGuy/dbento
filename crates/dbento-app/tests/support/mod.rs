@@ -1314,6 +1314,29 @@ impl FileOpened {
             .read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
         wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
     }
+    /// Types `sql` into a new tab on connection `name` and waits for its draft on disk.
+    pub fn draft_on(&self, cx: &mut TestAppContext, name: &str, sql: &str) {
+        self.tab_on(cx, name);
+        let tab = self.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+        cx.update_window(self.win, |_, w, cx| {
+            tab.update(cx, |t, cx| t.set_sql(sql, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(dbento_app::drafts::DRAFT_DEBOUNCE);
+        let dir = (self.shell).read_with(cx, |s, _| s.workspace().unwrap().dir().to_path_buf());
+        let drafts = dbento_app::drafts::Drafts::new(self.paths().drafts);
+        wait_real(cx, "the draft", |_| {
+            drafts.load(&dir).iter().any(|d| d.sql == sql)
+        });
+    }
+    /// The SQL of every open tab, in strip order.
+    pub fn sqls(&self, cx: &mut TestAppContext) -> Vec<String> {
+        (self.shell).read_with(cx, |s, cx| {
+            s.tabs().iter().map(|t| t.read(cx).sql(cx)).collect()
+        })
+    }
     pub fn close_workspace(&self, cx: &mut TestAppContext) {
         let shell = self.shell.clone();
         cx.update_window(self.win, |_, w, cx| {

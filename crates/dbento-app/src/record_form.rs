@@ -256,6 +256,14 @@ impl RecordForm {
         self.error.as_deref()
     }
 
+    /// Whether the open field's text could be staged as it stands; true with none open.
+    pub fn stages(&self, cx: &App) -> bool {
+        let Some(field) = self.editing.and_then(|col| self.field_at(col, cx)) else {
+            return true;
+        };
+        self.typed_value(&field, cx).is_ok()
+    }
+
     /// Whether a field's Revert takes clicks: no save is in flight.
     pub fn revert_live(&self, cx: &App) -> bool {
         self.model.read(cx).save_state() == SaveState::Idle
@@ -278,6 +286,12 @@ impl RecordForm {
             .find(|f| f.col == col)
     }
 
+    /// What the editor's text stages over the open `field`: None for no change.
+    fn typed_value(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
+        let text = self.editor.read(cx).value();
+        parse_edit(&text, &field.value, edits_as_bytes(field))
+    }
+
     /// Closes the editor, staging its text through `set_value` (one undo step) when `stage`.
     /// With `keep_bad`, text that does not parse keeps it open with the error instead.
     fn end_edit(
@@ -292,8 +306,7 @@ impl RecordForm {
         };
         // A field gone with its row has nothing to stage into.
         if stage && let Some(field) = self.field_at(col, cx) {
-            let text = self.editor.read(cx).value().to_string();
-            match parse_edit(&text, &field.value, edits_as_bytes(&field)) {
+            match self.typed_value(&field, cx) {
                 Ok(Some(value)) => {
                     let (stmt, row) = (self.stmt, self.row);
                     self.model.update(cx, |m, cx| {

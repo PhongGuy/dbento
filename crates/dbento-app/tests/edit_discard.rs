@@ -200,7 +200,7 @@ fn typing_in_the_editor_asks_and_keep_restores_the_browse_sql(cx: &mut TestAppCo
     dialog(cx, &o);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("They have not been saved to the database.")
+        Some("Not saved to the database yet.")
     );
     click(cx, &o, "discard-keep");
     let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());

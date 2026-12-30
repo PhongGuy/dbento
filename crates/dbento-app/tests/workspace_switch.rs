@@ -303,7 +303,7 @@ fn closing_the_workspace_with_staged_edits_asks_and_keep_keeps_it(cx: &mut TestA
     });
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Closing the workspace drops them.")
+        Some("Closing the workspace drops it.")
     );
     click_id(cx, o.win, "discard-keep");
     assert_eq!(current(cx, &o), Some(real(o.fx.dir.path())));
