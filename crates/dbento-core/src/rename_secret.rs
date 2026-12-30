@@ -161,25 +161,17 @@ fn groups(pairs: Vec<SecretRename>) -> Vec<Vec<SecretRename>> {
 /// The largest snapshot `seen_text` returns, in bytes.
 pub const SEEN_TEXT_MAX: usize = 256 * 1024;
 
-/// The text the app keeps as `ws`'s last-seen connection list: its validated dbento.toml
-/// re-serialized without comments. None when serializing fails, the result is over
-/// SEEN_TEXT_MAX bytes, or it does not validate again as a workspace with the same declared names.
+/// The text the app keeps as `ws`'s last-seen connection list: its dbento.toml without comments,
+/// folders and colours, and with every value that may hold a login withheld. None when that is
+/// over SEEN_TEXT_MAX bytes.
 pub fn seen_text(ws: &Workspace) -> Option<String> {
-    // A round trip through a plain table keeps every key but no comment, so nothing a user
-    // wrote beside a setting ends up in the app's state file.
-    let table: toml::Table = toml::from_str(ws.source_text()).ok()?;
-    let text = toml::to_string(&table).ok()?;
-    if text.len() > SEEN_TEXT_MAX {
-        return None;
-    }
-    let back = seen_workspace(&text, ws)?;
-    let same = back.connections().len() == ws.connections().len()
-        && back
-            .connections()
-            .iter()
-            .zip(ws.connections())
-            .all(|(a, b)| a.name() == b.name());
-    same.then_some(text)
+    clean_seen(ws.source_text())
+}
+
+/// A stored list as [`seen_text`] writes one, whichever version stored it; a clean one comes back
+/// as it is. None when it is not TOML or is over SEEN_TEXT_MAX bytes.
+pub fn clean_seen(text: &str) -> Option<String> {
+    withheld_text(text).filter(|clean| clean.len() <= SEEN_TEXT_MAX)
 }
 
 /// `text` validated as an earlier dbento.toml of `current`'s folder, so `secret_renames`

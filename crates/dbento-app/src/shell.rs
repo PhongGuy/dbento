@@ -16,15 +16,16 @@ use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ColumnFilter,
     ConnectionSpec, Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind,
-    FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey,
-    ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow, QueryFileError, QueryLanguage,
-    RelationKind, RelationRef, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
-    SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
-    WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow, bind_ca,
-    bind_key_from_disk, connect, display_key, file_session_dir, file_workspace, move_secret,
-    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
-    resolve_key_passphrase, resolve_secret, secret_env_var, seen_text, sniff, suggested_file_name,
-    team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, MASK_VERSION,
+    ObjectKey, ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow, QueryFileError,
+    QueryLanguage, RelationKind, RelationRef, SavedQuery, Secret, SecretError, SecretKey,
+    ServerUrl, SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem,
+    WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
+    bind_ca, bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
+    move_secret, plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca,
+    read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var, seen_text, sniff,
+    suggested_file_name, team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key,
+    write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -1483,6 +1484,13 @@ impl Shell {
         .detach();
     }
 
+    /// Writes the state file once with nothing changed, off the UI thread: loading it withheld
+    /// what an older app left in it. An older `.bad` file, which may hold the same, goes first.
+    pub fn clean_state(&mut self, cx: &mut Context<Self>) {
+        self.state_file.drop_bad_first();
+        self.update_saved(|_| {}, cx);
+    }
+
     // Writes any state change no writer has reached yet, now and on this thread, for a window
     // about to close, which may end the process before a background write lands.
     fn flush_saved(&mut self) {
@@ -1532,6 +1540,7 @@ impl Shell {
                 .map(|s| s.read(cx).collapsed_paths())
                 .unwrap_or_default(),
             seen: self.seen.clone(),
+            seen_masked: self.seen.as_ref().map(|_| MASK_VERSION),
             pin_epoch: PIN_EPOCH,
         };
         if self.file.is_some() {

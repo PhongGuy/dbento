@@ -10,6 +10,11 @@ use toml::{Table, Value};
 /// What stands in place of a withheld text.
 pub const WITHHELD: &str = "(withheld)";
 
+/// The version of what [`withheld_text`] withholds. Raise it whenever a key joins [`JUDGED`] or
+/// `holds_login` learns something new, so lists stored before that are cleaned again.
+#[doc(hidden)]
+pub const MASK_VERSION: u32 = 1;
+
 /// A field that may hold a login: its key, never its value.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,7 +297,8 @@ impl ConnectionConfig {
     }
 }
 
-/// The one predicate behind the masks and [`ConnectionConfig::login_fields`].
+/// The one predicate behind the masks and [`ConnectionConfig::login_fields`]. A change that flags
+/// more raises [`MASK_VERSION`].
 fn holds_login(kind: FieldKind, text: &str) -> bool {
     match kind {
         FieldKind::Host => {

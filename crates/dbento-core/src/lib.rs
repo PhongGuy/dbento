@@ -20,8 +20,8 @@ pub use file_open::{
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
 pub use dbento_workspace::{
-    FieldKind as LoginFieldKind, LandError, Landing, Over, WITHHELD, busy_hint, refuse_database,
-    shown as shown_field,
+    FieldKind as LoginFieldKind, LandError, Landing, MASK_VERSION, Over, WITHHELD, busy_hint,
+    refuse_database, shown as shown_field,
 };
 #[doc(hidden)]
 pub use session::{refuse_login_host, withheld::login_shown};
@@ -111,8 +111,8 @@ mod rename_secret;
 pub use rename_secret::{
     Adopted, AiFollow, ClosedRenames, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename,
     SshAdopted, SshPasswordMove, adopt_secret, adopt_ssh_secrets, ai_follow, ai_password_move,
-    apply_ai_follow, apply_proxy_follow, closed_renames, proxy_follow, proxy_password_move,
-    secret_renames, seen_text, seen_workspace,
+    apply_ai_follow, apply_proxy_follow, clean_seen, closed_renames, proxy_follow,
+    proxy_password_move, secret_renames, seen_text, seen_workspace,
 };
 
 mod ca;
