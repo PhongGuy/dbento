@@ -3,7 +3,7 @@ use crate::support::opened;
 use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::drafts::Drafts;
 use dbento_app::file_lock::try_take;
-use dbento_app::persist::{ChangeQueue, load_json};
+use dbento_app::persist::{ChangeQueue, load_json, load_shared_json};
 use dbento_core::{History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{AppContext as _, TestAppContext};
 use std::collections::BTreeMap;
@@ -97,6 +97,56 @@ fn the_lock_file_stays_empty_and_free_and_only_a_write_makes_it() {
     queue.write().unwrap();
     assert_eq!(std::fs::read(lock_of(&path)).unwrap(), b"");
     drop(held(&path));
+}
+
+#[test]
+fn a_corrupt_file_that_cannot_be_set_aside_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    std::fs::write(&path, "not json").unwrap();
+    std::fs::create_dir(path.with_file_name("state.json.bad")).unwrap();
+    let queue = ChangeQueue::<Names>::new(path.clone());
+    add(&queue, "a");
+    assert!(queue.write().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+}
+
+#[test]
+fn a_start_moves_no_file_that_another_process_made_good_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    std::fs::write(&path, "not json").unwrap();
+    let lock = held(&path);
+    let loaded = std::thread::scope(|s| {
+        let load = s.spawn(|| load_shared_json::<Names>(&path, LONG));
+        std::thread::sleep(Duration::from_millis(200));
+        // Straight to its place, as a save does, with the lock still held.
+        let good = path.with_file_name("good");
+        std::fs::write(&good, r#"{"a":1}"#).unwrap();
+        std::fs::rename(good, &path).unwrap();
+        drop(lock);
+        load.join().unwrap()
+    });
+    assert_eq!(loaded.recovered, None);
+    assert_eq!(loaded.value.len(), 1);
+    assert!(!path.with_file_name("state.json.bad").exists());
+}
+
+#[test]
+fn a_start_leaves_a_corrupt_file_while_another_process_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    std::fs::write(&path, "not json").unwrap();
+    let lock = held(&path);
+    let wait = Duration::from_millis(50);
+    let loaded = load_shared_json::<Names>(&path, wait);
+    assert!(loaded.recovered.is_some() && loaded.value.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    drop(lock);
+    let loaded = load_shared_json::<Names>(&path, LONG);
+    assert!(loaded.recovered.is_some());
+    let bad = path.with_file_name("state.json.bad");
+    assert_eq!(std::fs::read(bad).unwrap(), b"not json");
 }
 
 #[gpui_kit::test]
