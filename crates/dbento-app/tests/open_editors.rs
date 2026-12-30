@@ -3,11 +3,13 @@
 use crate::late_open::agreed;
 use crate::support::filter::FIELD;
 use crate::support::{
-    LONG, Opened, app_sqlite, click_id, fixture, label_of, launched, present, wait_real,
+    LONG, Opened, app_sqlite, click_id, file_opened, fixture, label_of, launched, present,
+    wait_real,
 };
 use dbento_app::record_form::RecordForm;
 use dbento_app::shell::Shell;
-use dbento_core::{EditValue, RelationKind};
+use dbento_app::staged::GridRow;
+use dbento_core::{EditValue, RelationKind, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, TestAppContext, Window};
 use std::path::Path;
@@ -314,12 +316,16 @@ pub(crate) fn inspector_form(cx: &mut TestAppContext, o: &Opened) -> Entity<Reco
 }
 // Selects table row 0 and types text that cannot be staged into the inspector's `pic`.
 pub(crate) fn type_in_inspector(cx: &mut TestAppContext, o: &Opened) {
+    type_in_inspector_on(cx, o, 0);
+}
+// As `type_in_inspector`, on table row `row`.
+fn type_in_inspector_on(cx: &mut TestAppContext, o: &Opened, row: usize) {
     click_id(cx, o.win, "inspector-toggle");
     let table = (o.shell).read_with(cx, |s, cx| {
         let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
         pane.table().clone()
     });
-    table.update(cx, |t, cx| t.set_selected_cell(0, 1, cx));
+    table.update(cx, |t, cx| t.set_selected_cell(row, 1, cx));
     cx.run_until_parked();
     click_id(cx, o.win, ("inspector-value", 2usize));
     type_text(cx, o, "zz");
@@ -586,4 +592,100 @@ fn a_save_leaves_text_that_cannot_be_staged_in_its_field(cx: &mut TestAppContext
     });
     assert_eq!(field(cx, &o), Some((2, "zz".into())));
     o.model(cx).update(cx, |m, cx| m.rollback(cx));
+}
+
+#[gpui_kit::test]
+fn disconnecting_names_a_field_that_goes_with_the_new_rows(cx: &mut TestAppContext) {
+    // The new row comes first in the grid, so row 1 is a loaded one.
+    for row in [0, 1] {
+        let o = clicked(cx, "");
+        let m = o.model(cx);
+        let new = m.update(cx, |m, cx| m.duplicate_row(GridRow::Loaded(0), cx));
+        assert_eq!(new, Some(0), "a new row is staged");
+        cx.run_until_parked();
+        type_in_inspector_on(cx, &o, row);
+        let kept = Some((2, "zz".to_owned()));
+        let disconnect = |cx: &mut TestAppContext| {
+            act(cx, &o, |s, w, cx| s.disconnect("lite", w, cx));
+            wait_real(cx, "the question", |cx| present(cx, o.win, "discard-keep"));
+        };
+        disconnect(cx);
+        assert_eq!(
+            label_of(cx, o.win, "confirm-detail").as_deref(),
+            Some(
+                "Disconnecting drops it. Disconnecting drops text in an open field that cannot \
+                 be staged."
+            ),
+            "row {row}"
+        );
+        click_id(cx, o.win, "discard-keep");
+        assert_eq!(inspected(cx, &o), kept, "row {row}: Keep");
+        assert_eq!(staged(cx, &o), 1, "row {row}: Keep");
+        disconnect(cx);
+        click_id(cx, o.win, "discard-close");
+        assert_eq!(inspected(cx, &o), None, "row {row}: Discard");
+        assert_eq!(staged(cx, &o), 0, "row {row}: Discard");
+    }
+}
+
+#[gpui_kit::test]
+fn disconnecting_keeps_a_field_open_when_no_row_goes(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    let m = o.model(cx);
+    assert!(
+        m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)),
+        "the cell stages"
+    );
+    type_in_inspector(cx, &o);
+    act(cx, &o, |s, w, cx| s.disconnect("lite", w, cx));
+    wait_real(cx, "the question", |cx| present(cx, o.win, "discard-keep"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Disconnecting drops it.")
+    );
+    click_id(cx, o.win, "discard-close");
+    assert_eq!(staged(cx, &o), 0);
+    assert_eq!(inspected(cx, &o), Some((2, "zz".into())), "its text stays");
+}
+
+// Unlock counts typed text as Disconnect does, but a locked file never has any.
+#[gpui_kit::test]
+fn a_locked_file_opens_no_editor_that_unlock_could_drop(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("t.sqlite");
+    let made = rusqlite::Connection::open(&db).unwrap();
+    made.execute_batch(T).unwrap();
+    drop(made);
+    let o = file_opened(cx, &std::fs::canonicalize(&db).unwrap());
+    let rel = RelationRef::new("main", "t");
+    cx.update_window(o.win, |_, w, cx| {
+        (o.shell).update(cx, |s, cx| {
+            s.open_relation(0, &rel, RelationKind::Table, w, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    wait_real(cx, "the browse", |cx| {
+        m.read_with(cx, |m, _| m.browse_result() && !m.running())
+    });
+    cx.run_until_parked();
+    let pane = tab.read_with(cx, |t, _| t.results_pane().clone());
+    let form = pane.read_with(cx, |p, _| p.record_form().clone());
+    let opens = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            let cell = pane.update(cx, |p, cx| p.begin_edit(0, 2, w, cx));
+            (cell, form.update(cx, |f, cx| f.begin_edit(1, w, cx)))
+        })
+        .unwrap()
+    };
+    assert_eq!(opens(cx), (false, false), "locked");
+    click_id(cx, o.win, "unlock-file");
+    assert!(!present(cx, o.win, "discard-keep"), "nothing to ask about");
+    wait_real(cx, "the unlock", |cx| {
+        m.read_with(cx, |m, _| m.read_only() == Some(false))
+    });
+    cx.run_until_parked();
+    assert_eq!(opens(cx), (true, true), "unlocked, both open");
 }

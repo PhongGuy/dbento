@@ -322,8 +322,9 @@ impl Shell {
     }
 
     // What retiring the sessions of `conn` would lose, with what is typed in open cell and field
-    // editors staged first. The tabs stay open, and with them what is typed in the value panel
-    // and in fields whose text cannot be staged.
+    // editors staged first. The tabs stay open, and with them what is typed in the value panel.
+    // A field whose text cannot be staged stays too, unless new rows go with the staged edits:
+    // that shifts the grid's rows, which drops the field on whichever row it is.
     fn retire_risks(
         &self,
         conn: &str,
@@ -332,8 +333,11 @@ impl Shell {
     ) -> Vec<TabRisk> {
         let tabs = self.tabs_on(conn, cx);
         let risk = |tab: &Entity<QueryTab>| {
-            settle(tab, window, cx);
-            let mut risk = self.tab_risk(tab, Vec::new(), cx);
+            let mut fields = settle(tab, window, cx);
+            if tab.read(cx).model().read(cx).edits().inserted() == 0 {
+                fields.clear();
+            }
+            let mut risk = self.tab_risk(tab, fields, cx);
             risk.drafts.clear();
             risk
         };
@@ -353,8 +357,10 @@ fn retire_question(
         0 => plain,
         n => (discard_title(n), "Discard"),
     };
+    let [_, fields] = typed_detail(verb, risks);
     let detail = sentences([
         (staged > 0).then(|| discard_drops(verb, staged)),
+        fields,
         running_detail(verb, &running(risks)),
         exports_detail(verb, risks),
     ]);
