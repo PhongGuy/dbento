@@ -454,6 +454,40 @@ fn a_confirmed_write_cut_before_it_was_heard_of_is_recorded_as_unknown(cx: &mut 
     }
 }
 
+/// The tab knows a confirmed write from its answer and records it as it leaves, so the start it
+/// never heard of, told while the session closes, adds no second entry.
+#[gpui_kit::test]
+fn a_confirmed_write_told_again_in_the_drain_is_recorded_once(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    for replaced in [false, true] {
+        let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let (m, path) = logged_on(cx, spec(&fx, "lite"), dir.path());
+        m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+        wait_real(cx, "the question", |cx| {
+            m.read_with(cx, |m, _| m.confirm().is_some())
+        });
+        m.update(cx, |m, cx| m.answer(true, cx));
+        // The app is not pumped, so the delete's start stays queued.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while fx.count("SELECT count(*) FROM t") > 0 {
+            assert!(std::time::Instant::now() < deadline, "the delete never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let closing = m.update(cx, |m, cx| {
+            if replaced {
+                m.run("SELECT 1".into(), cx);
+            }
+            m.close(cx)
+        });
+        let drained = cx.executor().spawn(closing.wait());
+        wait_real(cx, "the session to close", |_| drained.is_ready());
+        let mut deletes = entries(&path);
+        deletes.retain(|e| e.sql() == "DELETE FROM t");
+        assert_eq!(deletes.len(), 1, "replaced {replaced}: {deletes:?}");
+        assert_eq!(deletes[0].outcome(), &failed(CUT_WRITE));
+    }
+}
+
 #[gpui_kit::test]
 fn a_write_replaced_at_its_question_is_recorded_as_cancelled(cx: &mut TestAppContext) {
     let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());

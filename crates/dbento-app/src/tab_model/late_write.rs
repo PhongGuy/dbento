@@ -1,7 +1,7 @@
 //! History entries for writes that start as their tab lets its runner go. The model hears no
 //! event of a retired runner, so its `Closing` passes them here and the history log gets them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -14,8 +14,8 @@ use super::{Aftermath, TabModel, history_sql};
 use crate::history::{HistoryLog, history_outcome};
 use crate::runner::{Event, StatementEnd, StopReason};
 
-/// How long a write's own end is waited for before it is recorded in doubt; well inside the time
-/// a quit gives its sessions, so a server that never answers costs no entry.
+/// How long a write's own end is waited for before it is recorded in doubt, counted from the first
+/// write held, so a later one gets less; well inside the time a quit gives its sessions.
 const END_WAIT: Duration = Duration::from_secs(3);
 
 /// A `Closing`'s way to the history: it can be dropped at any time, which records what is held.
@@ -86,12 +86,15 @@ struct LateWrites {
     engine: Option<Engine>,
     /// The statements that already have their entry, by run and index.
     recorded: HashSet<(u64, usize)>,
+    /// The text of those recorded as saved, for which a late failure is one more entry.
+    saved: HashMap<(u64, usize), String>,
     held: Vec<Held>,
 }
 
 impl LateWrites {
     /// Takes in one event and returns the entries that are now settled. An end is held until its
-    /// run is over, since settling it may still fail.
+    /// run or the wait is over, since settling it may still fail; a failure told after that is one
+    /// more entry, as it is in an open tab.
     fn hear(&mut self, event: Event) -> Vec<HistoryEntry> {
         if let Event::Executing {
             run_id,
@@ -128,11 +131,15 @@ impl LateWrites {
             message,
         } = event
         {
+            let message = format!("after the statement: {message}");
+            let failed = HistoryOutcome::Failed { message };
+            if let Some(sql) = self.saved.remove(&(run_id, stmt)) {
+                return vec![self.entry(SystemTime::now(), &sql, Duration::ZERO, failed)];
+            }
             if let Some((outcome, _)) = self.find(run_id, stmt).and_then(|h| h.end.as_mut())
                 && matches!(outcome, HistoryOutcome::Ok { .. })
             {
-                let message = format!("after the statement: {message}");
-                *outcome = HistoryOutcome::Failed { message };
+                *outcome = failed;
             }
         } else if let Event::RunDone { run_id } = event {
             return self.release(|h| h.run_id == run_id);
@@ -152,23 +159,30 @@ impl LateWrites {
         let (ended, held) = std::mem::take(&mut self.held).into_iter().partition(ended);
         self.held = held;
         let ended: Vec<Held> = ended;
-        ended.into_iter().map(|h| self.entry(h)).collect()
+        ended.into_iter().map(|h| self.settled(h)).collect()
     }
 
-    fn entry(&self, held: Held) -> HistoryEntry {
+    fn settled(&mut self, held: Held) -> HistoryEntry {
         let (outcome, elapsed) = held.end.clone().unwrap_or_else(|| {
             let waited = held.at.elapsed().unwrap_or_default();
             (held.outcome(None, self.engine), waited)
         });
-        let sql = history_sql(&held.sql);
-        HistoryEntry::new(
-            held.at,
-            &self.workspace,
-            &self.connection,
-            sql,
-            elapsed,
-            outcome,
-        )
+        let entry = self.entry(held.at, &held.sql, elapsed, outcome);
+        if matches!(entry.outcome(), HistoryOutcome::Ok { .. }) {
+            self.saved.insert((held.run_id, held.stmt), held.sql);
+        }
+        entry
+    }
+
+    fn entry(
+        &self,
+        at: SystemTime,
+        sql: &str,
+        elapsed: Duration,
+        outcome: HistoryOutcome,
+    ) -> HistoryEntry {
+        let sql = history_sql(sql);
+        HistoryEntry::new(at, &self.workspace, &self.connection, sql, elapsed, outcome)
     }
 
     /// Records into `log` what `events` tells, until their sender is gone or the wait is over.
@@ -208,11 +222,22 @@ impl TabModel {
     pub(super) fn late_log(&self, cx: &mut Context<Self>) -> Option<LateLog> {
         let log = self.history.clone()?;
         let shown = self.results.iter().map(|r| (self.run_id, r.stmt));
+        // A continuation and an explain have no entry a late failure could belong to.
+        let ended = self.results.iter().filter(|r| {
+            let saved = matches!(
+                r.store.end(),
+                Some(StatementEnd::Complete(_) | StatementEnd::Truncated(_))
+            );
+            saved && r.plan.is_none() && self.append.is_none()
+        });
         let writes = LateWrites {
             workspace: self.spec.workspace.dir().to_owned(),
             connection: self.spec.connection.clone(),
             engine: self.spec_engine(),
             recorded: shown.chain(self.replaced_write).collect(),
+            saved: ended
+                .map(|r| ((self.run_id, r.stmt), r.sql.clone()))
+                .collect(),
             held: Vec::new(),
         };
         let (events, heard) = async_channel::unbounded();
@@ -246,6 +271,7 @@ mod tests {
             connection: "pg".into(),
             engine: Some(Engine::Postgres),
             recorded: recorded.iter().copied().collect(),
+            saved: HashMap::new(),
             held: Vec::new(),
         }
     }
@@ -327,19 +353,36 @@ mod tests {
 
     #[test]
     fn a_finished_write_whose_settling_fails_is_recorded_once_as_failed() {
-        let boom = Event::SettleFailed {
-            run_id: Some(3),
-            stmt: Some(0),
-            message: "boom".into(),
-        };
         let events = vec![
             starts(3, 0, INSERT, true),
             ends(3, 0, complete()),
-            boom,
+            boom(3, 0),
             Event::RunDone { run_id: 3 },
         ];
         let wanted = failed("after the statement: boom");
         assert_eq!(told(late(&[]), events), [(INSERT.into(), wanted)]);
+    }
+
+    fn boom(run_id: u64, stmt: usize) -> Event {
+        Event::SettleFailed {
+            run_id: Some(run_id),
+            stmt: Some(stmt),
+            message: "boom".into(),
+        }
+    }
+
+    #[test]
+    fn a_finished_write_recorded_early_still_gets_its_late_failure() {
+        let mut late = late(&[]);
+        late.hear(starts(3, 0, INSERT, true));
+        late.hear(ends(3, 0, complete()));
+        let early = late.release(|_| true);
+        assert_eq!(early[0].outcome(), &ok(), "the wait was over");
+        let more = late.hear(boom(3, 0));
+        assert_eq!(more.len(), 1, "{more:?}");
+        assert_eq!(more[0].sql(), INSERT);
+        assert_eq!(more[0].outcome(), &failed("after the statement: boom"));
+        assert!(late.hear(boom(3, 0)).is_empty(), "told once");
     }
 
     #[test]
@@ -381,8 +424,9 @@ mod tests {
         dir: tempfile::TempDir,
     }
 
-    /// Lets go of a tab on connection `a`, which then moves to `b` and is dropped with its log.
-    fn retired(cx: &mut TestAppContext) -> Retired {
+    /// Lets go of a tab on connection `a` that `heard` these events, which then moves to `b` and is
+    /// dropped with its log.
+    fn retired(cx: &mut TestAppContext, heard: Vec<Event>) -> Retired {
         let dir = tempfile::tempdir().unwrap();
         let toml = "dbento = 1\n[connections.a]\nengine = \"sqlite\"\npath = \"a.db\"\n\
                     [connections.b]\nengine = \"sqlite\"\npath = \"b.db\"\n";
@@ -400,6 +444,7 @@ mod tests {
         let (runner, events) = async_channel::unbounded();
         let closing = model.update(cx, |m, cx| {
             m.set_history(log);
+            heard.into_iter().for_each(|e| m.apply(e));
             let late = m.late_log(cx);
             let mut closing = m.close(cx);
             closing.events = Some(events);
@@ -425,7 +470,7 @@ mod tests {
     fn a_write_that_starts_in_the_drain_is_recorded_though_the_tab_is_gone(
         cx: &mut TestAppContext,
     ) {
-        let r = retired(cx);
+        let r = retired(cx, Vec::new());
         // One event is queued before the drain begins, the other comes while it runs.
         r.runner.try_send(starts(0, 0, INSERT, true)).unwrap();
         let drained = cx.executor().spawn(r.closing.wait());
@@ -446,7 +491,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_write_that_never_ends_is_recorded_before_the_drain_is_over(cx: &mut TestAppContext) {
-        let r = retired(cx);
+        let r = retired(cx, Vec::new());
         let drained = cx.executor().spawn(r.closing.wait());
         r.runner.try_send(starts(0, 0, INSERT, true)).unwrap();
         cx.run_until_parked();
@@ -462,8 +507,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_late_failure_of_a_statement_the_tab_recorded_as_saved_is_one_more_entry(
+        cx: &mut TestAppContext,
+    ) {
+        let cut = StatementEnd::Truncated(Outcome::complete(0));
+        let r = retired(cx, vec![starts(0, 0, INSERT, true), ends(0, 0, cut)]);
+        r.runner.try_send(boom(0, 0)).unwrap();
+        drop(r.runner);
+        let drained = cx.executor().spawn(r.closing.wait());
+        cx.run_until_parked();
+        assert!(drained.is_ready(), "the closing resolved");
+        let e = entries(r.dir.path());
+        let got: Vec<_> = e.iter().map(|e| (e.sql(), e.outcome())).collect();
+        let (late, saved) = (failed("after the statement: boom"), ok());
+        assert_eq!(got, [(INSERT, &late), (INSERT, &saved)]);
+        assert_eq!(e[0].connection(), "a");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_failure_of_a_statement_recorded_in_doubt_adds_nothing(cx: &mut TestAppContext) {
+        let r = retired(cx, vec![starts(0, 0, INSERT, true)]);
+        r.runner.try_send(boom(0, 0)).unwrap();
+        drop(r.runner);
+        drop(cx.executor().spawn(r.closing.wait()));
+        cx.run_until_parked();
+        let e = entries(r.dir.path());
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].outcome(), &failed(CUT_WRITE));
+    }
+
+    #[gpui_kit::test]
     fn a_dropped_closing_keeps_what_it_had_heard(cx: &mut TestAppContext) {
-        let r = retired(cx);
+        let r = retired(cx, Vec::new());
         r.closing
             .late
             .as_ref()
