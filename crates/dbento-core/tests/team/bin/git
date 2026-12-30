@@ -1,0 +1,4 @@
+#!/bin/sh
+# The `git` of Sandbox::wrapped: what the test put in its place, or else the real one.
+if [ "$DBENTO_TEAM_TEST_FAKE" ]; then . "$DBENTO_TEAM_TEST_FAKE"; fi
+exec "$DBENTO_TEAM_TEST_GIT" "$@"

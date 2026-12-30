@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use dbento_core::{
     BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, OpenConflict, Settle, StatePaths,
@@ -87,13 +88,20 @@ pub fn read(root: &Path, rel: &str) -> Option<String> {
     fs::read_to_string(root.join(rel)).ok()
 }
 
-/// The absolute path of the real git.
+/// The absolute path of the real git, looked up once per process.
 pub fn real_git() -> PathBuf {
-    let out = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .expect("sh runs");
-    PathBuf::from(String::from_utf8(out.stdout).expect("utf-8").trim())
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    let look = || {
+        if let Some(git) = std::env::var_os(REAL_GIT) {
+            return git.into();
+        }
+        let out = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("sh runs");
+        PathBuf::from(String::from_utf8(out.stdout).expect("utf-8").trim())
+    };
+    GIT.get_or_init(look).clone()
 }
 
 /// Where clone `w`, whose state is in the sandbox's `state`, keeps its conflicts.
@@ -154,7 +162,9 @@ impl Sandbox {
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new("git");
+        // Found once, and never the fake one. The shell of git for Windows has paths of its own.
+        let git = if cfg!(unix) { real_git() } else { "git".into() };
+        let mut cmd = Command::new(git);
         cmd.args(args).current_dir(cwd).envs(self.env());
         for who in ["AUTHOR", "COMMITTER"] {
             cmd.env(format!("GIT_{who}_NAME"), "Teammate");
@@ -240,11 +250,20 @@ impl Sandbox {
         )
     }
 
-    /// Options whose `git` runs `body` with `$real` as the real one.
+    /// Options whose `git` runs `body` with `$real` as the real one and `$fake` as a folder of its
+    /// own. That `git` is a script in the source tree, so none has to be written for each call.
     #[cfg(unix)]
     pub fn wrapped(&self, body: &str) -> GitOptions {
-        let body = format!("real='{}'\n{body}", real_git().display());
-        self.options().env("PATH", self.fake_git("fake", &body))
+        let (real, fake) = (real_git(), self.path().join("fake"));
+        let at = fake.join("body");
+        fs::create_dir_all(&fake).expect("fake dir");
+        let vars = format!("real='{}'; fake='{}'", real.display(), fake.display());
+        fs::write(&at, format!("{vars}\n{body}\n")).expect("body");
+        let opts = self.options().env(FAKE_GIT, &at).env(REAL_GIT, real);
+        if std::env::var_os(REAL_GIT).is_some() {
+            return opts;
+        }
+        opts.env("PATH", format!("{BIN}:/usr/bin:/bin"))
     }
 
     /// Whether the server `bare` has any object with this text, in its history or not.
@@ -282,6 +301,13 @@ impl Sandbox {
         self.script(&self.path().join("origin.git/hooks").join(name), body);
     }
 }
+
+/// The folder with the `git` that runs [`FAKE_GIT`], the body of a [`Sandbox::wrapped`].
+#[cfg(unix)]
+const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/team/bin");
+#[cfg(unix)]
+const FAKE_GIT: &str = "DBENTO_TEAM_TEST_FAKE";
+const REAL_GIT: &str = "DBENTO_TEAM_TEST_GIT";
 
 /// What a wrapped git leaves beside the clones to tell a test how the sync went.
 #[cfg(unix)]
@@ -385,6 +411,23 @@ pub fn at_every_call(calls: usize, work: impl Fn(usize, bool) + Sync) {
 /// eight threads each take twice as long in one process. With `--test-threads=1` they run on the
 /// main thread, one after the other, and need no process.
 pub fn alone(work: impl FnOnce()) {
+    alone_with(&[], work);
+}
+
+/// [`alone`] for a test whose syncs run a [`Sandbox::wrapped`] git. The process finds that git on
+/// its own PATH: a call that brings a PATH along is started by a fork of the whole process, during
+/// which its other threads wait, and any other call is not.
+#[cfg(unix)]
+pub fn alone_wrapped(work: impl FnOnce()) {
+    let old = std::env::var("PATH").expect("PATH");
+    let real = real_git().into_os_string();
+    alone_with(
+        &[("PATH", format!("{BIN}:{old}").into()), (REAL_GIT, real)],
+        work,
+    );
+}
+
+fn alone_with(env: &[(&str, OsString)], work: impl FnOnce()) {
     const ALONE: &str = "DBENTO_TEAM_TEST_ALONE";
     let thread = std::thread::current();
     let name = thread.name().expect("a test's thread has its name");
@@ -393,6 +436,7 @@ pub fn alone(work: impl FnOnce()) {
     }
     let out = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", name, "--nocapture"])
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env(ALONE, "1")
         .output()
         .expect("test binary runs");

@@ -606,8 +606,8 @@ fn a_held_file_never_passes_for_a_team_file_that_moved() {
 #[cfg(unix)]
 #[test]
 fn a_sync_stopped_at_any_call_never_sends_a_private_file() {
-    use crate::support::{Settled, alone, at_every_call};
-    alone(|| {
+    use crate::support::{Settled, alone_wrapped, at_every_call};
+    alone_wrapped(|| {
         let ready = Sandbox::new();
         let w = hidden(&ready);
         let mate = ready.clone_as("mate");

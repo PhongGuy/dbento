@@ -8,7 +8,7 @@ use dbento_core::{
     GitOptions, StatePaths, SyncError, SyncOutcome, push, squash_unpushed, sync_once, unpushed,
 };
 
-use crate::support::{Sandbox, binding, read, real_git, write};
+use crate::support::{Sandbox, alone_wrapped, binding, read, write};
 
 fn commit_all(sb: &Sandbox, dir: &std::path::Path) {
     sb.git(dir, &["add", "-A"]);
@@ -37,13 +37,12 @@ fn two_saves(cancel_out: bool) -> (Sandbox, PathBuf) {
 /// Options whose git counts its calls in `n` and runs `act` when `when` holds, before the call.
 fn acting(sb: &Sandbox, when: &str, act: &str) -> GitOptions {
     let body = format!(
-        "real='{}'; P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1))\n\
+        "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1))\n\
          echo $n > \"$P/n\"\nif {when}; then echo \"$*\" > \"$P/which\"; {act}; fi\n\
          exec \"$real\" \"$@\"",
-        real_git().display(),
         sb.path().display()
     );
-    sb.options().env("PATH", sb.fake_git("acting", &body))
+    sb.wrapped(&body)
 }
 
 /// The teammate pushes and another program here fetches.
@@ -120,12 +119,12 @@ fn at_every_call(act: &str) {
 
 #[test]
 fn a_fetch_during_the_squash_never_takes_a_teammate_s_query_away() {
-    at_every_call(FETCH);
+    alone_wrapped(|| at_every_call(FETCH));
 }
 
 #[test]
 fn a_commit_made_during_the_squash_stays_and_is_sent() {
-    at_every_call(COMMIT);
+    alone_wrapped(|| at_every_call(COMMIT));
 }
 
 /// The first look at a tree is in the middle of the squash.

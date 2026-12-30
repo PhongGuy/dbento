@@ -642,7 +642,7 @@ fn one_that_is_gone_or_was_sent_by_hand_is_no_longer_on_its_way() {
 #[cfg(unix)]
 #[test]
 fn a_no_stopped_at_any_call_leaves_no_file_untold() {
-    crate::support::alone(|| {
+    crate::support::alone_wrapped(|| {
         let ready = Sandbox::new();
         let w = asking(&ready);
         let (yes, away) = (question(&ready, &w), offline(&ready));
@@ -685,8 +685,8 @@ fn a_sync_stopped_right_after_its_push_is_done_with_the_yes() {
     let sb = Sandbox::new();
     let w = asking(&sb);
     let yes = question(&sb, &w);
-    let body = "case \" $* \" in *' push '*) \"$real\" \"$@\"; s=$?; touch \"${0%/*}/off\"; exit $s;; esac\n\
-                [ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+    let body = "case \" $* \" in *' push '*) \"$real\" \"$@\"; s=$?; touch \"$fake/off\"; exit $s;; esac\n\
+                [ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
     let _ = sync(&sb, &w, &sb.wrapped(body).share(yes));
     assert!(has(&sb, &[OWN, TWO]));
     assert_eq!(unsent(&sb, &w), [""; 0]);
@@ -719,8 +719,8 @@ fn a_yes_stopped_right_after_its_commit_is_a_yes() {
     let sb = Sandbox::new();
     let w = asking(&sb);
     let yes = question(&sb, &w);
-    let body = "case \" $* \" in *' commit '*) \"$real\" \"$@\"; touch \"${0%/*}/off\"; exit 0;; esac\n\
-                [ -e \"${0%/*}/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+    let body = "case \" $* \" in *' commit '*) \"$real\" \"$@\"; touch \"$fake/off\"; exit 0;; esac\n\
+                [ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
     sync(&sb, &w, &sb.wrapped(body).share(yes)).unwrap_err();
     synced(&sb, &w);
     assert!(has(&sb, &[OWN, TWO]));
