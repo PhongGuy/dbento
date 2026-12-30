@@ -174,10 +174,11 @@ fn a_number_column_refuses_a_value_that_is_none() {
 
 #[test]
 fn order_is_refused_where_text_does_not_sort_like_the_values() {
-    let ask = |op, engine, name: &str, oid| {
-        let test = ColumnTest::Cmp(op, "1".into());
+    let ask_for = |value: &str, op, engine, name: &str, oid| {
+        let test = ColumnTest::Cmp(op, value.into());
         CellTest::new(&test, &column(name, oid), Some(engine)).err()
     };
+    let ask = |op, engine, name: &str, oid| ask_for("1", op, engine, name, oid);
     for (engine, name, oid) in [
         (Engine::Postgres, "interval", Some(1186)),
         (Engine::Postgres, "inet", Some(869)),
@@ -189,7 +190,6 @@ fn order_is_refused_where_text_does_not_sort_like_the_values() {
         (Engine::Mysql, "time", None),
         (Engine::Mysql, "enum('9','10')", None),
         (Engine::Mysql, "json", None),
-        (Engine::Mssql, "datetimeoffset", None),
         (Engine::Mssql, "uniqueidentifier", None),
         (Engine::Duckdb, "VARCHAR[]", None),
         (Engine::Mongodb, "objectId", None),
@@ -216,6 +216,7 @@ fn order_is_refused_where_text_does_not_sort_like_the_values() {
         (Engine::Mysql, "varchar(20)", None),
         (Engine::Mysql, "datetime", None),
         (Engine::Mssql, "nvarchar", None),
+        (Engine::Mssql, "DATETIMEOFFSET(7)", None),
         (Engine::Duckdb, "TIMESTAMP WITH TIME ZONE", None),
         (Engine::Mongodb, "date", None),
         (Engine::Surrealdb, "datetime", None),
@@ -224,7 +225,9 @@ fn order_is_refused_where_text_does_not_sort_like_the_values() {
         (Engine::Sqlite, "TEXT", None),
         (Engine::Sqlite, "", None),
     ] {
-        assert_eq!(ask(Gt, engine, name, oid), None, "{engine:?} {name}");
+        // A date reads on each of these.
+        let got = ask_for("2026-12-28", Gt, engine, name, oid);
+        assert_eq!(got, None, "{engine:?} {name}");
     }
 }
 
@@ -629,4 +632,301 @@ fn the_z_of_a_timestamp_does_not_count() {
     assert!(p("=2026-11-23T21:47:52") && p("=2026-11-23T21:47:52Z"));
     assert!(p("<2026-11-23T21:47:52.5Z") && !p(">2026-11-23T21:47:52"));
     assert!(p("52z"), "the whole cell is searched");
+}
+
+/// How `text` answers a cell of a timestamp or date column.
+struct Clock(Engine, &'static str, Option<u32>);
+
+impl Clock {
+    const PG: Clock = Clock(Engine::Postgres, "timestamp", Some(1114));
+    const PG_ZONED: Clock = Clock(Engine::Postgres, "timestamptz", Some(1184));
+    const DUCK_ZONED: Clock = Clock(Engine::Duckdb, "TIMESTAMP WITH TIME ZONE", None);
+    const OFFSET: Clock = Clock(Engine::Mssql, "DATETIMEOFFSET(7)", None);
+    const MYSQL: Clock = Clock(Engine::Mysql, "DATETIME", None);
+
+    fn test(&self, text: &str) -> Result<CellTest, FilterTextError> {
+        let test = parse_column_filter(text).unwrap().unwrap();
+        CellTest::new(&test, &column(self.1, self.2), Some(self.0))
+    }
+    #[track_caller]
+    fn check(&self, text: &str, cell: &str, want: bool) {
+        let got = self.test(text).unwrap().passes(CellRef::Text(cell), false);
+        assert_eq!(got, want, "{:?} {}: {cell} {text}", self.0, self.1);
+    }
+}
+
+#[test]
+fn a_timestamp_reads_a_space_and_a_t_alike_and_missing_parts_as_zero() {
+    let spaced = [
+        Clock::PG,
+        Clock::MYSQL,
+        Clock(Engine::Mssql, "DATETIME2(3)", None),
+        Clock(Engine::Mssql, "SMALLDATETIME", None),
+        Clock(Engine::Duckdb, "TIMESTAMP", None),
+        Clock(Engine::Duckdb, "TIMESTAMP_NS", None),
+    ];
+    let cells = |engine: &Clock, day: &str, time: &str| match engine.0 {
+        Engine::Mongodb => format!("ISODate('{day}T{time}.000Z')"),
+        Engine::Surrealdb => format!("{day}T{time}.000000000Z"),
+        Engine::S3 => format!("{day}T{time}Z"),
+        _ => format!("{day} {time}"),
+    };
+    let lettered = [
+        Clock(Engine::Mongodb, "date", None),
+        Clock(Engine::Mongodb, "mixed", None),
+        Clock(Engine::Surrealdb, "datetime", None),
+        Clock(Engine::Surrealdb, "mixed", None),
+        Clock(Engine::S3, "timestamp", None),
+    ];
+    for on in spaced.iter().chain(&lettered) {
+        let at = |time: &str| cells(on, "2026-12-28", time);
+        for sep in ["T", " "] {
+            let half_past = |op: &str| format!("{op}2026-12-28{sep}14:30");
+            on.check(&half_past(">="), &at("15:00:00"), true);
+            on.check(&half_past(">"), &at("09:00:00"), false);
+            on.check(&half_past("<"), &at("09:00:00"), true);
+            on.check(&half_past("="), &at("14:30:00"), true);
+            on.check(&half_past(">"), &at("14:30:00"), false);
+            on.check(&half_past(">"), &at("14:30:01"), true);
+            on.check(
+                &format!("=2026-12-28{sep}14:30:00.000"),
+                &at("14:30:00"),
+                true,
+            );
+        }
+        let midnight = at("00:00:00");
+        on.check("=2026-12-28", &midnight, true);
+        on.check("!=2026-12-28", &midnight, false);
+        on.check(">2026-12-28", &midnight, false);
+        on.check("<=2026-12-28", &midnight, true);
+        on.check(">2026-12-28", &at("00:00:01"), true);
+        on.check("<=2026-12-28", &at("00:00:01"), false);
+        // Parts need not be written in full width.
+        on.check(
+            ">=2026-9-5 7:05",
+            &cells(on, "2026-09-05", "07:05:00"),
+            true,
+        );
+        on.check("<2026-9-5", &midnight, false);
+    }
+    Clock::PG.check("=2026-12-28 14:30:05.5", "2026-12-28 14:30:05.500", true);
+    Clock::PG.check(">2026-12-28 14:30:05.05", "2026-12-28 14:30:05.5", true);
+}
+
+#[test]
+fn a_value_without_an_offset_compares_with_the_clock_shown() {
+    for on in [Clock::PG_ZONED, Clock::DUCK_ZONED] {
+        for offset in ["+00", "-05", "+05:30"] {
+            let cell = format!("2024-01-02 03:04:05{offset}");
+            on.check("=2024-01-02 03:04:05", &cell, true);
+            on.check(">2024-01-02 03:04:05", &cell, false);
+            on.check(">=2024-01-02", &cell, true);
+            on.check("<2024-01-02", &cell, false);
+        }
+    }
+}
+
+#[test]
+fn a_value_with_an_offset_compares_the_instant() {
+    for on in [Clock::PG_ZONED, Clock::DUCK_ZONED, Clock::OFFSET] {
+        // The offset carries the time into the next day, month and year.
+        let cell = "2024-01-01 01:30:00+02:00";
+        on.check("=2023-12-31T23:30Z", cell, true);
+        on.check("=2023-12-31 23:30:00+00", cell, true);
+        on.check("=2023-12-31 18:30-05", cell, true);
+        on.check("=2024-01-01 05:00+05:30", cell, true);
+        on.check("=2024-01-01 01:30Z", cell, false);
+        on.check("<2024-01-01 00:00Z", cell, true);
+        on.check(">2023-12-31 23:29:59.999Z", cell, true);
+    }
+    Clock::PG_ZONED.check("=2024-03-01 00:30+01", "2024-02-29 23:30:00+00", true);
+    Clock::PG_ZONED.check("=1890-01-01 00:00Z", "1890-01-01 00:49:56+00:49:56", true);
+    let z = Clock(Engine::Mongodb, "date", None);
+    z.check(
+        "=2024-01-01 01:30+02:00",
+        "ISODate('2023-12-31T23:30:00.000Z')",
+        true,
+    );
+}
+
+#[test]
+fn a_datetimeoffset_orders_by_the_instant_and_reads_a_bare_value_as_utc() {
+    let on = Clock::OFFSET;
+    let cell = "2024-01-01 01:30:00.0000000 +02:00";
+    on.check("=2023-12-31 23:30", cell, true);
+    on.check("=2024-01-01 01:30", cell, false);
+    on.check("=2024-01-01 01:30 +02:00", cell, true);
+    on.check(&format!("={cell}"), cell, true);
+    on.check("<2024-01-01", cell, true);
+    on.check(">2023-12-31", cell, true);
+    // The clock shown is later, the instant earlier.
+    let (early, late) = ("2024-01-01 09:00:00 +09:00", "2024-01-01 01:00:00 +00:00");
+    on.check(&format!("<{late}"), early, true);
+    on.check(&format!(">{early}"), late, true);
+}
+
+#[test]
+fn an_offset_is_refused_where_the_type_has_none() {
+    for on in [
+        Clock::PG,
+        Clock::MYSQL,
+        Clock(Engine::Mysql, "TIMESTAMP", None),
+        Clock(Engine::Mssql, "DATETIME2(7)", None),
+        Clock(Engine::Duckdb, "TIMESTAMP", None),
+    ] {
+        for text in ["=2026-12-28 14:30Z", ">2026-12-28T14:30+02:00"] {
+            assert_eq!(on.test(text), Err(FilterTextError::DateTime), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_value_that_is_no_timestamp_is_refused_on_declared_types_only() {
+    let wrong = [
+        "2026",
+        "2026-12",
+        "2026-13-01",
+        "2026-02-30",
+        "2026-12-28 14",
+        "2026-12-28 24:00",
+        "2026-12-28 14:60",
+        "2026-12-28Z",
+        "2026-12-28 14:30 noon",
+        "28/12/2026",
+        "abc",
+    ];
+    for on in [
+        Clock::PG,
+        Clock::PG_ZONED,
+        Clock::DUCK_ZONED,
+        Clock::OFFSET,
+        Clock::MYSQL,
+        Clock(Engine::S3, "timestamp", None),
+    ] {
+        for text in wrong {
+            for op in [">", "="] {
+                let got = on.test(&format!("{op}{text}"));
+                assert_eq!(got, Err(FilterTextError::DateTime), "{:?} {text}", on.0);
+            }
+        }
+        assert!(on.test("2026-12").is_ok(), "plain text is searched");
+    }
+    let mongo = Clock(Engine::Mongodb, "date", None);
+    mongo.check(">2026", "ISODate('2026-01-01T00:00:00.000Z')", true);
+    let surreal = Clock(Engine::Surrealdb, "datetime", None);
+    surreal.check(">2026", "2026-01-01T00:00:00.000000000Z", true);
+    surreal.check("<2026", "2025-12-31T00:00:00.000000000Z", true);
+}
+
+#[test]
+fn a_date_column_takes_a_date_only() {
+    for (engine, oid) in [
+        (Engine::Postgres, Some(1082)),
+        (Engine::Mysql, None),
+        (Engine::Mssql, None),
+        (Engine::Duckdb, None),
+    ] {
+        let on = Clock(engine, "DATE", oid);
+        for text in ["=2026-12-28 00:00", ">2026-12", "<2026-02-30", "=abc"] {
+            assert_eq!(
+                on.test(text),
+                Err(FilterTextError::Date),
+                "{engine:?} {text}"
+            );
+        }
+        on.check("=2026-1-5", "2026-01-05", true);
+        on.check(">2026-1-5", "2026-01-06", true);
+        on.check(">2026-1-5", "2026-01-05", false);
+    }
+    // A MongoDB date is a point in time, and SQLite compares whatever text it holds.
+    assert!(
+        Clock(Engine::Mongodb, "date", None)
+            .test("=2026-12-28 10:00")
+            .is_ok()
+    );
+    assert!(Clock(Engine::Sqlite, "DATE", None).test("=abc").is_ok());
+}
+
+#[test]
+fn early_late_and_endless_timestamps_sort_like_the_values() {
+    let stamps = [
+        "-infinity",
+        "0045-01-01 00:00:00 BC",
+        "0044-03-15 00:00:00 BC",
+        "0044-03-15 12:00:00 BC",
+        "0001-01-01 00:00:00",
+        "2026-12-28 00:00:00",
+        "9999-12-31 00:00:00",
+        "10000-01-01 00:00:00",
+        "294276-12-31 00:00:00",
+        "infinity",
+    ];
+    sorted(Engine::Postgres, "timestamp", Some(1114), &stamps);
+    let zoned = [
+        "0044-03-15 00:00:00+00 BC",
+        "0001-01-01 00:00:00+00",
+        "10000-01-01 00:00:00+00",
+    ];
+    sorted(Engine::Postgres, "timestamptz", Some(1184), &zoned);
+    let duck = [
+        "-infinity",
+        "0045-01-01 (BC) 00:00:00",
+        "0044-03-15 (BC) 00:00:00",
+        "0001-01-01 00:00:00",
+        "10000-01-01 00:00:00",
+        "infinity",
+    ];
+    sorted(Engine::Duckdb, "TIMESTAMP", None, &duck);
+    let dates = ["0044-03-15 (BC)", "0001-01-01", "2026-12-28", "10000-01-01"];
+    sorted(Engine::Duckdb, "DATE", None, &dates);
+    let dates = ["0044-03-15 BC", "0001-01-01", "2026-12-28", "10000-01-01"];
+    sorted(Engine::Postgres, "date", Some(1082), &dates);
+    for text in ["=infinity", "=0044-03-15 BC"] {
+        assert_eq!(Clock::MYSQL.test(text), Err(FilterTextError::DateTime));
+    }
+}
+
+#[test]
+fn mysql_zero_dates_sort_before_the_real_ones() {
+    let stamps = [
+        "0000-00-00 00:00:00",
+        "2026-00-00 00:00:00",
+        "2026-01-00 00:00:00",
+        "2026-01-01 00:00:00",
+    ];
+    sorted(Engine::Mysql, "DATETIME", None, &stamps);
+    let dates = ["0000-00-00", "2026-00-00", "2026-01-00", "2026-01-01"];
+    sorted(Engine::Mysql, "DATE", None, &dates);
+    assert_eq!(
+        Clock::PG.test("=2026-00-00"),
+        Err(FilterTextError::DateTime)
+    );
+}
+
+#[test]
+fn a_cell_that_reads_as_no_timestamp_compares_as_text() {
+    // Another DateStyle than ISO writes the month first.
+    Clock::PG.check("=2026-12-28", "12/28/2026 00:00:00", false);
+    Clock::PG.check("<2026-12-28", "12/28/2026 00:00:00", true);
+    // SurrealDB writes what its formatter cannot reach in parts.
+    let surreal = Clock(Engine::Surrealdb, "datetime", None);
+    surreal.check("=5s 1ns", "5s 1ns", true);
+    surreal.check(">2026-12-28", "5s 1ns", true);
+    // Text beside a mixed column's times keeps comparing as text.
+    let mixed = Clock(Engine::Surrealdb, "mixed", None);
+    mixed.check("=2026-12-28", "2026-12-28 00:00", false);
+    mixed.check("=2026-12-28", "2026-12-28", true);
+}
+
+#[test]
+fn sqlite_compares_the_text_it_holds() {
+    for engine in [Engine::Sqlite, Engine::Libsql] {
+        for name in ["DATETIME", "TIMESTAMP", "DATE", ""] {
+            let on = Clock(engine, name, None);
+            on.check(">2026-12-28", "2026-12-28 00:00:00", true);
+            on.check("=2026-12-28", "2026-12-28 00:00:00", false);
+            on.check(">=2026-12-28T14:30", "2026-12-28 15:00:00", false);
+            on.check("=2026-12-28T14:30", "2026-12-28T14:30Z", false);
+        }
+    }
 }

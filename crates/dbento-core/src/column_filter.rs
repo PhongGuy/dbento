@@ -7,6 +7,9 @@ use crate::Engine;
 use crate::value::{CellRef, ColumnInfo};
 use crate::workspace::is_identifier;
 
+mod stamp;
+use stamp::Stamp;
+
 /// The longest field text, in characters.
 pub const MAX_FILTER_TEXT: usize = 8_192;
 
@@ -259,7 +262,7 @@ const BYTES_TYPES: [&str; 9] = [
     "bytea",
     "image",
 ];
-/// Base names of types whose text sorts like their values.
+/// Base names of types whose values order, by their text or as the times it shows.
 const ORDERED_TYPES: [&str; 23] = [
     "char",
     "varchar",
@@ -285,11 +288,12 @@ const ORDERED_TYPES: [&str; 23] = [
     "timestamp_ns",
     "uuid",
 ];
-/// Base names of timestamp types, whose text can end in a `Z`.
-const STAMP_TYPES: [&str; 8] = [
+/// Base names of timestamp types.
+const STAMP_TYPES: [&str; 9] = [
     "datetime",
     "datetime2",
     "smalldatetime",
+    "datetimeoffset",
     "timestamp",
     "timestamptz",
     "timestamp_s",
@@ -308,7 +312,7 @@ enum Kind {
     Number { strict: bool },
     /// No useful type: numbers when both sides read as one, else text.
     Loose,
-    /// Any other text; `ordered` when it sorts like the values it shows.
+    /// Any other text; `ordered` when it, or the time it shows, sorts like the values.
     Text { ordered: bool },
 }
 
@@ -394,8 +398,9 @@ impl Kind {
         } else if NUMBER_TYPES.contains(&base) {
             Kind::Number { strict: true }
         } else {
+            let offset = mssql && base == "datetimeoffset";
             Kind::Text {
-                ordered: ORDERED_TYPES.contains(&base),
+                ordered: offset || ORDERED_TYPES.contains(&base),
             }
         }
     }
@@ -408,12 +413,27 @@ enum Form {
     Plain,
     /// Text filled up with spaces, which do not count.
     Padded,
-    /// A timestamp without its final `Z`, so one without a fraction sorts before one with it.
-    Stamp,
+    /// A day, asked for without a time.
+    Date,
+    /// A point in time; text that shows none compares as text.
+    Stamp(Zone),
     /// The same inside MongoDB's `ISODate('...')`; text without that wrapper as it is.
     IsoDate,
+    /// SurrealDB's times among other values: text that ends in `Z` as one, other text as it is.
+    AmongText,
     /// A uuid, in either letter case.
     Uuid,
+}
+
+/// What a timestamp column's cells say of their zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// Nothing, so a value may name none.
+    None,
+    /// The one they are shown in; a value without one asks for the clock shown.
+    Shown,
+    /// The one each was stored with; a value without one is in UTC, as SQL Server reads it.
+    Stored,
 }
 
 impl Form {
@@ -428,33 +448,78 @@ impl Form {
                 Form::Plain
             };
         }
-        if !matches!(kind, Kind::Text { .. }) {
+        if engine == Some(Engine::Surrealdb) && kind == Kind::Loose {
+            return Form::AmongText;
+        }
+        // SQLite keeps whatever text was stored and compares it as it is.
+        let lite = matches!(engine, Some(Engine::Sqlite | Engine::Libsql));
+        if lite || !matches!(kind, Kind::Text { .. }) {
             return Form::Plain;
         }
         match (column.pg_type_oid(), engine, base) {
             (Some(1042), _, _) => Form::Padded,
             (Some(2950), _, _) => Form::Uuid,
+            (Some(1082), _, _) => Form::Date,
+            (Some(1114), _, _) => Form::Stamp(Zone::None),
+            (Some(1184), _, _) => Form::Stamp(Zone::Shown),
             (Some(_), _, _) => Form::Plain,
             (None, Some(Engine::Mssql), "char" | "nchar") => Form::Padded,
-            (None, _, base) if STAMP_TYPES.contains(&base) => Form::Stamp,
-            // SQLite stores any text as a uuid and compares it as it is.
-            (None, Some(Engine::Sqlite | Engine::Libsql), _) => Form::Plain,
+            (None, _, "date") => Form::Date,
+            (None, Some(Engine::Mssql), "datetimeoffset") => Form::Stamp(Zone::Stored),
+            (None, Some(Engine::Surrealdb | Engine::S3), "datetime" | "timestamp") => {
+                Form::Stamp(Zone::Shown)
+            }
+            (None, _, base) if STAMP_TYPES.contains(&base) => {
+                let zoned = base == "timestamptz" || name.ends_with("with time zone");
+                Form::Stamp(if zoned { Zone::Shown } else { Zone::None })
+            }
             (None, _, "uuid" | "uniqueidentifier") => Form::Uuid,
             (None, _, _) => Form::Plain,
         }
     }
 
-    /// Where `cell` sorts against `value`.
-    fn order(self, cell: &str, value: &str) -> Ordering {
+    /// The time `value` asks for; None where the cells or the value are text. An error says that
+    /// no cell of the column can be it.
+    fn time(self, value: &str, engine: Option<Engine>) -> Result<Option<Stamp>, FilterTextError> {
+        let wrong = match self {
+            Form::Plain | Form::Padded | Form::Uuid => return Ok(None),
+            Form::Date => FilterTextError::Date,
+            Form::Stamp(_) | Form::IsoDate | Form::AmongText => FilterTextError::DateTime,
+        };
+        // MySQL stores days that no calendar has, and only these two hold the ends of time.
+        let wide = !matches!(engine, Some(Engine::Mysql | Engine::Mssql | Engine::S3));
+        let time = Stamp::parse(iso_date(value).unwrap_or(value))
+            .filter(|time| time.is_real() || engine == Some(Engine::Mysql) && time.has_zero())
+            .filter(|time| wide || !time.is_early_or_endless());
+        match (self, time) {
+            (Form::Date, Some(time)) if time.is_date() => Ok(Some(time)),
+            (Form::Stamp(Zone::None), Some(time)) if time.has_offset() => Err(wrong),
+            (Form::Stamp(Zone::Stored), Some(time)) => Ok(Some(time.or_utc())),
+            (Form::Stamp(_) | Form::IsoDate | Form::AmongText, Some(time)) => Ok(Some(time)),
+            (Form::IsoDate | Form::AmongText, None) => Ok(None),
+            (Form::Stamp(_), None) if samples_types(engine) => Ok(None),
+            _ => Err(wrong),
+        }
+    }
+
+    /// Where `cell` sorts against `value`, which asks for `time`.
+    fn order(self, cell: &str, value: &str, time: Option<&Stamp>) -> Ordering {
+        let by_time = |cell: &str| time.and_then(|time| Some(Stamp::parse(cell)?.cmp(time)));
         match self {
             Form::Plain => cell.cmp(value),
             Form::Padded => cell.trim_end_matches(' ').cmp(value.trim_end_matches(' ')),
-            Form::Stamp => unzoned(cell).cmp(unzoned(value)),
+            Form::Date | Form::Stamp(_) => {
+                by_time(cell).unwrap_or_else(|| unzoned(cell).cmp(unzoned(value)))
+            }
             // The cell says whether it is a date; the value may be typed with or without.
             Form::IsoDate => match iso_date(cell) {
-                Some(date) => unzoned(date).cmp(unzoned(iso_date(value).unwrap_or(value))),
+                Some(date) => by_time(date).unwrap_or_else(|| {
+                    unzoned(date).cmp(unzoned(iso_date(value).unwrap_or(value)))
+                }),
                 None => cell.cmp(value),
             },
+            Form::AmongText => (cell.ends_with('Z').then(|| by_time(cell)).flatten())
+                .unwrap_or_else(|| cell.cmp(value)),
             Form::Uuid => {
                 let value = value.bytes().map(|b| b.to_ascii_lowercase());
                 cell.bytes().map(|b| b.to_ascii_lowercase()).cmp(value)
@@ -579,6 +644,7 @@ enum Ask {
         op: CmpOp,
         value: String,
         number: Option<OwnedNumber>,
+        time: Option<Stamp>,
     },
 }
 
@@ -658,6 +724,7 @@ impl CellTest {
         }
         ready(Ask::Cmp {
             op,
+            time: form.time(value, engine)?,
             value: value.to_owned(),
             number,
         })
@@ -678,21 +745,27 @@ impl CellTest {
             Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
             // These engines order values of one type only, and the one asked for is none of these.
             Ask::Cmp { op, .. } if op.orders() && is_wrapped(text, self.mixed) => false,
-            Ask::Cmp { op, value, number } => {
-                op.holds(self.order(text, stored_number, value, number.as_ref()))
+            Ask::Cmp {
+                op,
+                value,
+                number,
+                time,
+            } => {
+                let as_text = || self.form.order(text, value, time.as_ref());
+                op.holds(self.order(text, stored_number, number.as_ref(), as_text))
             }
         }
     }
 
-    /// Where `cell` sorts against `value`, which reads as `number`.
+    /// Where `cell` sorts against a value that reads as `number`, or `as_text` when the two do
+    /// not compare as numbers.
     fn order(
         &self,
         cell: &str,
         stored_number: bool,
-        value: &str,
         number: Option<&OwnedNumber>,
+        as_text: impl FnOnce() -> Ordering,
     ) -> Ordering {
-        let as_text = || self.form.order(cell, value);
         let numeric = stored_number || matches!(self.kind, Kind::Number { .. });
         if !numeric && self.kind != Kind::Loose {
             return as_text();
