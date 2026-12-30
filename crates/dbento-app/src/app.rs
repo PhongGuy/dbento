@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dbento_core::SecretStore;
 use dbento_core::paths::StatePaths;
+use dbento_core::{MASK_VERSION, SecretStore};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, Task, TitlebarOptions, WindowBounds,
@@ -114,6 +114,7 @@ pub struct SavedState {
     #[serde(skip_serializing)]
     pub appearance: Appearance,
     /// The open tabs of the most recent workspaces, newest first, at most [`MAX_SESSIONS`].
+    #[serde(deserialize_with = "without_logins")]
     pub sessions: Vec<WorkspaceSession>,
     /// Workspace folders opened lately, newest first, at most [`MAX_RECENT`].
     pub recent_workspaces: Vec<PathBuf>,
@@ -122,6 +123,7 @@ pub struct SavedState {
     /// The open tabs of the recent files, keyed by their [`dbento_core::file_session_dir`],
     /// newest first, at most [`MAX_RECENT_FILES`]; kept apart so files never push out
     /// workspace sessions.
+    #[serde(deserialize_with = "without_logins")]
     pub file_sessions: Vec<WorkspaceSession>,
     /// The main window's bounds when it last closed; an unreadable entry loads as None.
     #[serde(deserialize_with = "none_if_unreadable")]
@@ -147,6 +149,23 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(d)?;
     Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+// Another version may have stored a list with its logins, so a load withholds them and the save
+// that follows writes it clean. A list this version cleaned is left alone, since cleaning many
+// long ones takes longer than a start may.
+fn without_logins<'de, D>(d: D) -> Result<Vec<WorkspaceSession>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut sessions = Vec::<WorkspaceSession>::deserialize(d)?;
+    for s in &mut sessions {
+        if s.seen_masked != Some(MASK_VERSION) {
+            s.seen = s.seen.as_deref().and_then(dbento_core::clean_seen);
+            s.seen_masked = s.seen.as_ref().map(|_| MASK_VERSION);
+        }
+    }
+    Ok(sessions)
 }
 
 /// How many recent workspaces the welcome view lists.
@@ -240,14 +259,22 @@ pub struct WorkspaceSession {
     /// Collapsed explorer folder paths.
     pub collapsed: Vec<String>,
     /// The connection list of the last dbento.toml installed for this workspace, without
-    /// comments; absent from sessions saved before it was kept.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// comments or logins; absent from sessions saved before it was kept.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "none_if_unreadable"
+    )]
     pub seen: Option<String>,
-    /// 0 for a session last written before passwords were pinned; every save writes PIN_EPOCH.
+    /// The [`MASK_VERSION`] that cleaned `seen`. A version that doesn't know the key drops it
+    /// when it saves, so what it wrote is cleaned again.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "none_if_unreadable"
+    )]
+    pub seen_masked: Option<u32>,
+    /// Every save writes PIN_EPOCH: Dbento 0.3 to 0.9 take a lower one for proof that this
+    /// folder's passwords are unpinned, and would pin them to what `seen` says.
     pub pin_epoch: u8,
-    /// The pre-upgrade `seen` text, kept until a migration pass finishes cleanly.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub legacy_baseline: Option<String>,
 }
 
 /// One saved tab: where it runs, its draft id and the saved query it edits.
@@ -470,7 +497,10 @@ pub fn start(
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     crate::quit_save::install(cx);
+    // Looked at before the load, which moves an unreadable file away.
+    let existed = matches!(services.paths.state.try_exists(), Ok(true));
     let saved = load_json::<SavedState>(&services.paths.state);
+    let loaded = existed && saved.recovered.is_none();
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");
     }
@@ -515,7 +545,7 @@ pub fn start(
         // X11 takes its window class only from this call, never from the options' app id.
         window.set_app_id(APP_ID);
         cx.new(|cx| {
-            Shell::new(
+            let mut shell = Shell::new(
                 services,
                 saved.value,
                 target,
@@ -523,7 +553,11 @@ pub fn start(
                 history_open,
                 window,
                 cx,
-            )
+            );
+            if loaded {
+                shell.clean_state(cx);
+            }
+            shell
         })
     });
     cx.spawn(async move |cx| {

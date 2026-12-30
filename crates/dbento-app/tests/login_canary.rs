@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::support::{Started, label_of, open_connection_row, present, started_custom, wait_real};
-use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::app::AppPaths;
 use dbento_app::explorer::part_id;
-use dbento_app::persist::load_json;
 use dbento_app::query_tab::connection_chip_text;
 use dbento_app::rename_secret::rename_keys;
 use dbento_app::sidebar::connection_tooltip;
@@ -69,19 +68,13 @@ fn app(cx: &mut TestAppContext, toml: &str) -> Started {
     })
 }
 
-/// Every file the app saved. Its state file holds a copy of `dbento.toml`'s connections, private to
-/// the user and never shown, which pairs renamed ones; that field alone is left out.
+/// Every file the app saved, as it is on disk: loading the state file would clean it first. It
+/// holds a copy of `dbento.toml`'s connections, which must be there for the check to mean anything.
 fn saved(s: &Started) -> Vec<String> {
     let state = AppPaths::in_dir(s.files.path()).state;
-    let mut kept: SavedState = load_json(&state).value;
-    for session in &mut kept.sessions {
-        session.seen = None;
-    }
-    let is_state = format!("{}: ", state.display());
-    let mut texts = texts_under(s.files.path());
-    texts.retain(|t| !t.starts_with(&is_state));
-    texts.push(format!("{is_state}{kept:?}"));
-    texts
+    let state = std::fs::read_to_string(state).unwrap();
+    assert!(state.contains("[connections."), "no list saved: {state}");
+    texts_under(s.files.path())
 }
 
 fn assert_quiet(texts: &[String]) {

@@ -95,7 +95,7 @@ test_xwin_check_mirrors_the_ci_windows_job() {
   [[ $args == *"-p dbento-cli -p dbento-app"* ]] || fail "ci.yml build step not found: $args"
   want+=("$xw check $tgt $args")
   for step in "Core updater, ssh -G, parse stack and file identity tests" "CLI update tests" \
-    "App update, add-to-workspace and script-save tests" "Workspace text file tests"; do
+    "App update, add-to-workspace, script-save and state file tests" "Workspace text file tests"; do
     args=$(ci_test_args "$step")
     [[ $args == "-p "*"--test integration"* ]] || fail "ci.yml step '$step' not found: $args"
     want+=("$xw check $tgt $args")

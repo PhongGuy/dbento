@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A loaded value and, when the file could not be used, a message for the user.
@@ -19,21 +20,28 @@ pub struct Loaded<T> {
 /// moved to `<name>.bad` and gives defaults with a message; another read error gives
 /// defaults with a message and leaves the file alone.
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
+    try_load_json(path).unwrap_or_else(|_| Loaded {
+        value: T::default(),
+        recovered: Some(format!(
+            "{} could not be read; defaults are in use",
+            file_name(path)
+        )),
+    })
+}
+
+/// As `load_json`, giving any read error but a missing file back, for a caller about to write.
+fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loaded<T>> {
     let name = file_name(path);
     let defaults = |recovered| Loaded {
         value: T::default(),
         recovered,
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return defaults(None),
-        Err(_) => {
-            return defaults(Some(format!(
-                "{name} could not be read; defaults are in use"
-            )));
-        }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(defaults(None)),
+        Err(e) => return Err(e),
     };
-    match serde_json::from_str(&text) {
+    Ok(match serde_json::from_slice(&bytes) {
         Ok(value) => Loaded {
             value,
             recovered: None,
@@ -41,8 +49,7 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
         Err(_) => {
             // Set the corrupt file aside so the next save does not destroy what the
             // user may want to recover; an older `.bad` is replaced.
-            let bad = path.with_file_name(format!("{name}.bad"));
-            let message = match std::fs::rename(path, &bad) {
+            let message = match std::fs::rename(path, bad_path(path)) {
                 Ok(()) => format!(
                     "{name} could not be read and was moved to {name}.bad; defaults are in use"
                 ),
@@ -50,7 +57,7 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
             };
             defaults(Some(message))
         }
-    }
+    })
 }
 
 /// Writes `value` as pretty JSON to `path`, creating the parent directory. The write
@@ -94,6 +101,7 @@ pub struct ChangeQueue<T> {
     // Held through each load, replay and save, so batches reach the file in queue order; it
     // counts the writes.
     writing: Mutex<usize>,
+    drop_bad: AtomicBool,
 }
 
 impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
@@ -103,6 +111,7 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
             path,
             queued: Mutex::default(),
             writing: Mutex::default(),
+            drop_bad: AtomicBool::new(false),
         }
     }
 
@@ -111,20 +120,29 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         lock(&self.queued).push(change);
     }
 
+    /// Has the next write delete an older `<name>.bad` before it loads the file, so one that this
+    /// load makes stays. A failed delete is ignored.
+    pub fn drop_bad_first(&self) {
+        self.drop_bad.store(true, Ordering::Relaxed);
+    }
+
     /// Whether any change waits for a write.
     pub fn pending(&self) -> bool {
         !lock(&self.queued).is_empty()
     }
 
     /// Loads the file, applies every queued change in order and saves it atomically; nothing
-    /// queued writes nothing. A failed save drops the batch, as a failed write would.
+    /// queued writes nothing. A failed read or save drops the batch and leaves the file as it is.
     pub fn write(&self) -> io::Result<()> {
         let mut writes = lock(&self.writing);
         let batch = std::mem::take(&mut *lock(&self.queued));
         if batch.is_empty() {
             return Ok(());
         }
-        let mut value = load_json::<T>(&self.path).value;
+        if self.drop_bad.swap(false, Ordering::Relaxed) {
+            let _ = std::fs::remove_file(bad_path(&self.path));
+        }
+        let mut value = try_load_json::<T>(&self.path)?.value;
         for change in batch {
             change(&mut value);
         }
@@ -141,6 +159,11 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where `load_json` moves an unreadable file at `path`.
+fn bad_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{}.bad", file_name(path)))
 }
 
 fn file_name(path: &Path) -> String {
