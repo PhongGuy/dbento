@@ -1,4 +1,5 @@
 //! The Saved queries panel on its own: what it lists, when it reads, what it asks for.
+use crate::support::rail::press;
 use crate::support::{self, click_id, hover, label_of, present};
 use dbento_app::keymap;
 use dbento_app::queries_panel::{Line, QueriesPanel, QueriesPanelEvent, lines};
@@ -380,4 +381,145 @@ fn files_line_up_with_their_groups_name_at_every_font_size(cx: &mut TestAppConte
             assert_eq!(left(1), left(0), "at {font} px");
         });
     }
+}
+
+impl Panel {
+    fn filter(&self, cx: &mut TestAppContext) -> String {
+        self.view
+            .read_with(cx, |v, cx| v.filter_state().read(cx).value().to_string())
+    }
+}
+
+#[gpui_kit::test]
+fn the_arrows_move_a_highlight_and_enter_opens_it(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/top.sql", "queries/lite/a.sql"]);
+    p.focus_filter(cx);
+    press(cx, p.win, "enter");
+    assert!(p.asked().is_empty(), "nothing highlighted, nothing opened");
+    press(cx, p.win, "down");
+    assert_eq!(
+        p.lines(cx),
+        ["[No connection]", "> top.sql", "[lite]", "a.sql"]
+    );
+    press(cx, p.win, "down");
+    press(cx, p.win, "down");
+    assert_eq!(
+        p.lines(cx),
+        ["[No connection]", "top.sql", "[lite]", "> a.sql"],
+        "it steps over a group and stops at the end"
+    );
+    press(cx, p.win, "enter");
+    let a = Path::new("queries/lite/a.sql").display().to_string();
+    assert_eq!(p.asked(), [a]);
+    press(cx, p.win, "up");
+    press(cx, p.win, "up");
+    assert_eq!(p.lines(cx)[1], "> top.sql");
+}
+
+#[gpui_kit::test]
+fn typing_highlights_the_first_match_and_escape_clears_then_closes(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/top.sql", "queries/lite/a.sql"]);
+    p.type_in(cx, "LITE");
+    assert_eq!(p.lines(cx), ["[lite]", "> a.sql"]);
+    press(cx, p.win, "escape");
+    assert_eq!(p.filter(cx), "");
+    assert_eq!(p.lines(cx).len(), 4);
+    assert!(p.asked().is_empty());
+    press(cx, p.win, "escape");
+    assert_eq!(p.asked(), ["close"]);
+}
+
+#[gpui_kit::test]
+fn the_filter_highlight_and_scroll_survive_a_read(cx: &mut TestAppContext) {
+    let files: Vec<String> = (0..200)
+        .map(|n| format!("queries/lite/q{n:03}.sql"))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let p = shown(cx, &files);
+    p.type_in(cx, "q");
+    for _ in 0..60 {
+        press(cx, p.win, "down");
+    }
+    let at = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(p.win, |_, w, cx| {
+            w.render_frame(cx);
+            let row = w.find(("queries-row", 61usize));
+            assert_eq!(row.selected(), Some(true));
+            assert!(row.visible(), "scrolled into view");
+            row.bounds().top()
+        })
+        .unwrap()
+    };
+    let before = at(cx);
+    write(p.dir.path(), "queries/lite/q999.sql");
+    p.refresh(cx);
+    assert_eq!(at(cx), before);
+    assert_eq!(p.filter(cx), "q");
+    assert_eq!(p.reads(cx), 2);
+}
+
+#[gpui_kit::test]
+fn a_highlighted_file_that_goes_takes_the_highlight_along(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql", "queries/lite/b.sql"]);
+    p.focus_filter(cx);
+    press(cx, p.win, "down");
+    std::fs::remove_file(p.dir.path().join("queries/lite/a.sql")).unwrap();
+    p.refresh(cx);
+    assert_eq!(p.lines(cx), ["[lite]", "b.sql"]);
+    press(cx, p.win, "enter");
+    assert!(p.asked().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_moved_highlight_draws_itself(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql", "queries/lite/b.sql"]);
+    p.focus_filter(cx);
+    // Forces no frame, which would hide a missing redraw.
+    let marked = |cx: &mut TestAppContext, key: &str, n: usize| {
+        cx.simulate_keystrokes(p.win, key);
+        cx.run_until_parked();
+        cx.update_window(p.win, |_, w, _| w.find(("queries-row", n)).selected())
+            .unwrap()
+    };
+    assert_eq!(marked(cx, "down", 1), Some(true));
+    assert_eq!(marked(cx, "down", 2), Some(true));
+    assert_eq!(marked(cx, "up", 2), Some(false));
+}
+
+#[gpui_kit::test]
+fn a_list_hidden_by_an_error_opens_nothing(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/lite/a.sql"]);
+    p.focus_filter(cx);
+    press(cx, p.win, "down");
+    let (queries, aside) = (p.dir.path().join("queries"), p.dir.path().join("aside"));
+    std::fs::rename(&queries, &aside).unwrap();
+    std::fs::write(&queries, "not a folder").unwrap();
+    p.refresh(cx);
+    assert!(present(cx, p.win, "queries-error"));
+    press(cx, p.win, "enter");
+    assert!(p.asked().is_empty());
+    std::fs::remove_file(&queries).unwrap();
+    std::fs::rename(&aside, &queries).unwrap();
+    p.refresh(cx);
+    assert_eq!(p.lines(cx), ["[lite]", "> a.sql"]);
+}
+
+#[gpui_kit::test]
+fn clearing_the_filter_keeps_the_highlight_in_view(cx: &mut TestAppContext) {
+    let files: Vec<String> = (0..200)
+        .map(|n| format!("queries/lite/q{n:03}.sql"))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let p = shown(cx, &files);
+    p.type_in(cx, "q150");
+    assert_eq!(p.lines(cx), ["[lite]", "> q150.sql"]);
+    press(cx, p.win, "escape");
+    cx.update_window(p.win, |_, w, cx| {
+        w.render_frame(cx);
+        let row = w.find(("queries-row", 151usize));
+        assert_eq!(row.selected(), Some(true));
+        assert!(row.visible());
+    })
+    .unwrap();
 }

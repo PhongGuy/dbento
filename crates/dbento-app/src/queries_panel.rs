@@ -3,17 +3,18 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dbento_core::{SavedQuery, Workspace};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, TestSupportExt, UniformListScrollHandle, Window, div, uniform_list,
+    ParentElement, Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window, div, uniform_list,
 };
 
 use crate::keymap::{SaveQuery, all_keys_for, plus_keys};
@@ -91,6 +92,8 @@ pub struct QueriesPanel {
     error: Option<SharedString>,
     // What `queries` and the filter give, kept so a scroll does not group again.
     lines: Vec<Line>,
+    // The file Enter opens: a path, so it stays on its file when the lines change.
+    highlight: Option<PathBuf>,
     scroll: UniformListScrollHandle,
     reads: u64,
     // One read at a time: a change while one runs, or while hidden, only marks the list stale.
@@ -107,10 +110,12 @@ impl QueriesPanel {
     /// A hidden panel over `ws`'s saved queries; None for a database file opened on its own.
     pub fn new(ws: Option<Arc<Workspace>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter saved queries"));
-        let changes = cx.subscribe(&filter, |this, _, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                this.regroup(cx);
-            }
+        let changes = cx.subscribe(&filter, |this, _, e: &InputEvent, cx| match e {
+            InputEvent::Change => this.filter_changed(cx),
+            InputEvent::PressEnter {
+                secondary: false, ..
+            } => this.open_highlighted(cx),
+            InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
         });
         QueriesPanel {
             workspace: ws,
@@ -118,6 +123,7 @@ impl QueriesPanel {
             queries: None,
             error: None,
             lines: Vec::new(),
+            highlight: None,
             scroll: UniformListScrollHandle::new(),
             reads: 0,
             visible: false,
@@ -190,13 +196,90 @@ impl QueriesPanel {
 
     fn regroup(&mut self, cx: &mut Context<Self>) {
         if let (Some(ws), Some(queries)) = (&self.workspace, &self.queries) {
-            self.lines = lines(ws, queries, &self.filter.read(cx).value());
+            let filter = self.filter.read(cx).value();
+            self.lines = lines(ws, queries, &filter);
+            // A highlight whose file is gone moves to the first match, or goes without a filter.
+            if self.highlighted().is_none() {
+                let first = self.files().next().map(|(_, q)| q.path().to_owned());
+                self.highlight = first.filter(|_| !filter.trim().is_empty());
+                self.show_highlight();
+            }
         }
         cx.notify();
     }
 
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.regroup(cx);
+        self.show_highlight();
+    }
+
+    // The files listed, each with its line.
+    fn files(&self) -> impl DoubleEndedIterator<Item = (usize, &SavedQuery)> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(n, line)| match line {
+                Line::Query { query, .. } => Some((n, query)),
+                Line::Group { .. } => None,
+            })
+    }
+
+    fn highlighted(&self) -> Option<(usize, &SavedQuery)> {
+        let path = self.highlight.as_deref()?;
+        self.files().find(|(_, q)| q.path() == path)
+    }
+
+    fn show_highlight(&self) {
+        if let Some((n, _)) = self.highlighted() {
+            self.scroll.scroll_to_item(n, ScrollStrategy::Nearest);
+        }
+    }
+
+    // Moves the highlight one file down or up. Without one it starts at that end of the list.
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        // An error stands in place of the list, so there is nothing to walk.
+        if self.error.is_some() {
+            return;
+        }
+        let from = self.highlighted().map(|(n, _)| n);
+        let next = if down {
+            self.files().find(|(n, _)| from.is_none_or(|at| *n > at))
+        } else {
+            self.files()
+                .rev()
+                .find(|(n, _)| from.is_none_or(|at| *n < at))
+        };
+        if let Some((_, q)) = next {
+            self.highlight = Some(q.path().to_owned());
+            self.show_highlight();
+            cx.notify();
+        }
+    }
+
+    fn open_highlighted(&self, cx: &mut Context<Self>) {
+        if self.error.is_none()
+            && let Some((_, q)) = self.highlighted()
+        {
+            cx.emit(QueriesPanelEvent::Open(q.clone()));
+        }
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.read(cx).value().is_empty() {
+            return cx.emit(QueriesPanelEvent::Close);
+        }
+        self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+        // `set_value` emits no change, so the list catches up here.
+        self.filter_changed(cx);
+    }
+
     fn render_lines(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (dim, hover) = (theme::dim(cx), cx.theme().list_hover);
+        let (dim, hover, active) = (
+            theme::dim(cx),
+            cx.theme().list_hover,
+            cx.theme().list_active,
+        );
         // Groups and files share one height, the explorer's, which follows the density setting.
         let height = active_metrics(cx).tree_row;
         let end = range.end.min(self.lines.len());
@@ -234,11 +317,14 @@ impl QueriesPanel {
                         let text = SharedString::from(text.clone());
                         let path = SharedString::from(query.path().display().to_string());
                         let open = QueriesPanelEvent::Open(query.clone());
+                        let on = self.highlight.as_deref() == Some(query.path());
                         row.id(("queries-row", n))
                             .role(Role::ListBoxOption)
+                            .aria_selected(on)
                             .aria_label(text.clone())
                             .test_support()
                             .cursor_pointer()
+                            .when(on, |row| row.bg(active))
                             .hover(|s| s.bg(hover))
                             .tooltip(move |window, cx| theme::tooltip(path.clone(), window, cx))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
@@ -326,7 +412,11 @@ impl Render for QueriesPanel {
             ui::panel_close("queries-close", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(QueriesPanelEvent::Close))),
         );
-        let filter = ui::search_input("queries-filter", &self.filter, cx);
+        // The input handles the arrows itself, so they are caught on the way down to it.
+        let filter = ui::search_input("queries-filter", &self.filter, cx)
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)));
         let body = self.body(cx);
         let theme = cx.theme();
         div()
