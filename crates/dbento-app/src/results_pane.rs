@@ -599,6 +599,7 @@ pub fn auto_pause_text(p: AutoPause) -> String {
         AutoPause::Rows(n) => format!("Auto-load paused at {} rows", group_digits(n)),
         AutoPause::Memory => "Auto-load paused at half the memory budget".into(),
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
+        AutoPause::LocalFilter => "Auto-load paused while columns are filtered".into(),
         AutoPause::Total { held, cap } => format!(
             "Auto-load paused: open results hold {} of the {} limit for all results. \
              Close results in other tabs or raise the limit.",
@@ -615,7 +616,9 @@ pub fn auto_pause_short(p: AutoPause) -> String {
             "Paused at the {} memory limit",
             crate::objects::size_words(cap)
         ),
-        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => "auto-load paused".into(),
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort | AutoPause::LocalFilter => {
+            "auto-load paused".into()
+        }
     }
 }
 
@@ -626,7 +629,9 @@ pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
         AutoPause::Total { cap, .. } => {
             Some(format!("Paused at {}", crate::objects::size_words(cap)))
         }
-        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => None,
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort | AutoPause::LocalFilter => {
+            None
+        }
     }
 }
 
@@ -4403,7 +4408,10 @@ impl Render for ResultsPane {
             // shape.
             let pause_kind = m.auto_load_paused(ix).map(|p| match p {
                 AutoPause::Total { cap, .. } => AutoPause::Total { held: 0, cap },
-                AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => p,
+                AutoPause::Rows(_)
+                | AutoPause::Memory
+                | AutoPause::LocalSort
+                | AutoPause::LocalFilter => p,
             });
             format!("{pause_kind:?}{cap:?}").hash(&mut h);
             m.ledger().is_full().hash(&mut h);

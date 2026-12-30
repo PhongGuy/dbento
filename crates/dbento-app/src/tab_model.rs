@@ -51,13 +51,16 @@ use crate::tokio_bridge;
 use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
+mod loaded_filter;
 mod tab_close;
 mod tab_count;
 mod tab_filter;
 mod tab_txn;
 
+use loaded_filter::Resting;
 use tab_filter::{Refusal, filtered, not_editable_reason};
 
+pub use loaded_filter::FILTER_DEBOUNCE;
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
     COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED, COUNT_NOTHING, COUNT_REFUSED, COUNT_RERUN,
@@ -695,6 +698,8 @@ pub enum AutoPause {
     Memory,
     /// The loaded rows are sorted locally, so the end is not where new rows land.
     LocalSort,
+    /// Column filters hide loaded rows, so the end is in view without a scroll.
+    LocalFilter,
     /// All open results together are at or past the total cap.
     Total {
         /// The bytes every result on the ledger holds at the check.
@@ -828,6 +833,8 @@ pub struct TabModel {
     browse: Option<BrowseState>,
     /// What `browse` took the place of; set until its run starts.
     unstarted: Option<Unstarted>,
+    /// Column texts typed over loaded rows that have not filtered them yet.
+    resting: Option<Resting>,
     /// The relation asked of the runner whose description has not landed yet.
     target_pending: Option<RelationRef>,
     /// What the pending target's first browse carries.
@@ -1121,6 +1128,7 @@ impl TabModel {
             unrecorded: Vec::new(),
             browse: None,
             unstarted: None,
+            resting: None,
             target_pending: None,
             target_browse: Browse::default(),
             target_queued: false,
@@ -1347,6 +1355,7 @@ impl TabModel {
         self.fresh_keeps = keep_next;
         self.running = true;
         self.unstarted = None;
+        self.resting = None;
         self.append = None;
         self.last_auto_y = 0.0;
         self.auto_blocked = false;
@@ -3725,7 +3734,8 @@ impl TabModel {
     }
 
     /// A browse state, exactly one result, the last run's text is the browse SQL (trimmed),
-    /// and that statement did not end Failed or Skipped. Read-only and identity do not matter.
+    /// that statement did not end Failed or Skipped, and no filter over its loaded rows is in
+    /// force or on its way. Read-only and identity do not matter.
     pub fn browse_result(&self) -> bool {
         let Some(state) = &self.browse else {
             return false;
@@ -3737,6 +3747,8 @@ impl TabModel {
             && !self.results[0].closed
             && !self.results[0].store.released()
             && !self.results[0].store.end().is_some_and(failed_or_skipped)
+            // Edits name rows by position, which a filter over the loaded rows changes.
+            && !self.first_holds_filter()
     }
 
     /// The staged edits of the browse result.
@@ -4073,16 +4085,16 @@ impl TabModel {
     }
 
     /// Restores the staged set before the last change, dropping the banner once nothing is
-    /// staged; false with no step or a save in flight.
+    /// staged; false with no step, a save in flight or a filter over the loaded rows.
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
-        let undone = self.save == SaveState::Idle && self.edit_history.undo(&mut self.edits);
+        let undone = self.can_undo() && self.edit_history.undo(&mut self.edits);
         self.stepped(undone, cx)
     }
 
     /// Restores the staged set the last undo replaced, dropping the banner once nothing is
-    /// staged; false with no step or a save in flight.
+    /// staged; false with no step, a save in flight or a filter over the loaded rows.
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
-        let redone = self.save == SaveState::Idle && self.edit_history.redo(&mut self.edits);
+        let redone = self.can_redo() && self.edit_history.redo(&mut self.edits);
         self.stepped(redone, cx)
     }
 
@@ -4101,12 +4113,17 @@ impl TabModel {
 
     /// True when `undo` would restore a step.
     pub fn can_undo(&self) -> bool {
-        self.save == SaveState::Idle && self.edit_history.can_undo()
+        self.steps_edits() && self.edit_history.can_undo()
     }
 
     /// True when `redo` would restore a step.
     pub fn can_redo(&self) -> bool {
-        self.save == SaveState::Idle && self.edit_history.can_redo()
+        self.steps_edits() && self.edit_history.can_redo()
+    }
+
+    // Steps bring edits back by row position, so not under a filter over the loaded rows.
+    fn steps_edits(&self) -> bool {
+        self.save == SaveState::Idle && !self.first_holds_filter()
     }
 
     /// Applies `change` to the staged set, recording the state before it as an undo step
@@ -5272,7 +5289,8 @@ impl TabModel {
     }
 
     /// Why `scroll_load(ix)` is None when it would otherwise name a load; None when nothing
-    /// would load anyway. A local sort wins over the row ceiling, which wins over memory.
+    /// would load anyway. A column filter wins over a local sort, that over the row ceiling, and
+    /// that over memory.
     pub fn auto_load_paused(&self, ix: usize) -> Option<AutoPause> {
         self.scroll_candidate(ix)?;
         self.auto_pause(ix)
@@ -5308,7 +5326,9 @@ impl TabModel {
     fn auto_pause(&self, ix: usize) -> Option<AutoPause> {
         let store = &self.results.get(ix)?.store;
         let held = self.ledger.total();
-        if store.local_sort().is_some() {
+        if store.holds_filter() {
+            Some(AutoPause::LocalFilter)
+        } else if store.local_sort().is_some() {
             Some(AutoPause::LocalSort)
         } else if let Some(own) = own_pause(
             store.rows(),
@@ -5329,7 +5349,7 @@ impl TabModel {
         }
     }
 
-    // `scroll_load` before the pauses: what would load if no ceiling or sort held it back.
+    // `scroll_load` before the pauses: what would load if no ceiling, sort or filter held it back.
     fn scroll_candidate(&self, ix: usize) -> Option<ScrollLoad> {
         let idle = self.load_on_scroll
             && !self.auto_blocked
