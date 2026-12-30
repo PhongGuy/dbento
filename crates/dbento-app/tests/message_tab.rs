@@ -88,6 +88,26 @@ fn a_stream_key_opens_newest_first_and_pages_back_to_its_start(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn an_older_page_of_a_sorted_stream_is_sorted_in(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _inside = rt.enter();
+    let db = rt.block_on(redis_db());
+    let (_dir, spec) = spec(&db);
+    let m = cx.new(|_| TabModel::new(spec));
+    open_stream(cx, &m, db.index(), "big:stream");
+    let sorted = m.update(cx, |m, cx| m.sort_loaded(0, 0, Some(false), cx));
+    assert!(sorted, "a stream's rows sort");
+    assert_eq!(id_at(cx, &m, 0).as_deref(), Some("1-2501"));
+    let asked = m.update(cx, |m, cx| m.older_messages(cx));
+    assert!(asked, "an older read goes out");
+    wait_real(cx, "the older page", |cx| view_idle(cx, &m));
+    cx.run_until_parked();
+    assert_eq!(rows(cx, &m), 2 * u64::from(MESSAGE_PAGE));
+    assert_eq!(m.read_with(cx, |m, _| m.results()[0].store.unsearched()), 0);
+    assert_eq!(id_at(cx, &m, 0).as_deref(), Some("1-2001"));
+}
+
+#[gpui_kit::test]
 fn a_short_stream_is_one_page_and_an_empty_stream_shows_its_headers(cx: &mut TestAppContext) {
     let rt = runtime(cx);
     let _inside = rt.enter();
