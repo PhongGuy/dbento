@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, Once};
 
 use crate::support::{Started, label_of, open_connection_row, present, started_custom, wait_real};
 use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::explorer::part_id;
 use dbento_app::persist::load_json;
 use dbento_app::query_tab::connection_chip_text;
 use dbento_app::rename_secret::rename_keys;
 use dbento_app::sidebar::connection_tooltip;
-use dbento_core::{SshHome, Workspace, secret_renames};
+use dbento_core::{SshHome, Workspace, login_warnings, secret_renames};
 use dbento_testkit::{
     CANARY, CANARY_SECRET, CANARY_SECRET_VARS, canary_fields, canary_toml, closed_port,
     holds_canary, texts_under,
@@ -88,6 +89,48 @@ fn assert_quiet(texts: &[String]) {
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
+/// What the explorer's block says, each connection it names after another. It shows three, so each
+/// round corrects those three, as the user would.
+fn block_texts(cx: &mut TestAppContext, s: &Started) -> Vec<String> {
+    let mut left: Vec<String> = Vec::new();
+    for warning in login_warnings(&workspace(&s.toml()), false) {
+        if left.last().map(String::as_str) != Some(warning.connection()) {
+            left.push(warning.connection().to_owned());
+        }
+    }
+    assert!(left.len() > 3, "{left:?}");
+    let sidebar = s.sidebar(cx);
+    let (mut toml, mut texts) = (s.toml(), Vec::new());
+    for names in left.chunks(3) {
+        for id in ["login-block", "login-heading", "login-advice"] {
+            texts.push(format!("{id}: {:?}", label_of(cx, s.win, id)));
+        }
+        for name in names {
+            let row = label_of(cx, s.win, part_id("login-text", name)).unwrap();
+            assert!(row.starts_with(&format!("{name}: ")), "{row}");
+            texts.push(row);
+            toml = without(&toml, name);
+        }
+        let next = Arc::new(workspace(&toml));
+        let closed = sidebar.update(cx, |s, cx| s.set_workspace(next, cx));
+        assert!(closed.is_empty(), "no catalog session was open");
+    }
+    assert!(!present(cx, s.win, "login-block"), "all are corrected");
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_workspace(Arc::new(workspace(&s.toml())), cx)
+    });
+    texts
+}
+
+/// `toml` without connection `name`'s table.
+fn without(toml: &str, name: &str) -> String {
+    let start = toml.find(&format!("[connections.{name}]\n")).unwrap();
+    let end = toml[start + 1..]
+        .find("[connections.")
+        .map_or(toml.len(), |at| start + 1 + at);
+    format!("{}{}", &toml[..start], &toml[end..])
+}
+
 #[gpui_kit::test]
 fn no_field_leaks_its_canary(cx: &mut TestAppContext) {
     assert_eq!(logged(), Vec::<String>::new());
@@ -95,12 +138,15 @@ fn no_field_leaks_its_canary(cx: &mut TestAppContext) {
     let toml = canary_toml(port);
     let s = app(cx, &toml);
     let ws = workspace(&toml);
-    let mut texts = Vec::new();
+    let mut texts = block_texts(cx, &s);
     for field in canary_fields(port) {
         let name = field.name.as_str();
         let conn = ws.declared(name).unwrap();
         texts.push(format!("{name} chip: {}", connection_chip_text(conn)));
-        texts.push(format!("{name} tooltip: {}", connection_tooltip(conn)));
+        let tip = connection_tooltip(conn);
+        let may = conn.login_fields().iter().any(|f| !f.is_sure());
+        assert_eq!(tip.contains("may hold a password"), may, "{tip}");
+        texts.push(format!("{name} tooltip: {tip}"));
         if !field.opens {
             continue;
         }
