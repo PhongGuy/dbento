@@ -46,7 +46,7 @@ use gpui_kit::{
     FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
     ScrollHandle, SharedString, Size, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, Task, TestSupportExt, WeakEntity, Window, canvas, div, img, px,
+    Subscription, Task, TestSupportExt, WeakEntity, WeakFocusHandle, Window, canvas, div, img, px,
     transparent_black,
 };
 
@@ -85,7 +85,7 @@ use crate::keymap::{
     GoToTab5, GoToTab6, GoToTab7, GoToTab8, MoveTabLeft, MoveTabRight, NavBack, NavForward,
     NewConnection, NewTab, OpenCommands, OpenPalette, OpenQuery, OpenSettings, OpenWorkspace,
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
-    ToggleValuePanel, all_keys_for, chip_keys, keys_for,
+    ToggleSavedQueries, ToggleValuePanel, all_keys_for, chip_keys, keys_for,
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
@@ -1691,6 +1691,18 @@ impl Shell {
         self.toggle_dock(Dock::Queries, cx);
     }
 
+    // The key's and the palette's toggle, which also puts the caret in the filter; closing
+    // leaves the focus to its repair.
+    fn toggle_queries_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_queries(cx);
+        if self.queries_open()
+            && let Some(panel) = &self.queries_panel
+        {
+            let filter = panel.read(cx).filter_state().clone();
+            filter.update(cx, |f, cx| f.focus(window, cx));
+        }
+    }
+
     // Lists the saved queries again after their files may have changed.
     fn refresh_queries(&self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.queries_panel {
@@ -3221,6 +3233,8 @@ impl Shell {
             C::OpenWorkspace => self.prompt_open(window, cx),
             C::CloseWorkspace => self.close_workspace(window, cx),
             C::ToggleHistory => self.toggle_history(cx),
+            C::ToggleSavedQueries => self.toggle_queries_filter(window, cx),
+            C::ToggleApprovals => self.toggle_approvals(cx),
             C::ToggleRowInspector => self.toggle_inspector(cx),
             C::ToggleValuePanel => self.toggle_value_panel(cx),
             C::CycleAppearance => self.cycle_appearance(cx),
@@ -9102,6 +9116,9 @@ impl Render for Shell {
                 cx.listener(|this, _: &NewConnection, window, cx| this.new_connection(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_history(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSavedQueries, window, cx| {
+                this.toggle_queries_filter(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleRowInspector, _, cx| this.toggle_inspector(cx)))
             .on_action(cx.listener(|this, _: &ToggleValuePanel, _, cx| this.toggle_value_panel(cx)))
             .on_action(cx.listener(|this, _: &NavBack, window, cx| {

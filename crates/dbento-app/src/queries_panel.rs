@@ -12,9 +12,10 @@ use gpui_kit::component::input::{Escape, InputEvent, InputState, MoveDown, MoveU
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window, div, uniform_list,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
+    UniformListScrollHandle, Window, div, uniform_list,
 };
 
 use crate::keymap::{SaveQuery, all_keys_for, plus_keys};
@@ -84,6 +85,8 @@ pub enum QueriesPanelEvent {
 
 /// The Saved queries dock over one workspace.
 pub struct QueriesPanel {
+    // On the root, so the shell can tell whether the focus is anywhere inside.
+    focus: FocusHandle,
     workspace: Option<Arc<Workspace>>,
     filter: Entity<InputState>,
     // None until the first read ends, so the panel never claims there are no files too early.
@@ -106,6 +109,12 @@ pub struct QueriesPanel {
 
 impl EventEmitter<QueriesPanelEvent> for QueriesPanel {}
 
+impl Focusable for QueriesPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl QueriesPanel {
     /// A hidden panel over `ws`'s saved queries; None for a database file opened on its own.
     pub fn new(ws: Option<Arc<Workspace>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -118,6 +127,7 @@ impl QueriesPanel {
             InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
         });
         QueriesPanel {
+            focus: cx.focus_handle(),
             workspace: ws,
             filter,
             queries: None,
@@ -431,6 +441,7 @@ impl Render for QueriesPanel {
         div()
             .id("queries-panel")
             .test_support()
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()

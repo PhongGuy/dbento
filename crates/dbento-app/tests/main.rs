@@ -247,6 +247,7 @@ mod preconnect;
 mod preview_tabs;
 mod proxy_form;
 mod queries_dock;
+mod queries_keys;
 mod queries_panel;
 mod query_params;
 mod query_params_saved;
