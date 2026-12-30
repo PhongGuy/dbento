@@ -3833,8 +3833,8 @@ impl TabModel {
     }
 
     /// A browse state, exactly one result, the last run's text is the browse SQL (trimmed),
-    /// that statement did not end Failed or Skipped, and no filter over its loaded rows is in
-    /// force or on its way. Read-only and identity do not matter.
+    /// that statement did not end Failed or Skipped, and its loaded rows are not sorted, nor is a
+    /// filter over them in force or on its way. Read-only and identity do not matter.
     pub fn browse_result(&self) -> bool {
         let Some(state) = &self.browse else {
             return false;
@@ -3846,7 +3846,8 @@ impl TabModel {
             && !self.results[0].closed
             && !self.results[0].store.released()
             && !self.results[0].store.end().is_some_and(failed_or_skipped)
-            // Edits name rows by position, which a filter over the loaded rows changes.
+            // Edits name rows by position, which a sort or filter over the loaded rows changes.
+            && self.results[0].store.local_sort().is_none()
             && !self.first_holds_filter()
     }
 

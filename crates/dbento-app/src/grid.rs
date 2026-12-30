@@ -381,6 +381,8 @@ pub struct GridSelection {
     anchor: (usize, usize),
     focus: (usize, usize),
     extra_rows: BTreeSet<usize>,
+    /// The first loaded row that is no part of the rectangle; None takes in every row inside.
+    limit: Option<u64>,
 }
 
 impl GridSelection {
@@ -390,7 +392,31 @@ impl GridSelection {
             anchor,
             focus,
             extra_rows: BTreeSet::new(),
+            limit: None,
         }
+    }
+
+    /// Keeps rows that land inside the rectangle later out of it: `placed` is how many loaded rows
+    /// the shown order holds now. A limit already set stays; `set_focus` lifts it.
+    pub fn limit_to(&mut self, placed: u64) {
+        self.limit.get_or_insert(placed);
+    }
+
+    /// Whether table row `row`, which shows loaded row `loaded`, landed inside the rectangle after
+    /// its limit was set, so only adding it whole selects it.
+    pub fn excludes(&self, row: usize, loaded: u64) -> bool {
+        self.limit.is_some_and(|limit| loaded >= limit) && !self.extra_rows.contains(&row)
+    }
+
+    /// The same selection with every table row where `to` says it went, added rows that are gone
+    /// left out; None when an end of the rectangle is gone.
+    pub fn map_rows(&self, to: impl Fn(usize) -> Option<usize>) -> Option<Self> {
+        Some(GridSelection {
+            anchor: (to(self.anchor.0)?, self.anchor.1),
+            focus: (to(self.focus.0)?, self.focus.1),
+            extra_rows: self.extra_rows.iter().filter_map(|&r| to(r)).collect(),
+            limit: self.limit,
+        })
     }
 
     /// Where the range started.
@@ -403,9 +429,11 @@ impl GridSelection {
         self.focus
     }
 
-    /// Moves the moving corner, keeping the anchor and the added rows.
+    /// Moves the moving corner, keeping the anchor and the added rows. The rectangle is made anew,
+    /// so it takes in every row now inside it.
     pub fn set_focus(&mut self, focus: (usize, usize)) {
         self.focus = focus;
+        self.limit = None;
     }
 
     /// Adds table row `row` whole, or drops it when it was added.
@@ -499,6 +527,9 @@ fn modifier_click(
     } else {
         range.toggle_row(row);
     }
+    if let Some(store) = table.delegate().store(cx) {
+        range.limit_to(store.searched());
+    }
     let focus = range.focus();
     table.delegate_mut().range = Some(range);
     // The pane keeps the range on the select event naming its focus.
@@ -581,7 +612,7 @@ impl ResultsDelegate {
             .child(canvas(|_, _, _| {}, paint).size_full())
     }
 
-    fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
+    pub(crate) fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
         self.model
             .read(cx)
             .results()
@@ -872,11 +903,16 @@ impl TableDelegate for ResultsDelegate {
         let row_height = settings::active_metrics(cx).grid_row;
         let theme = cx.theme();
         let (mark, ring) = selection_marks(self.selection, row_ix, col_ix);
+        let at = self.grid_row(row_ix, cx);
+        // A row that landed inside the range later is no part of it; an inserted one never lands.
+        let landed_later = |range: &GridSelection| match at {
+            GridRow::Loaded(r) => (self.store(cx).and_then(|s| s.loaded_row(r)))
+                .is_some_and(|loaded| range.excludes(row_ix, loaded)),
+            GridRow::Inserted(_) => false,
+        };
         let mark = mark
-            || self
-                .range
-                .as_ref()
-                .is_some_and(|r| r.contains(row_ix, col_ix));
+            || (self.range.as_ref())
+                .is_some_and(|r| r.contains(row_ix, col_ix) && !landed_later(r));
         // The mark spans the cell's padding, so it sits in an absolute layer over the cell.
         let overlay = mark.then(|| {
             cell_layer()
@@ -885,7 +921,6 @@ impl TableDelegate for ResultsDelegate {
         });
         // Staging covers only the browse result, statement 0; an inserted row has no loaded
         // row, so only its own mark applies.
-        let at = self.grid_row(row_ix, cx);
         let edits = (self.stmt == 0).then(|| self.model.read(cx).edits());
         let (row, inserted) = match at {
             GridRow::Loaded(r) => (Some(r), None),
