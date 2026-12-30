@@ -111,7 +111,7 @@ impl Drop for KillOnDrop {
 }
 
 /// A child killed and reaped on drop.
-struct Reaped(Child);
+pub(crate) struct Reaped(pub(crate) Child);
 
 impl Drop for Reaped {
     fn drop(&mut self) {
@@ -120,17 +120,29 @@ impl Drop for Reaped {
     }
 }
 
-/// Runs child test `name` of this binary against the prepared `dir`, core dumps off.
+/// Runs child test `name` of this file against the prepared `dir`, core dumps off.
 fn spawn_child(name: &str, dir: &Path) -> Reaped {
+    spawn_child_of("exit_stop", name, dir)
+}
+
+/// Runs child test `name` of test file `file` against the prepared `dir`, core dumps off, with
+/// a home, XDG folders and no session bus of its own.
+pub(crate) fn spawn_child_of(file: &str, name: &str, dir: &Path) -> Reaped {
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg("ulimit -c 0; exec \"$0\" \"$@\"")
         .arg(std::env::current_exe().unwrap())
-        .arg(format!("exit_stop::{name}"))
+        .arg(format!("{file}::{name}"))
         .args(["--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
         .env(DIR, dir)
         .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("home/config"))
+        .env("XDG_DATA_HOME", dir.join("home/data"))
+        .env("XDG_STATE_HOME", dir.join("home/state"))
+        .env("XDG_CACHE_HOME", dir.join("home/cache"))
+        .env("XDG_RUNTIME_DIR", dir.join("home/run"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("SSH_AUTH_SOCK")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -141,7 +153,7 @@ fn spawn_child(name: &str, dir: &Path) -> Reaped {
 }
 
 /// The child's status within `limit`, failing past it, with its stdout and stderr.
-fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String) {
+pub(crate) fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String) {
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -164,7 +176,7 @@ fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String) {
 }
 
 /// The prepared directory when this process is the child for `name`.
-fn child_dir(name: &str) -> Option<PathBuf> {
+pub(crate) fn child_dir(name: &str) -> Option<PathBuf> {
     (std::env::var(CHILD).as_deref() == Ok(name)).then(|| std::env::var_os(DIR).unwrap().into())
 }
 
@@ -421,5 +433,80 @@ fn a_slow_quit_request_does_not_delay_the_backstop() {
         sent.elapsed() < dbento_app::exit::BACKSTOP + Duration::from_secs(1),
         "the backstop waited for the quit request to return: {:?}",
         sent.elapsed()
+    );
+}
+
+/// Waits for the child to write `ready` into `dir`.
+pub(crate) fn wait_ready(dir: &Path) {
+    let started = Instant::now();
+    while !dir.join("ready").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the child never got ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn child_that_never_quits() {
+    let Some(dir) = child_dir("child_that_never_quits") else {
+        return;
+    };
+    let kept = dir.join("kept").exists();
+    let asked = dir.join("asked");
+    dbento_app::exit::watch_signals(move || {
+        if kept {
+            dbento_app::exit::work_kept();
+        }
+        let _ = std::fs::write(&asked, "");
+    })
+    .unwrap();
+    std::fs::write(dir.join("ready"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+    panic!("no exit within 30 s of watching");
+}
+
+/// TERM, then HUP once the quit was asked for; the time from TERM to the exit, whose code must
+/// be the first signal's.
+fn term_then_hup(dir: &Path) -> Duration {
+    let mut child = spawn_child("child_that_never_quits", dir);
+    wait_ready(dir);
+    let first = Instant::now();
+    kill("TERM", child.0.id());
+    while !dir.join("asked").exists() {
+        assert!(first.elapsed() < Duration::from_secs(1), "no quit request");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill("HUP", child.0.id());
+    let (status, out) = finish(&mut child, Duration::from_secs(10));
+    let took = first.elapsed();
+    assert_eq!(status.code(), Some(143), "the first signal's code: {out}");
+    took
+}
+
+#[test]
+fn a_second_signal_leaves_unsaved_work_its_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let took = term_then_hup(dir.path());
+    let grace = dbento_app::exit::SECOND_GRACE;
+    assert!(
+        took >= grace - Duration::from_millis(100),
+        "the second signal cut the quit short after {took:?}"
+    );
+    assert!(
+        took < dbento_app::exit::BACKSTOP,
+        "the second signal waited for the backstop: {took:?}"
+    );
+}
+
+#[test]
+fn a_second_signal_ends_at_once_when_the_work_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("kept"), "").unwrap();
+    let took = term_then_hup(dir.path());
+    assert!(
+        took < dbento_app::exit::SECOND_GRACE - Duration::from_millis(300),
+        "nothing was left to wait for, yet it took {took:?}"
     );
 }

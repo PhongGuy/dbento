@@ -317,6 +317,14 @@ pub fn record_position(at: GridRow, loaded: u64) -> String {
     }
 }
 
+/// "Row i" for `Loaded(i - 1)`; "New row j" for `Inserted(j - 1)`.
+pub fn row_title(at: GridRow) -> String {
+    match at {
+        GridRow::Loaded(row) => format!("Row {}", row + 1),
+        GridRow::Inserted(ix) => format!("New row {}", ix + 1),
+    }
+}
+
 /// NULL, DEFAULT, `\x` hex for bytes, `pretty_json` for a json, jsonb or JSON column, else the text.
 pub fn display_text(value: &EditValue, type_name: &str) -> String {
     match value {

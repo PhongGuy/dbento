@@ -1,7 +1,7 @@
 //! The record view: one row of a result as a Name / Value form, one line per column, whose
 //! editable values open one at a time in a wrapping textarea.
 
-use dbento_core::EditValue;
+use dbento_core::{EditValue, display_key};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::keymap::{CancelRecordEdit, CommitRecordEdit};
 use crate::record::{
     DOCUMENT_CAP, Marker, RecordField, Was, capped_document, display_text, edit_text,
-    edits_as_bytes, more_fields_text, parse_edit, record_at, record_fields,
+    edits_as_bytes, more_fields_text, parse_edit, record_at, record_fields, row_title,
 };
 use crate::scroll::ScrollArea as _;
 use crate::staged::{self, GridRow};
@@ -74,6 +74,16 @@ pub struct OpenField {
     text: SharedString,
 }
 
+/// The field whose value the editor holds.
+struct Editing {
+    /// Its result column.
+    col: usize,
+    /// The column's name as shown, kept for when the result it came from is gone.
+    name: String,
+    /// The editor's text as the field opened.
+    opened: SharedString,
+}
+
 /// The form over one table row of one result of a tab.
 pub struct RecordForm {
     model: Entity<TabModel>,
@@ -81,8 +91,7 @@ pub struct RecordForm {
     row: usize,
     focus: FocusHandle,
     editor: Entity<TextareaState>,
-    /// The result column whose value the editor holds.
-    editing: Option<usize>,
+    editing: Option<Editing>,
     /// Whether Enter types a newline in the open field rather than staging it.
     multiline: bool,
     /// Why the open edit could not stage.
@@ -119,7 +128,13 @@ impl RecordForm {
         cx: &mut Context<Self>,
     ) -> Self {
         // Staged edits and arriving rows change what the shown row reads.
-        let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        let observe = cx.observe(&model, |this, _, cx| {
+            // A save that ended or a deletion taken back can lift the reason.
+            if this.error.is_some() && this.stages(cx) {
+                this.error = None;
+            }
+            cx.notify();
+        });
         // The keymap decides Enter: it stages unless the editor's context says `multiline`.
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -165,14 +180,37 @@ impl RecordForm {
         }
     }
 
-    /// Shows table row `row` of result `stmt`, staging an open edit first (a value that does
-    /// not parse is dropped).
-    pub fn show(&mut self, stmt: usize, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if (self.stmt, self.row) != (stmt, row) {
-            self.end_edit(true, false, window, cx);
-            self.stmt = stmt;
-            self.row = row;
-            cx.notify();
+    /// Shows table row `row` of result `stmt`, staging an open edit first; false when its text
+    /// cannot be staged, which keeps the form on its row.
+    pub fn show(
+        &mut self,
+        stmt: usize,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if (self.stmt, self.row) == (stmt, row) {
+            return true;
+        }
+        // Followers ask on every notify, so text already refused is not tried again.
+        if self.error.is_some() && !self.stages(cx) {
+            return false;
+        }
+        if !self.finish_edit(true, window, cx) {
+            return false;
+        }
+        self.stmt = stmt;
+        self.row = row;
+        cx.notify();
+        true
+    }
+
+    /// Focuses the open field's editor, or the form with none open.
+    pub fn take_keys(&self, window: &mut Window, cx: &mut App) {
+        if self.editing.is_some() {
+            self.editor.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
         }
     }
 
@@ -201,8 +239,8 @@ impl RecordForm {
         let Some(field) = self.field_at(col, cx).filter(|f| f.editable) else {
             return false;
         };
-        if !self.end_edit(true, true, window, cx) {
-            self.editor.read(cx).focus_handle(cx).focus(window, cx);
+        if !self.finish_edit(true, window, cx) {
+            self.take_keys(window, cx);
             return false;
         }
         let text = edit_text(&field.value);
@@ -212,43 +250,57 @@ impl RecordForm {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
-        self.editing = Some(col);
+        self.editing = Some(Editing {
+            col,
+            name: display_key(&field.name),
+            opened: self.editor.read(cx).value(),
+        });
         self.error = None;
         cx.notify();
         true
     }
 
-    /// Stages (true) or drops (false) the open edit. A bad value keeps the editor open with
-    /// its error when staging was asked by Ctrl+Enter; returns whether the editor closed.
-    pub fn finish_edit(
-        &mut self,
-        stage: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.end_edit(stage, true, window, cx)
+    /// Closes the open field unstaged because its row now addresses other data; typed text is
+    /// lost by that, so a notice names its column, never the text.
+    pub fn drop_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &self.editing
+            && self.editor.read(cx).value() != open.opened
+        {
+            let text = format!(
+                "The text typed in \"{}\" was dropped because its rows changed.",
+                open.name
+            );
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        self.finish_edit(false, window, cx);
     }
 
     /// Stages the open edit for leaving the form; a value that does not parse stays open.
     pub fn stage_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_edit(true, true, window, cx);
+        self.finish_edit(true, window, cx);
     }
 
     /// Stages the open edit; text that does not parse stays open with its error and is returned.
     pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<OpenField> {
-        if self.end_edit(true, true, window, cx) {
+        if self.finish_edit(true, window, cx) {
             return None;
         }
         Some(OpenField {
             form: cx.entity_id(),
-            at: (self.stmt, self.row, self.editing?),
+            at: (self.stmt, self.row, self.editing()?),
             text: self.editor.read(cx).value(),
         })
     }
 
     /// The result column being edited.
     pub fn editing(&self) -> Option<usize> {
-        self.editing
+        self.editing.as_ref().map(|open| open.col)
+    }
+
+    /// The open field's column name, as shown to the user.
+    pub fn editing_name(&self) -> Option<&str> {
+        self.editing.as_ref().map(|open| open.name.as_str())
     }
 
     /// Why the open edit could not stage.
@@ -256,9 +308,34 @@ impl RecordForm {
         self.error.as_deref()
     }
 
+    /// Whether a field is open and has the keys.
+    pub fn typing(&self, window: &Window, cx: &App) -> bool {
+        self.editing.is_some() && self.editor.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Why the form stays on its row while another is selected, and how to let it go; None with
+    /// no field open.
+    pub fn held_text(&self, cx: &App) -> Option<String> {
+        let open = self.editing.as_ref()?;
+        let title = row_title(record_at(self.model.read(cx), self.stmt, self.row));
+        let name = &open.name;
+        let parses = (self.field_at(open.col, cx)).is_none_or(|f| self.parsed(&f, cx).is_ok());
+        Some(if parses {
+            format!(
+                "{title} stays here while the field \"{name}\" is open. Press Escape in the \
+                 field to drop its text."
+            )
+        } else {
+            format!(
+                "{title} stays here until the text in \"{name}\" is corrected. Press Escape in \
+                 the field to drop it."
+            )
+        })
+    }
+
     /// Whether the open field's text could be staged as it stands; true with none open.
     pub fn stages(&self, cx: &App) -> bool {
-        let Some(field) = self.editing.and_then(|col| self.field_at(col, cx)) else {
+        let Some(field) = self.editing().and_then(|col| self.field_at(col, cx)) else {
             return true;
         };
         self.typed_value(&field, cx).is_ok()
@@ -286,22 +363,40 @@ impl RecordForm {
             .find(|f| f.col == col)
     }
 
-    /// What the editor's text stages over the open `field`: None for no change.
-    fn typed_value(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
+    /// What the editor's text reads as over the open `field`: None for no change.
+    fn parsed(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
         let text = self.editor.read(cx).value();
         parse_edit(&text, &field.value, edits_as_bytes(field))
     }
 
-    /// Closes the editor, staging its text through `set_value` (one undo step) when `stage`.
-    /// With `keep_bad`, text that does not parse keeps it open with the error instead.
-    fn end_edit(
+    /// As `parsed`, but a change to a field that takes none just now is refused with the reason.
+    fn typed_value(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
+        let value = self.parsed(field, cx)?;
+        if value.is_none() || field.editable {
+            return Ok(value);
+        }
+        let m = self.model.read(cx);
+        let deleted = matches!(record_at(m, self.stmt, self.row),
+            GridRow::Loaded(r) if m.edits().is_deleted(r));
+        let why = if m.save_state() != SaveState::Idle {
+            "The staged edits are being saved, so nothing can change until that ends."
+        } else if deleted {
+            "This row is marked for deletion, so its values cannot change."
+        } else {
+            "This value cannot be changed now."
+        };
+        Err(why.to_owned())
+    }
+
+    /// Closes the editor, staging its text through `set_value` (one undo step) when `stage`;
+    /// text that cannot be staged keeps it open with the error instead. Returns whether it closed.
+    pub fn finish_edit(
         &mut self,
         stage: bool,
-        keep_bad: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(col) = self.editing else {
+        let Some(col) = self.editing() else {
             return true;
         };
         // A field gone with its row has nothing to stage into.
@@ -315,12 +410,11 @@ impl RecordForm {
                     });
                 }
                 Ok(None) => {}
-                Err(e) if keep_bad => {
-                    self.error = Some(e);
+                Err(why) => {
+                    self.error = Some(why);
                     cx.notify();
                     return false;
                 }
-                Err(_) => {}
             }
         }
         // The form takes focus back only from its own input, never from the SQL editor.
@@ -344,8 +438,8 @@ impl RecordForm {
             .disabled(!self.revert_live(cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 // An open draft of this field would restage the value once committed.
-                if this.editing == Some(col) {
-                    this.end_edit(false, false, window, cx);
+                if this.editing() == Some(col) {
+                    this.finish_edit(false, window, cx);
                 }
                 this.model.update(cx, |m, cx| {
                     let at = record_at(m, stmt, row);
@@ -460,9 +554,9 @@ impl RecordForm {
                     .text_color(dim)
                     .child(type_text),
             );
-        let value = if self.editing == Some(col) {
+        let value = if self.editing() == Some(col) {
             // Stopping the click keeps a click inside the editor from re-opening it.
-            let error = self.error.clone().map(|e| {
+            let error = self.error().map(str::to_owned).map(|e| {
                 div()
                     .id(self.id("error"))
                     .aria_label(e.clone())
@@ -552,6 +646,20 @@ impl RecordForm {
 /// What a cached document text was rendered for: run id, epoch, result, shown row, local sort
 /// and, under a sort, the loaded row count.
 type DocumentKey = (u64, u64, usize, u64, Option<(usize, bool)>, u64);
+
+/// The line `id` over a form that stays on its row while another is selected. It wraps, as it
+/// says what to do.
+pub fn held_line(id: &'static str, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .aria_label(text.clone())
+        .test_support()
+        .flex_none()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .child(text)
+}
 
 /// The shared line height, so the sans name and the mono type and value sit on one baseline.
 const LINE: gpui_kit::Pixels = px(18.);

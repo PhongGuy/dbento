@@ -469,6 +469,7 @@ pub fn start(
     target: Option<Target>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
+    crate::quit_save::install(cx);
     let saved = load_json::<SavedState>(&services.paths.state);
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");

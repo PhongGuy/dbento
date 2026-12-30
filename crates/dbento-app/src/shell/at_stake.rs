@@ -1,8 +1,9 @@
 //! What leaving the window or the workspace would lose, and the one question that names all of
 //! it. Open transactions have their own question, which comes first.
 
+use super::replace::{field_detail, settle};
 use super::*;
-use crate::open_work::{self, Held, Work};
+use crate::open_work::{self, Held, ImportStage, Work};
 use crate::record_form::OpenField;
 
 /// What is about to go: the window with everything in it, or only the open workspace, which
@@ -16,19 +17,19 @@ pub(super) enum Leaving {
 /// The work one tab would lose if it closed.
 pub(super) struct TabRisk {
     tab: EntityId,
-    title: String,
+    pub(super) title: String,
     /// The staged edits' stamp and count, when there are any.
-    edits: Option<(u64, usize)>,
+    pub(super) edits: Option<(u64, usize)>,
     /// Each unapplied value panel draft: its editor and text.
-    drafts: Vec<(EntityId, SharedString)>,
+    pub(super) drafts: Vec<(EntityId, SharedString)>,
     /// Each open field whose text cannot be staged.
-    fields: Vec<OpenField>,
+    pub(super) fields: Vec<OpenField>,
     /// The run whose statement would be cancelled.
-    run: Option<u64>,
+    pub(super) run: Option<u64>,
     /// The whole-result export that would be cancelled, and its file's name.
-    export: Option<(u64, String)>,
+    pub(super) export: Option<(u64, String)>,
     /// Its title and SQL, when they could not be written as a draft.
-    unkept: Option<(String, String)>,
+    pub(super) unkept: Option<(String, String)>,
 }
 
 impl TabRisk {
@@ -53,6 +54,13 @@ impl TabRisk {
     }
 }
 
+/// Whether agreeing to lose `agreed`, None before any question, covers losing `now`.
+pub(super) fn covered(now: &[TabRisk], agreed: Option<&[TabRisk]>) -> bool {
+    let agreed = agreed.unwrap_or_default();
+    now.iter()
+        .all(|t| t.is_nothing() || agreed.iter().any(|a| t.within(a)))
+}
+
 // What the team dialog would lose. A call under way covers the text it was started with, so
 // agreeing to stop one covers what is left typed once it has failed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,8 +74,8 @@ pub(super) struct Stakes {
     leaving: Leaving,
     tabs: Vec<TabRisk>,
     downloads: Vec<(DownloadId, String)>,
-    work: Vec<Held>,
-    form: bool,
+    pub(super) work: Vec<Held>,
+    pub(super) form: bool,
     team: Option<TeamRisk>,
 }
 
@@ -82,8 +90,7 @@ impl Stakes {
 
     /// Whether agreeing to lose `agreed` covers losing this: the same work, or less of it.
     pub(super) fn within(&self, agreed: &Stakes) -> bool {
-        let tab = |t: &TabRisk| t.is_nothing() || agreed.tabs.iter().any(|a| t.within(a));
-        self.tabs.iter().all(tab)
+        covered(&self.tabs, Some(&agreed.tabs))
             && self.downloads.iter().all(|d| agreed.downloads.contains(d))
             && (self.work.iter()).all(|w| agreed.work.iter().any(|a| a.id == w.id))
             && (!self.form || agreed.form)
@@ -91,7 +98,7 @@ impl Stakes {
     }
 
     // The question's title and button, then one sentence for each kind of work that `verb` ends.
-    fn question(&self, verb: &str) -> (String, &'static str, String) {
+    pub(super) fn question(&self, verb: &str) -> (String, &'static str, String) {
         let tabs = || self.tabs.iter();
         let staged: usize = tabs().filter_map(|t| t.edits).map(|(_, n)| n).sum();
         let drafts = tabs().map(|t| t.drafts.len()).sum();
@@ -104,11 +111,16 @@ impl Stakes {
         let mut exports: Vec<&str> = (tabs().filter_map(|t| t.export.as_ref()))
             .map(|(_, file)| file.as_str())
             .collect();
-        let (mut imports, mut typed) = (Vec::new(), Vec::new());
+        let (mut loading, mut waiting) = (Vec::new(), Vec::new());
+        let (mut saves, mut typed) = (Vec::new(), Vec::new());
         for held in &self.work {
             match &held.work {
                 Work::LoadedExport(file) => exports.push(file),
-                Work::Import(table) => imports.push(table.as_str()),
+                Work::ValueFile(file) => saves.push(file.as_str()),
+                Work::Import { table, stage } => match stage {
+                    ImportStage::Loading => loading.push(table.as_str()),
+                    ImportStage::Waiting => waiting.push(table.as_str()),
+                },
                 Work::Name(title) => typed.push(format!(
                     "{verb} drops the text typed in \"{}\".",
                     display_key(title)
@@ -138,23 +150,32 @@ impl Stakes {
         }));
         parts.extend(running_detail(verb, &running));
         parts.extend(cancels(verb, "export", "to", &exports));
-        parts.extend(cancels(verb, "import", "into", &imports));
+        parts.extend(cancels(verb, "save", "to", &saves));
+        parts.extend(cancels(verb, "import", "into", &loading));
+        parts.extend(named("import", "into", &waiting).map(|imports| {
+            let wait = if waiting.len() == 1 { "waits" } else { "wait" };
+            format!("{verb} rolls back {imports}, which {wait} for Commit.")
+        }));
         parts.extend(cancels(verb, "download", "of", &downloads));
         (title, go, parts.join(" "))
     }
 }
 
-// "`verb` cancels the `noun` `to` ..." with each name escaped: both of two, else the first and a
-// count of the rest; None for none.
-fn cancels(verb: &str, noun: &str, to: &str, names: &[&str]) -> Option<String> {
+/// "the `noun` `to` ..." with each name escaped: both of two, else the first and a count of the
+/// rest; None for none.
+pub(super) fn named(noun: &str, to: &str, names: &[&str]) -> Option<String> {
     let shown: Vec<String> = names.iter().map(|n| display_key(n)).collect();
-    let text = match shown.as_slice() {
+    Some(match shown.as_slice() {
         [] => return None,
         [one] => format!("the {noun} {to} {one}"),
         [a, b] => format!("the {noun}s {to} {a} and {b}"),
         [a, rest @ ..] => format!("the {noun} {to} {a} and {} others", rest.len()),
-    };
-    Some(format!("{verb} cancels {text}."))
+    })
+}
+
+/// The sentence naming what `verb` cancels, as [`named`] words it; None for none.
+pub(super) fn cancels(verb: &str, noun: &str, to: &str, names: &[&str]) -> Option<String> {
+    named(noun, to, names).map(|text| format!("{verb} cancels {text}."))
 }
 
 // The question's sentence when `lost` tabs' drafts could not be written.
@@ -174,24 +195,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stakes {
-        let panel = self.value_panel.clone();
         let tabs = (self.tabs.iter())
             .map(|tab| {
                 let fields = settle(tab, window, cx);
                 let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
+                let mut risk = self.tab_risk(tab, fields, cx);
                 let t = tab.read(cx);
-                let m = t.model().read(cx);
-                let edits = m.edits();
-                TabRisk {
-                    tab: tab.entity_id(),
-                    title: t.title(),
-                    edits: (!edits.is_empty()).then(|| (edits.stamp(), edits.len())),
-                    drafts: panel.read(cx).draft_texts(tab.entity_id(), cx),
-                    fields,
-                    run: (m.running() || m.settling()).then(|| m.run_id()),
-                    export: (m.running_export()).map(|(id, path)| (id, file_name_of(path))),
-                    unkept: unkept.then(|| (t.title(), t.sql(cx))),
-                }
+                risk.unkept = unkept.then(|| (t.title(), t.sql(cx)));
+                risk
             })
             .collect();
         let whole = leaving == Leaving::Window;
@@ -209,6 +220,29 @@ impl Shell {
             work,
             form: form.is_some_and(|(f, _)| f.read(cx).unsaved(cx)),
             team: self.team_risk(cx).filter(|_| whole),
+        }
+    }
+
+    /// What ending `tab` would lose beside its SQL, with `fields` those that settling its open
+    /// editors left open.
+    pub(super) fn tab_risk(
+        &self,
+        tab: &Entity<QueryTab>,
+        fields: Vec<OpenField>,
+        cx: &App,
+    ) -> TabRisk {
+        let t = tab.read(cx);
+        let m = t.model().read(cx);
+        let edits = m.edits();
+        TabRisk {
+            tab: tab.entity_id(),
+            title: t.title(),
+            edits: (!edits.is_empty()).then(|| (edits.stamp(), edits.len())),
+            drafts: (self.value_panel.read(cx)).draft_texts(tab.entity_id(), cx),
+            fields,
+            run: (m.running() || m.settling()).then(|| m.run_id()),
+            export: (m.running_export()).map(|(id, path)| (id, file_name_of(path))),
+            unkept: None,
         }
     }
 
@@ -258,48 +292,6 @@ impl Shell {
         }
     }
 
-    /// Runs `then`, which closes the workspace, at once when nothing is at risk, else behind the
-    /// keep-or-discard question that names `verb` as what ends the work.
-    pub(super) fn guard_discard(
-        &mut self,
-        verb: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let risk = self.stakes(Leaving::Workspace, window, cx);
-        if risk.is_nothing() {
-            return then(self, window, cx);
-        }
-        let (title, go, detail) = risk.question(verb);
-        let answers = Answers { keep: "Keep", go };
-        let opened = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf());
-        self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
-            if !opened.is_none_or(|dir| s.still_in(&dir, STALE_DIALOG, w, cx)) {
-                return;
-            }
-            let now = s.stakes(Leaving::Workspace, w, cx);
-            if !now.within(&risk) {
-                // Asked again: a file the operating system opens now still replaces the one
-                // that waits on the answer. The answered question was the latest one.
-                let os_open = s.os_open_question == Some(s.questions);
-                s.guard_discard(verb, w, cx, then);
-                if os_open && s.os_open_pending.is_some() {
-                    s.os_open_question = s.asking.as_ref().map(|q| q.serial);
-                }
-                return;
-            }
-            // Closed now, so a later step finds only what was opened since.
-            if now.form {
-                s.shut_connection_form(w, cx);
-            }
-            for held in &now.work {
-                held.dialog.close(w, cx);
-            }
-            then(s, w, cx);
-        });
-    }
-
     /// Closes the connection form with all that lies above it: it could save nowhere once its
     /// workspace is gone. An import outlives the workspace, so beside one only the form closes.
     pub(super) fn shut_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,7 +299,7 @@ impl Shell {
             return;
         }
         let work = open_work::held(window, cx);
-        if self.import_open() || work.iter().any(|h| matches!(h.work, Work::Import(_))) {
+        if self.import_open() || work.iter().any(|h| matches!(h.work, Work::Import { .. })) {
             self.form_dialog.close(window, cx);
         } else {
             window.close_all_dialogs(cx);

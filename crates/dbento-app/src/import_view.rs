@@ -32,7 +32,7 @@ use crate::import_data::{
     Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
     done_notice, preview_cells, production_ask, progress_text,
 };
-use crate::open_work::{self, DialogSlot, Hold, Work};
+use crate::open_work::{self, DialogSlot, Hold, ImportStage, Work};
 use crate::runner::{self, RunnerSpec};
 use crate::scroll::ScrollArea as _;
 use crate::{parks, settings, ssh, staged, theme, tokio_bridge, ui};
@@ -218,8 +218,12 @@ impl ImportDialog {
             let (progress, landed) = (progress.clone(), Rc::clone(&landed));
             move |_: &App| landed.get() || !progress.cancelled()
         };
-        let work = Work::Import(rel.name().to_owned());
-        let held = open_work::hold(work, at_risk, window, cx);
+        let import = |stage| Work::Import {
+            table: rel.name().to_owned(),
+            stage,
+        };
+        let waiting = import(ImportStage::Waiting);
+        let held = open_work::hold(import(ImportStage::Loading), at_risk, window, cx);
         let work = tokio_bridge::spawn(cx, run_import(spec.clone(), req, progress));
         self.tick(cx);
         cx.notify();
@@ -238,11 +242,12 @@ impl ImportDialog {
             let Ok(applied) = result else {
                 return;
             };
-            landed.set(true);
             if open.is_err() {
                 let _ = cx.update(|_, cx| tokio_bridge::spawn(cx, applied.rollback()).detach());
                 return;
             }
+            landed.set(true);
+            held.set_work(waiting);
             // A closed window drops `applied` unasked, and its closed session rolls back.
             let _ = cx.update(|window, cx| finish(spec, rel, applied, held, window, cx));
         })
@@ -267,7 +272,8 @@ impl ImportDialog {
 }
 
 // Asks commit or roll back over the import's open transaction, ends it the chosen way and says
-// how it ended; `held` names the import as unfinished until then.
+// how it ended. `held` names the import as at risk until the answer; a Commit then makes a
+// closing window wait for its end.
 fn finish(
     spec: RunnerSpec,
     rel: RelationRef,
@@ -286,6 +292,8 @@ fn finish(
     window
         .spawn(cx, async move |cx| {
             let commit = reply.recv().await == Ok(1);
+            // Before anything else runs, so no close asks about an import already answered.
+            let sent = commit.then(|| (held.commit_sent(), held));
             // A closed window drops `applied` unasked, and its closed session rolls back.
             let Ok(work) = cx.update(|_, cx| {
                 tokio_bridge::spawn(cx, async move {
@@ -301,7 +309,11 @@ fn finish(
             }) else {
                 return;
             };
-            let notice = match work.await {
+            let ended = work.await;
+            if let Some((sent, _held)) = sent {
+                let _ = sent.try_send(matches!(ended, Ok(Ok(()))));
+            }
+            let notice = match ended {
                 Ok(Ok(())) => ui::Notice {
                     text: done_notice(&rel, added, commit),
                     kind: ui::NoticeKind::Success,
@@ -324,7 +336,6 @@ fn finish(
                     kind: ui::NoticeKind::Warning,
                 },
             };
-            drop(held);
             let _ = cx.update(|window, cx| ui::notice(window, cx, notice));
         })
         .detach();
