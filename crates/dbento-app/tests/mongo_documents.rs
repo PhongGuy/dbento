@@ -4,7 +4,7 @@
 use dbento_app::copy::{CopyFormat, copy_rows};
 use dbento_app::record::more_fields_text;
 use dbento_app::results::ResultStore;
-use dbento_core::{Secret, SessionOptions, Workspace};
+use dbento_core::{Engine, Secret, SessionOptions, Workspace};
 use dbento_testkit::{MgDb, MgUser, mongo_db};
 use serde_json::{Value, json};
 
@@ -44,7 +44,7 @@ fn doc(s: &ResultStore, row: u64) -> Option<Value> {
 }
 
 #[tokio::test]
-async fn a_rows_document_keeps_absent_and_null_apart_and_follows_a_local_sort() {
+async fn a_rows_document_keeps_absent_and_null_apart_and_follows_the_shown_rows() {
     let db = mongo_db().await;
     let text =
         "db.shapes.insertMany([{_id: 1, a: null}, {_id: 2}]);\ndb.shapes.find().sort({_id: 1})";
@@ -56,6 +56,12 @@ async fn a_rows_document_keeps_absent_and_null_apart_and_follows_a_local_sort() 
     s.sort_local(0, true);
     assert_eq!(doc(&s, 0), Some(json!({"_id": 2})));
     assert!(s.document(2).is_none());
+
+    s.set_column_text(0, "=1", Some(Engine::Mongodb));
+    let scan = s.filter_scan().unwrap().run().unwrap();
+    assert!(s.land_filter(scan).is_none());
+    assert_eq!(doc(&s, 0), Some(json!({"_id": 1, "a": null})));
+    assert!(s.document(1).is_none(), "a hidden row has no document");
 }
 
 #[tokio::test]

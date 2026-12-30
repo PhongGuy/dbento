@@ -24,14 +24,12 @@ type Tests = Arc<[(usize, CellTest)]>;
 type Bits = Arc<[u64]>;
 
 /// One column's filter text, what it reads as, and the filter the column has.
-#[derive(Clone)]
 pub struct ColumnField {
     text: String,
     read: Result<Option<CellTest>, FilterTextError>,
     applied: Option<Applied>,
 }
 
-#[derive(Clone)]
 struct Applied {
     text: String,
     test: CellTest,
@@ -202,9 +200,10 @@ impl ResultStore {
             .filter_map(|(&col, field)| Some((col, field.applied()?)))
     }
 
-    /// Holds what is typed in column `col` and its error; no shown row changes.
+    /// Holds what is typed in column `col` and its error; no shown row changes. Ignored once the
+    /// rows were released.
     pub fn set_column_text(&mut self, col: usize, text: &str, engine: Option<Engine>) {
-        let Some(column) = self.columns.get(col) else {
+        let Some(column) = self.columns.get(col).filter(|_| !self.released()) else {
             return;
         };
         let read = parse_column_filter(text).and_then(|test| {
@@ -245,8 +244,12 @@ impl ResultStore {
             self.drop_filter();
             return None;
         }
-        let awaited = self.awaited.as_ref().map(|a| &a.tests);
-        if awaited.or(self.passed.as_ref().map(|p| &p.tests)) == Some(&tests) {
+        // Back at the filter shown now: a scan for another one is no longer wanted.
+        if self.passed.as_ref().is_some_and(|p| p.tests == tests) {
+            self.awaited = None;
+            return None;
+        }
+        if self.awaited.as_ref().is_some_and(|a| a.tests == tests) {
             return None;
         }
         let generation = next_generation();

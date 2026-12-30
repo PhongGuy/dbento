@@ -2,6 +2,7 @@
 use crate::support;
 use dbento_app::results::{FilterScan, ResultLedger, ResultStore};
 use dbento_core::{CellRef, Engine, FilterTextError, ResultBatch};
+use std::time::Instant;
 
 const ROWS: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
      SELECT x AS id, CASE x % 5 WHEN 0 THEN NULL ELSE 'item ' || (x * 7919 % 5000) END AS name, \
@@ -299,4 +300,132 @@ fn rows_shown_newest_first_are_read_in_that_order() {
     filter(&mut s, 2, "=0");
     let newest_first: Vec<i64> = (2_000..=5_000).rev().step_by(10).collect();
     assert_eq!(ids(&s), newest_first);
+}
+
+#[test]
+fn going_back_to_the_shown_filter_stops_the_scan_for_another() {
+    let mut s = full();
+    filter(&mut s, 2, "=3");
+    let mark = s.filter_mark();
+    let other = ask(&mut s, 2, "=4").unwrap();
+    assert!(ask(&mut s, 2, "=3").is_none(), "the rows already follow it");
+    assert!(!s.awaits(&other) && other.run().is_none());
+    assert_eq!((s.filter_mark(), s.shown()), (mark, 500));
+    assert_eq!(s.column_filters().collect::<Vec<_>>(), [(2, "=3")]);
+}
+
+#[test]
+fn a_snapshot_names_no_filter_that_its_rows_may_not_follow() {
+    let mut s = full();
+    filter(&mut s, 2, "=3");
+    let _pending = ask(&mut s, 2, "=4").unwrap();
+    let copy = s.snapshot();
+    assert_eq!((copy.shown(), copy.is_filtered()), (500, true));
+    assert_eq!(copy.column_filters().count(), 0);
+}
+
+#[test]
+fn rows_that_move_the_loaded_ones_end_the_filter() {
+    let (_, batches) = support::batches(ROWS);
+    let mut s = full();
+    filter(&mut s, 2, "=3");
+    assert_eq!(s.trim_oldest(5_000, usize::MAX), 0);
+    assert!(s.is_filtered(), "nothing was trimmed");
+    assert_eq!(s.trim_oldest(4_000, usize::MAX), 1_000);
+    assert_eq!((s.shown(), s.holds_filter()), (4_000, false));
+    assert!(s.column_field(2).is_none());
+    filter(&mut s, 2, "=3");
+    s.push_newest(batches[0].clone());
+    assert_eq!((s.shown(), s.holds_filter()), (s.rows(), false));
+    assert!(s.column_field(2).is_none());
+    s.sort_local(0, false);
+    assert_eq!(s.shown(), s.rows());
+}
+
+#[test]
+fn a_released_result_takes_no_filter() {
+    let mut s = full();
+    s.release_rows();
+    assert!(ask(&mut s, 0, "<=20").is_none());
+    assert!(s.column_field(0).is_none() && !s.holds_filter());
+}
+
+#[test]
+fn a_scan_lands_over_a_sort_that_changed_meanwhile() {
+    let mut s = full();
+    let done = ask(&mut s, 2, "=3").unwrap().run().unwrap();
+    s.sort_local(1, true);
+    assert!(s.land_filter(done).is_none());
+    let mut rebuilt = full();
+    rebuilt.sort_local(1, true);
+    filter(&mut rebuilt, 2, "=3");
+    assert_eq!(ids(&s), ids(&rebuilt));
+    let done = ask(&mut s, 2, "=4").unwrap().run().unwrap();
+    s.clear_local_sort();
+    assert!(s.land_filter(done).is_none());
+    assert_eq!(ids(&s), (4..=5_000).step_by(10).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_shown_row_says_whether_its_own_cell_is_a_number() {
+    let (mut s, batches) = empty("SELECT * FROM (VALUES (1, 'a'), ('x', 'b'), (2, 'b'), (3, 'a'))");
+    for b in batches {
+        s.push(b);
+    }
+    filter(&mut s, 1, "=b");
+    assert!(!s.is_number(0, 0) && s.is_number(1, 0));
+    assert!(!s.is_number(2, 0), "past the shown rows");
+}
+
+#[test]
+fn the_ledger_follows_a_filtered_push_and_sort() {
+    let (columns, batches) = support::batches(ROWS);
+    let ledger = ResultLedger::new();
+    let mut s = ResultStore::with_ledger(columns, &ledger);
+    let mut batches = batches.into_iter();
+    s.push(batches.next().unwrap());
+    filter(&mut s, 2, "=3");
+    let mut before = ledger.total();
+    for b in batches {
+        let held = b.heap_bytes() as u64;
+        s.push(b);
+        assert_eq!(ledger.total(), s.heap_bytes() as u64);
+        assert!(ledger.total() > before + held, "the new bits are paid for");
+        before = ledger.total();
+    }
+    s.sort_local(1, false);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    // Four bytes for each loaded row the sort orders; the filter's own order kept its length.
+    assert!(ledger.total() >= before + 4 * 4_000);
+    s.clear_local_sort();
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    drop(s);
+    assert_eq!(ledger.total(), 0);
+}
+
+#[test]
+fn a_scan_stops_midway() {
+    let (columns, batches) = support::batches(ROWS);
+    let mut s = ResultStore::new(columns);
+    for _ in 0..40 {
+        for b in &batches {
+            s.push(b.clone());
+        }
+    }
+    // A busy machine can stretch either run, so one of a few tries has to be clearly shorter.
+    let stopped_early = (0..5).any(|_| {
+        let whole = ask(&mut s, 1, "nowhere").unwrap();
+        let start = Instant::now();
+        assert!(whole.run().is_some());
+        let whole = start.elapsed();
+        let scan = ask(&mut s, 1, "nothing").unwrap();
+        let running = std::thread::spawn(move || (scan.run().is_none(), Instant::now()));
+        std::thread::sleep(whole / 10);
+        let raised = Instant::now();
+        s.clear_column_filters();
+        let (stopped, end) = running.join().unwrap();
+        assert!(stopped, "an answer nobody waits for");
+        end.saturating_duration_since(raised) < whole / 3
+    });
+    assert!(stopped_early);
 }

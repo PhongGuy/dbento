@@ -248,13 +248,14 @@ impl ResultStore {
     }
 
     /// Puts `batch`, whose rows run oldest first, above every shown row, newest on top.
-    /// Clears a local sort. An empty batch is ignored.
+    /// Clears a local sort and the column filters. An empty batch is ignored.
     pub fn push_newest(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
             return;
         }
         self.sample_first(&batch);
         self.local = None;
+        self.clear_column_filters();
         self.rows += batch.len() as u64;
         self.heap_bytes += batch.heap_bytes();
         self.windows.insert(
@@ -272,7 +273,7 @@ impl ResultStore {
     /// Drops shown rows from the bottom until at most `max_rows` remain and the kept batch
     /// heap is at most `max_bytes`; the top batch is never dropped whole, so the heap may
     /// stay over `max_bytes` by that one batch. Returns the rows dropped; clears a local sort
-    /// when it drops any.
+    /// and the column filters when it drops any.
     pub fn trim_oldest(&mut self, max_rows: u64, max_bytes: usize) -> u64 {
         let before = self.rows;
         // Bytes go first, in whole batches, since a shrunk window keeps its batch's memory.
@@ -297,6 +298,7 @@ impl ResultStore {
         let dropped = before - self.rows;
         if dropped > 0 {
             self.local = None;
+            self.clear_column_filters();
         }
         self.settle();
         dropped
@@ -508,8 +510,9 @@ impl ResultStore {
 
     /// The rows loaded so far, in the current local order and under the column filters in
     /// force, as a store another thread may own; it shares the batches, and later pushes, sorts
-    /// or filters leave it as it was. How the statement ended is not carried over. It is charged
-    /// to a fresh ledger of its own, so it never counts against the shared total.
+    /// or filters leave it as it was. How the statement ended and the filters' texts are not
+    /// carried over. It is charged to a fresh ledger of its own, so it never counts against the
+    /// shared total.
     pub fn snapshot(&self) -> ResultStore {
         let mut copy = ResultStore {
             columns: Arc::clone(&self.columns),
@@ -525,7 +528,8 @@ impl ResultStore {
                 descending: l.descending,
                 order: l.order.clone(),
             }),
-            fields: self.fields.clone(),
+            // A text can be ahead of the rows while a scan is on its way.
+            fields: BTreeMap::new(),
             passed: self.passed.clone(),
             awaited: None,
             ledger: ResultLedger::new(),
