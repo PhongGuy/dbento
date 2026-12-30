@@ -75,6 +75,7 @@ fn flush_writes_a_pending_change_at_once(cx: &mut TestAppContext) {
     let s = installed(cx, Some(&path));
     change(cx, &s, |v| v.grid_font.size = 16);
     s.update(cx, |s, cx| s.flush(cx));
+    cx.run_until_parked();
     assert_eq!(
         on_disk(&path)["grid_font"]["size"].as_u64(),
         Some(16),

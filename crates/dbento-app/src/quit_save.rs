@@ -1,5 +1,6 @@
 //! What a quit writes before the process ends, however the quit was asked for: typed SQL as
-//! drafts, the history still queued, and the window's layout and state. Nothing is asked.
+//! drafts, the history still queued, the window's layout and state, and the settings. Nothing is
+//! asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -10,6 +11,7 @@ use std::time::Duration;
 use gpui_kit::{AnyWindowHandle, App, Global, Subscription, WeakEntity};
 
 use crate::exit;
+use crate::settings_store;
 use crate::shell::Shell;
 
 /// One write a quit still owes, run off the main thread.
@@ -63,6 +65,8 @@ fn save(cx: &mut App) {
                 .unwrap_or_default(),
         });
     }
+    // Last, so a settings file that hangs costs none of what was typed.
+    jobs.extend(settings_store::quit_job(cx));
     if !run_bounded(jobs, KEEP_LIMIT) {
         report("the last changes were not all written before the app quit");
     }

@@ -1,14 +1,18 @@
 //! The one settings entity: every change applies live and is saved to `settings.json`
-//! shortly after, in the debounced shape of Apinata's `Persisted`.
+//! shortly after. Another window's changes to the file are shown after a save and whenever
+//! this window comes to the front.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task};
+use gpui_kit::{
+    App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
+};
 
-use crate::persist::save_json;
+use crate::quit_save::{Job, report};
 use crate::settings::{self, Settings};
+use crate::settings_file::{FromDisk, SettingsFile};
 use crate::theme::Appearance;
 
 /// How long a change waits before it is written, so a burst of edits costs one write.
@@ -24,12 +28,11 @@ pub enum SettingsEvent {
 /// The user's settings, owned by one entity installed as a global.
 pub struct SettingsStore {
     settings: Settings,
-    // None when there is no config folder; then nothing is ever written.
-    path: Option<PathBuf>,
-    writable: bool,
-    generation: u64,
-    // The generation last on disk, shared with the background writes.
-    written: Arc<Mutex<u64>>,
+    // None when nothing is ever written, for the reason in `not_saved`.
+    file: Option<Arc<SettingsFile>>,
+    not_saved: Option<&'static str>,
+    // The stamp of the last look at the file that this window shows.
+    shown: u64,
     pending: Option<Task<()>>,
     failure_reported: bool,
     startup_warning: Option<String>,
@@ -43,60 +46,96 @@ impl SettingsStore {
         &self.settings
     }
 
-    /// Applies `f`, notifies (the install observer then calls settings::apply), saves
-    /// SAVE_DELAY later.
+    /// Applies `f`, notifies (the install observer then calls settings::apply), saves what it
+    /// changed SAVE_DELAY later.
     pub fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let before = self.settings.clone();
         f(&mut self.settings);
-        self.generation += 1;
-        if self.save_path().is_some() {
+        if let Some(file) = &self.file {
+            file.changed(&before, &self.settings);
+        }
+        self.save_later(cx);
+    }
+
+    /// Every known field to its default; unknown fields kept; saved like a change, over what
+    /// another window set too.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.settings.reset_known();
+        if let Some(file) = &self.file {
+            file.reset(&self.settings);
+        }
+        self.save_later(cx);
+    }
+
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        if self.file.is_some() {
             let timer = cx.background_executor().timer(SAVE_DELAY);
             // Replacing the task cancels the previous countdown, so a burst costs one write.
             self.pending = Some(cx.spawn(async move |this, cx| {
                 timer.await;
-                let Ok(write) = this.update(cx, |s, cx| s.write(cx)) else {
-                    return;
-                };
-                write.await;
+                let _ = this.update(cx, |s, cx| s.save(cx));
             }));
         }
         cx.notify();
     }
 
-    /// Every known field to its default; unknown fields kept; saved like a change.
-    pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.change(cx, Settings::reset_known);
-    }
-
-    /// Cancels the waiting save and writes a pending change now, on this thread; nothing when
-    /// nothing is pending or the store is not writable. A failure emits SaveFailed (once).
+    /// Cancels the waiting save and starts it now, in the background; nothing when every change
+    /// is saved or the store is not writable. A failure emits SaveFailed (once).
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
-        let Some(path) = self.save_path() else {
+        self.save(cx);
+    }
+
+    // Detached, so a change made meanwhile starts its countdown without losing this outcome.
+    fn save(&self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone().filter(|f| !f.settled()) else {
             return;
         };
-        let mut last = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if *last >= self.generation {
+        let job = cx.background_spawn(async move { file.save() });
+        cx.spawn(async move |this, cx| {
+            let saved = job.await;
+            let _ = this.update(cx, |s, cx| match saved {
+                Ok(Some(read)) => s.show(read, cx),
+                Ok(None) => {}
+                Err(e) => s.report(e.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Shows what another window saved, read in the background; skipped while a change made here
+    /// waits, whose save does it. A file that is missing or broken changes nothing.
+    pub fn reread(&self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone().filter(|f| f.settled()) else {
+            return;
+        };
+        let job = cx.background_spawn(async move { file.reread() });
+        cx.spawn(async move |this, cx| {
+            if let Some(read) = job.await {
+                let _ = this.update(cx, |s, cx| s.show(read, cx));
+            }
+        })
+        .detach();
+    }
+
+    // Takes over the file's settings, which is no change of this window's, unless they are older
+    // than what it shows.
+    fn show(&mut self, read: FromDisk, cx: &mut Context<Self>) {
+        let current = self.file.as_ref().is_some_and(|f| f.is_current(&read));
+        if !current || read.stamp <= self.shown {
             return;
         }
-        match save_json(path, &self.settings) {
-            Ok(()) => *last = self.generation,
-            Err(e) => {
-                drop(last);
-                self.report(e.to_string(), cx);
-            }
+        self.shown = read.stamp;
+        if self.settings != read.settings {
+            self.settings = read.settings;
+            cx.notify();
         }
     }
 
     /// Some("not saved: no config folder") without a path; Some("not saved: settings.json
     /// could not be read") when not writable.
     pub fn not_saved(&self) -> Option<&'static str> {
-        if self.path.is_none() {
-            Some("not saved: no config folder")
-        } else if !self.writable {
-            Some("not saved: settings.json could not be read")
-        } else {
-            None
-        }
+        self.not_saved
     }
 
     /// The load's recovered message, once.
@@ -104,39 +143,11 @@ impl SettingsStore {
         self.startup_warning.take()
     }
 
-    fn save_path(&self) -> Option<&PathBuf> {
-        self.path.as_ref().filter(|_| self.writable)
-    }
-
     fn report(&mut self, error: String, cx: &mut Context<Self>) {
         if !self.failure_reported {
             self.failure_reported = true;
             cx.emit(SettingsEvent::SaveFailed(error));
         }
-    }
-
-    fn write(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        let Some(path) = self.save_path().cloned() else {
-            return Task::ready(());
-        };
-        let (value, generation, written) = (
-            self.settings.clone(),
-            self.generation,
-            Arc::clone(&self.written),
-        );
-        // Writes serialise on the lock, and one no newer than the last landed write is skipped.
-        let job = cx.background_spawn(async move {
-            let mut last = written.lock().unwrap_or_else(|e| e.into_inner());
-            if *last >= generation {
-                return Ok(());
-            }
-            save_json(&path, &value).map(|()| *last = generation)
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = job.await {
-                let _ = this.update(cx, |s, cx| s.report(e.to_string(), cx));
-            }
-        })
     }
 }
 
@@ -148,28 +159,36 @@ struct Installed {
 impl Global for Installed {}
 
 /// Loads `path` (None: in memory) with `seed`, sets the global, applies, observes, and registers
-/// `cx.on_app_quit` calling `flush`. A second call returns the installed store unchanged.
+/// `cx.on_app_quit` stopping live proxies; `quit_save` saves what waits then. A second call
+/// returns the installed store unchanged.
 pub fn install(path: Option<PathBuf>, seed: Appearance, cx: &mut App) -> Entity<SettingsStore> {
     if let Some(store) = store(cx) {
         return store;
     }
-    let (settings, writable, startup_warning) = match &path {
+    let (settings, not_saved, startup_warning) = match &path {
         Some(path) => {
             let load = settings::load(path, seed);
-            (load.settings, load.writable, load.recovered)
+            let unread = "not saved: settings.json could not be read";
+            (
+                load.settings,
+                (!load.writable).then_some(unread),
+                load.recovered,
+            )
         }
         None => {
             let mut settings = Settings::default();
             settings.appearance = seed;
-            (settings, true, None)
+            (settings, Some("not saved: no config folder"), None)
         }
     };
+    let file = path
+        .filter(|_| not_saved.is_none())
+        .map(|path| Arc::new(SettingsFile::new(path, settings.clone())));
     let store = cx.new(|_| SettingsStore {
         settings,
-        path,
-        writable,
-        generation: 0,
-        written: Arc::new(Mutex::new(0)),
+        file,
+        not_saved,
+        shown: 0,
         pending: None,
         failure_reported: false,
         startup_warning,
@@ -180,9 +199,7 @@ pub fn install(path: Option<PathBuf>, seed: Appearance, cx: &mut App) -> Entity<
     };
     apply(&store, cx);
     let observe = cx.observe(&store, move |s, cx| apply(&s, cx));
-    let quitting = store.clone();
-    let quit = cx.on_app_quit(move |cx| {
-        quitting.update(cx, |s, cx| s.flush(cx));
+    let quit = cx.on_app_quit(|_| {
         // The app is exiting, so blocking briefly here to stop live ProxyCommands is fine.
         dbento_core::stop_proxies();
         async {}
@@ -202,4 +219,26 @@ pub fn ensure(seed: Appearance, cx: &mut App) -> Entity<SettingsStore> {
 /// The installed store, if any.
 pub fn store(cx: &App) -> Option<Entity<SettingsStore>> {
     cx.try_global::<Installed>().map(|i| i.store.clone())
+}
+
+/// Has the installed store reread the file whenever `window` comes to the front.
+pub fn reread_in_front<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
+    cx.observe_window_activation(window, |_, window, cx| {
+        if let Some(store) = store(cx).filter(|_| window.is_window_active()) {
+            store.update(cx, |s, cx| s.reread(cx));
+        }
+    })
+}
+
+/// The write a quit owes the settings: whatever is not saved yet, a save under way that fails
+/// included. None when every change is saved.
+pub(crate) fn quit_job(cx: &App) -> Option<Job> {
+    let file = store(cx)?.read(cx).file.clone()?;
+    (!file.settled()).then(|| -> Job {
+        Box::new(move || {
+            if let Err(e) = file.save() {
+                report(&format!("cannot save settings.json: {e}"));
+            }
+        })
+    })
 }

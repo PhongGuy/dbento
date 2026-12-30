@@ -867,7 +867,7 @@ pub struct Shell {
     _os_appearance: Subscription,
     // The settings store; `appearance` mirrors its choice and its save failures become toasts.
     settings: Entity<SettingsStore>,
-    _settings_events: [Subscription; 2],
+    _settings_events: [Subscription; 3],
     // The update banner's redraws and the manual check's toast; empty without an updater.
     _update_events: Vec<Subscription>,
     _sidebar_events: Option<Subscription>,
@@ -950,6 +950,7 @@ impl Shell {
         let appearance = settings.read(cx).get().appearance;
         theme::apply(appearance, window.appearance(), window, cx);
         let settings_events = [
+            settings_store::reread_in_front(window, cx),
             cx.observe_in(&settings, window, |this, store, window, cx| {
                 let appearance = store.read(cx).get().appearance;
                 if this.appearance != appearance {

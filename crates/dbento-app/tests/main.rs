@@ -332,7 +332,10 @@ mod settings_index;
 mod settings_keyboard;
 mod settings_lifetime;
 mod settings_open;
+#[cfg(target_os = "linux")]
+mod settings_processes;
 mod settings_scroll;
+mod settings_shared;
 mod settings_startup;
 mod settings_store;
 mod shared_drafts;

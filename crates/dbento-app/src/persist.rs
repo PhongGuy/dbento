@@ -54,9 +54,17 @@ fn unread<T: Default>(path: &Path) -> Loaded<T> {
 
 // The file's value, the default without a file, None when it does not parse.
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Option<T>> {
+    Ok(match read_bytes(path)? {
+        Some(bytes) => serde_json::from_slice(&bytes).ok(),
+        None => Some(T::default()),
+    })
+}
+
+/// The file's bytes, None without a file.
+pub(crate) fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(T::default())),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
