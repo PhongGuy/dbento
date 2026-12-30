@@ -3305,13 +3305,13 @@ impl ResultsPane {
 impl ResultsPane {
     /// Why the grid is empty, over its body: just below a header of height `header` when the
     /// result has columns, else centred, with the button that clears what hides the rows. Read
-    /// out as it changes unless the text counts rows that are still `streaming`.
+    /// out as it changes unless the footer `counted` the hidden rows, which says it already.
     fn empty_overlay(
         &self,
         text: String,
         header: Option<Pixels>,
         clears: Option<Clears>,
-        streaming: bool,
+        counted: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let clear = clears.map(|clears| {
@@ -3348,7 +3348,7 @@ impl ResultsPane {
             .child(
                 message_text(text.clone())
                     .id("result-empty")
-                    .map(|d| match streaming {
+                    .map(|d| match counted {
                         true => d.role(Role::Label).aria_value(text.clone()),
                         false => d.role(Role::Status),
                     })
@@ -4356,7 +4356,7 @@ impl Render for ResultsPane {
             }
             None => None,
         };
-        let streaming = hidden.is_some() && m.running();
+        let counted = hidden.is_some();
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4479,7 +4479,10 @@ impl Render for ResultsPane {
             // A failure, a write or a statement that never ran has no rows to count.
             let counts_rows = !failed && status.is_none() && plan_shown.is_none();
             let (shown_rows, loaded) = (r.store.shown(), r.store.rows());
-            let matching = (counts_rows && r.store.is_filtered())
+            // The record view shows a failed result's rows, so there the filter still counts.
+            let shows_rows =
+                counts_rows || (failed && plan_shown.is_none() && self.view == ResultView::Record);
+            let matching = (shows_rows && loaded > 0 && r.store.is_filtered())
                 .then(|| match_text(shown_rows, loaded, rest_unsearched(r.store.end())));
             // The footer's level holds while its shape does; a new shape measures from the top.
             let mut h = DefaultHasher::new();
@@ -4814,7 +4817,7 @@ impl Render for ResultsPane {
                     _ => match_compact(shown_rows, loaded),
                 };
                 let mut tip = text.clone();
-                if compact {
+                if compact && counts_rows {
                     for line in [Some(rows.as_str()), moved.as_deref()]
                         .into_iter()
                         .flatten()
@@ -5240,7 +5243,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(empty.map(|text| {
                                     let header = header_shown.then_some(header_height);
-                                    self.empty_overlay(text, header, clears, streaming, cx)
+                                    self.empty_overlay(text, header, clears, counted, cx)
                                 })),
                         })
                         .children(self.grid_popup.as_ref().map(|(menu, at, ..)| {

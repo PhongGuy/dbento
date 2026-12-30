@@ -3,9 +3,11 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
-use gpui_kit::{App, ClickEvent, Context, ParentElement as _, Styled as _, Window, div, px};
+use gpui_kit::{
+    App, ClickEvent, Context, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
+};
 
-use super::ResultsPane;
+use super::{ResultView, ResultsPane};
 use crate::{settings_store, theme, ui};
 
 /// "2 column filters".
@@ -70,7 +72,12 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.leave_button(e, window, cx);
+        // A record stays where it is, so it takes the keys at once.
+        if self.view == ResultView::Record && matches!(e, ClickEvent::Keyboard(_)) {
+            self.record.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.leave_button(e, window, cx);
+        }
         self.model
             .update(cx, |m, cx| m.clear_loaded_filters(stmt, cx));
         self.reset_field(window, cx);

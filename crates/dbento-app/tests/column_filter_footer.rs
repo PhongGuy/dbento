@@ -1,6 +1,6 @@
 //! What a result filtered over its loaded rows says: counts, what was not searched, how to clear.
 use crate::support::filter::{FIELD, grid_focused, open_field, pane, typed};
-use crate::support::loaded_filter::{narrow, queried, rest, shown};
+use crate::support::loaded_filter::{T, narrow, queried, rest, shown};
 use crate::support::{
     MANY, Opened, click_id, has_tip, label_of, opened, present, resize, wait_real,
 };
@@ -9,7 +9,7 @@ use dbento_app::results_pane::{
 };
 use dbento_app::runner::{Event, ParkEnd, StatementEnd, StopReason};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Role, TestAppContext, px};
+use gpui_kit::{AppContext as _, Focusable as _, Role, TestAppContext, px};
 
 const MATCHES: &str = "column-filter-matches";
 const CLEAR: &str = "loaded-filters-clear";
@@ -400,7 +400,7 @@ fn the_shorter_texts_show_as_the_footer_narrows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_empty_grid_keeps_quiet_while_rows_stream_in(cx: &mut TestAppContext) {
+fn an_empty_grid_leaves_the_speaking_to_the_footer(cx: &mut TestAppContext) {
     let o = part(cx, 1_000, ">9000");
     let m = o.model(cx);
     let role = |cx: &mut TestAppContext| {
@@ -410,7 +410,7 @@ fn an_empty_grid_keeps_quiet_while_rows_stream_in(cx: &mut TestAppContext) {
         })
         .unwrap()
     };
-    assert_eq!(role(cx), Some(Role::Status));
+    assert_eq!(role(cx), Some(Role::Label), "the footer is the status");
     m.update(cx, |m, cx| {
         m.fetch_all();
         cx.notify();
@@ -418,13 +418,8 @@ fn an_empty_grid_keeps_quiet_while_rows_stream_in(cx: &mut TestAppContext) {
     assert_eq!(role(cx), Some(Role::Label), "each batch changes the count");
 }
 
-#[gpui_kit::test]
-fn clearing_by_key_leaves_the_keys_with_the_grid(cx: &mut TestAppContext) {
-    let o = queried(cx);
-    let m = o.model(cx);
-    narrow(cx, &m, 0, 1, "ann");
-    click_id(cx, o.win, (FIELD, 1usize));
-    cx.simulate_keystrokes(o.win, "escape");
+/// Moves the focus to the chip and presses Enter.
+fn press_clear(cx: &mut TestAppContext, o: &Opened) {
     let reached = (0..80).any(|_| {
         cx.update_window(o.win, |_, w, cx| {
             w.focus_next(cx);
@@ -437,6 +432,114 @@ fn clearing_by_key_leaves_the_keys_with_the_grid(cx: &mut TestAppContext) {
     cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn clearing_by_key_leaves_the_keys_with_the_grid(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_keystrokes(o.win, "escape");
+    press_clear(cx, &o);
     assert_eq!(shown(cx, &o), 3);
     assert!(grid_focused(cx, &o), "the chip is gone, the focus is not");
+}
+
+fn show_record(cx: &mut TestAppContext, o: &Opened) {
+    let pane = pane(cx, o);
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.set_view(ResultView::Record, w, cx))
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_failed_result_still_counts_in_the_record_view(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    let fails = MANY.replace(
+        "SELECT x FROM r",
+        "SELECT abs(CASE x WHEN 4000 THEN -9223372036854775807 - 1 ELSE x END) AS x FROM r",
+    );
+    o.run(cx, &fails);
+    wait_real(cx, "the first rows", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    narrow(cx, &m, 0, 0, "<=12");
+    show_record(cx, &o);
+    m.update(cx, |m, _| m.fetch_all());
+    wait_real(cx, "the failure", |cx| {
+        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
+    });
+    let (loaded, failed) = m.read_with(cx, |m, _| {
+        let store = &m.results()[0].store;
+        let failed = matches!(store.end(), Some(StatementEnd::Failed(_)));
+        (store.rows(), failed)
+    });
+    assert!(failed && loaded >= 1_000, "{loaded} rows, then the error");
+    let text = match_text(12, loaded, true);
+    assert!(text.ends_with("the rest is not searched"), "{text}");
+    for w in [2_400., 1_280., 900., 480.] {
+        resize(cx, &o, w);
+        assert_eq!(matches(cx, &o).as_deref(), Some(text.as_str()), "{w} px");
+        assert_eq!(
+            label_of(cx, o.win, "record-position").as_deref(),
+            Some("Row 1 of 12"),
+            "{w} px"
+        );
+        assert!(present(cx, o.win, CLEAR), "{w} px");
+    }
+    click_id(cx, o.win, CLEAR);
+    assert_eq!((shown(cx, &o), matches(cx, &o)), (loaded, None));
+}
+
+#[gpui_kit::test]
+fn a_filter_without_a_loaded_row_counts_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT 1 AS a WHERE 0");
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 0, "5");
+    assert!(m.read_with(cx, |m, _| m.results()[0].store.is_filtered()));
+    for w in [2_400., 480.] {
+        resize(cx, &o, w);
+        assert_eq!(matches(cx, &o), None, "{w} px: no \"0 of 0 loaded\"");
+        assert!(present(cx, o.win, "footer-rows"), "{w} px");
+    }
+}
+
+#[gpui_kit::test]
+fn clearing_by_key_in_the_record_view_leaves_the_keys_with_the_record(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    show_record(cx, &o);
+    press_clear(cx, &o);
+    assert_eq!(shown(cx, &o), 3);
+    let record = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
+    let focused = cx
+        .update_window(o.win, |_, w, cx| record.focus_handle(cx).is_focused(w))
+        .unwrap();
+    assert!(focused, "the arrow keys step on");
+}
+
+#[gpui_kit::test]
+fn the_footer_counts_the_result_that_shows(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT id, name FROM t; SELECT id, name FROM t");
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    let mut show = |ix: usize| {
+        click_id(cx, o.win, ("statement-result", ix));
+        (matches(cx, &o), present(cx, o.win, CLEAR))
+    };
+    let counted = (Some("2 of 3 loaded rows match".to_owned()), true);
+    assert_eq!(show(0), counted);
+    assert_eq!(show(1), (None, false), "the other result is whole");
+    assert_eq!(show(0), counted, "and back");
+    click_id(cx, o.win, CLEAR);
+    assert_eq!((shown(cx, &o), matches(cx, &o)), (3, None));
 }
