@@ -2,7 +2,7 @@
 //! it may loosen each one and which are locked. The app writes `ai_policy.json`; the MCP server
 //! reads it fresh per call and treats any file it cannot trust as "tuning off".
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -157,8 +157,6 @@ pub struct WorkspacePolicy {
     /// Indexed by [`Limit::slot`]; the timeout has no entry.
     ceilings: [u64; 4],
     locked: [bool; 5],
-    /// The `export` section exactly as the file held it, written back unchanged on save.
-    export_raw: Option<serde_json::Value>,
     export: ExportPolicy,
 }
 
@@ -169,7 +167,6 @@ impl Default for WorkspacePolicy {
             reset_at: 0,
             ceilings: [DEFAULT_ROWS, MAX_ROWS, BYTE_BUDGET, CELL_CUT],
             locked: [false; 5],
-            export_raw: None,
             export: ExportPolicy::default(),
         }
     }
@@ -237,20 +234,6 @@ pub struct AiTuningPolicy {
     workspaces: BTreeMap<String, WorkspacePolicy>,
 }
 
-/// Saving the policy failed.
-#[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
-pub enum SavePolicyError {
-    /// The folder, the temporary file or the rename failed.
-    #[error("cannot save the AI policy {}: {source}", path.display())]
-    Io {
-        /// The policy file being written.
-        path: PathBuf,
-        /// What went wrong.
-        source: std::io::Error,
-    },
-}
-
 /// Reading the policy strictly failed.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -316,44 +299,6 @@ impl AiTuningPolicy {
             .get(dir.to_string_lossy().as_ref())
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// Replaces the settings for the workspace at `dir`.
-    pub fn set_workspace(&mut self, dir: &Path, policy: WorkspacePolicy) {
-        self.workspaces
-            .insert(dir.to_string_lossy().into_owned(), policy);
-    }
-
-    /// Writes the policy to `path` through a synced temporary file in its folder, renamed over
-    /// it, creating the folder first when needed.
-    pub fn save(&self, path: &Path) -> Result<(), SavePolicyError> {
-        let io = |source: std::io::Error| SavePolicyError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let folder = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        std::fs::create_dir_all(folder).map_err(io)?;
-        let text = serde_json::to_vec_pretty(&self.to_raw()).map_err(|e| io(e.into()))?;
-        let mut tmp = tempfile::NamedTempFile::new_in(folder).map_err(io)?;
-        tmp.write_all(&text).map_err(io)?;
-        tmp.as_file().sync_all().map_err(io)?;
-        tmp.persist(path).map_err(|e| io(e.error))?;
-        Ok(())
-    }
-
-    fn to_raw(&self) -> RawFile {
-        let workspaces = self
-            .workspaces
-            .iter()
-            .map(|(dir, w)| (dir.clone(), RawWorkspace::from(w)))
-            .collect();
-        RawFile {
-            v: VERSION,
-            workspaces,
-        }
     }
 }
 
@@ -444,14 +389,14 @@ pub(crate) fn open_no_block(path: &Path, follow: bool) -> std::io::Result<Option
 // The file's shape. Every field but `v` may be missing, and unknown fields are ignored, so a
 // newer app's additions never switch an older reader off.
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RawFile {
     v: u64,
     #[serde(default)]
     workspaces: BTreeMap<String, RawWorkspace>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RawWorkspace {
     #[serde(default)]
     enabled: bool,
@@ -459,12 +404,12 @@ struct RawWorkspace {
     reset_at: u64,
     #[serde(default)]
     limits: RawLimits,
-    // Kept raw so a malformed section only turns export off, never the whole workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Read raw so a malformed section only turns export off, never the whole workspace.
+    #[serde(default)]
     export: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Deserialize, Default)]
 struct RawLimits {
     default_rows: Option<RawLimit>,
     max_rows: Option<RawLimit>,
@@ -485,9 +430,9 @@ impl RawLimits {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RawLimit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     ceiling: Option<u64>,
     #[serde(default)]
     locked: bool,
@@ -503,7 +448,6 @@ impl From<RawWorkspace> for WorkspacePolicy {
                 .as_ref()
                 .map(ExportPolicy::parse)
                 .unwrap_or_default(),
-            export_raw: raw.export.take(),
             ..WorkspacePolicy::default()
         };
         for limit in Limit::ALL {
@@ -515,24 +459,6 @@ impl From<RawWorkspace> for WorkspacePolicy {
             }
         }
         w
-    }
-}
-
-impl From<&WorkspacePolicy> for RawWorkspace {
-    fn from(w: &WorkspacePolicy) -> RawWorkspace {
-        let mut limits = RawLimits::default();
-        for limit in Limit::ALL {
-            *limits.entry(limit) = Some(RawLimit {
-                ceiling: w.ceiling(limit),
-                locked: w.locked(limit),
-            });
-        }
-        RawWorkspace {
-            enabled: w.enabled,
-            reset_at: w.reset_at,
-            limits,
-            export: w.export_raw.clone(),
-        }
     }
 }
 
@@ -839,20 +765,23 @@ mod tests {
     }
 
     #[test]
-    fn save_round_trips_through_a_temp_file_in_a_new_folder() {
+    fn edits_round_trip_through_a_temp_file_in_a_new_folder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config/dbento/ai_policy.json");
+        let edits = [
+            PolicyEdit::Enabled(true),
+            PolicyEdit::ResetAt(42),
+            PolicyEdit::Ceiling(Limit::MaxRows, MAX_ROWS + 500),
+            PolicyEdit::Locked(Limit::CellCut, true),
+            PolicyEdit::Locked(Limit::Timeout, true),
+        ];
         let mut w = WorkspacePolicy::default();
-        w.set_enabled(true);
-        w.set_reset_at(42);
-        w.set_ceiling(Limit::MaxRows, MAX_ROWS + 500);
-        w.set_locked(Limit::CellCut, true);
-        w.set_locked(Limit::Timeout, true);
-        let mut policy = AiTuningPolicy::default();
-        policy.set_workspace(Path::new(WS), w.clone());
-        policy.save(&path).expect("save");
+        for edit in edits {
+            let saved = edit_ai_policy(&path, Path::new(WS), &w, edit).expect("save");
+            w = w.with(edit);
+            assert_eq!(saved, w);
+        }
         let back = AiTuningPolicy::load(&path);
-        assert_eq!(back, policy);
         assert_eq!(back.workspace(Path::new(WS)), w);
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -873,20 +802,6 @@ mod tests {
         assert_eq!(
             raw["workspaces"][WS]["limits"]["timeout"],
             json!({"locked": true})
-        );
-    }
-
-    #[test]
-    fn save_names_the_target_when_its_folder_cannot_be_made() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("file"), "").unwrap();
-        let path = dir.path().join("file/ai_policy.json");
-        let e = AiTuningPolicy::default()
-            .save(&path)
-            .expect_err("a file is in the way");
-        assert!(
-            matches!(&e, SavePolicyError::Io { path: p, .. } if p == &path),
-            "{e:?}"
         );
     }
 

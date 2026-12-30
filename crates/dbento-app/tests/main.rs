@@ -12,6 +12,8 @@ mod add_to_workspace;
 mod ai_check;
 mod ai_hide;
 mod ai_settings;
+#[cfg(target_os = "linux")]
+mod ai_settings_processes;
 mod animator;
 mod appearance;
 mod approvals;

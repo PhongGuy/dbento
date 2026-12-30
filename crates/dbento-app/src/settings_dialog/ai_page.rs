@@ -2,7 +2,9 @@
 //! workspace. Its rows come from the settings table like every page's; the page draws inside
 //! the dialog's scrolling body and never scrolls on its own.
 
-use dbento_core::{Limit, TuningLogEntry, WorkspacePolicy};
+use std::sync::Arc;
+
+use dbento_core::{Limit, PolicyEdit, TuningLogEntry, WorkspacePolicy};
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -15,7 +17,7 @@ use gpui_kit::{
 };
 
 use super::SettingsView;
-use crate::ai_settings::{self, AiPageContext};
+use crate::ai_settings::{self, AiPageContext, EditQueue, QueuedEdit};
 use crate::settings_index::SettingEntry;
 use crate::theme;
 use crate::ui::{self, Icons, Notice, NoticeKind};
@@ -73,6 +75,12 @@ pub(super) struct AiPage {
     load: Option<Task<()>>,
     /// One field per entry of `CEILINGS`; empty with no workspace open.
     ceilings: Vec<Entity<InputState>>,
+    /// This page's edits that have not run yet, shared with the jobs that run them.
+    queue: Arc<EditQueue>,
+    /// The id and change of each edit whose result has not come back, in the order made.
+    pending: Vec<(u64, PolicyEdit)>,
+    /// The id of the newest edit.
+    last_edit: u64,
     /// The sentence naming the production connections, fixed when the dialog opened.
     production: String,
     log: LogState,
@@ -117,6 +125,9 @@ impl AiPage {
             applied: 0,
             load: None,
             ceilings,
+            queue: Arc::default(),
+            pending: Vec::new(),
+            last_edit: 0,
             production,
             log: LogState::Loading,
             log_load: None,
@@ -148,6 +159,16 @@ impl AiPage {
             .iter()
             .position(|&(l, _)| l == limit)
             .and_then(|ix| self.ceilings.get(ix).cloned())
+    }
+
+    // The entry as the user has it before them: what was read, with this page's own edits still
+    // on their way. `None` until the entry is read.
+    fn seen(&self) -> Option<WorkspacePolicy> {
+        let PolicyState::Ready(entry) = &self.state else {
+            return None;
+        };
+        let on_the_way = self.pending.iter().map(|&(_, edit)| edit);
+        Some(on_the_way.fold(entry.clone(), |seen, edit| seen.with(edit)))
     }
 
     fn ready(&self) -> bool {
@@ -220,20 +241,19 @@ impl SettingsView {
         }));
     }
 
-    /// Applies `f` to the workspace's entry as a delta of the file on disk, on the background
-    /// executor. Results apply in the order they reached the disk. A failure shows inline and
-    /// as a toast, then re-reads what the file holds. `echo` names the ceiling field this edit
-    /// commits: its saved value replaces the text even while it has focus.
+    /// Makes `edit` to the workspace's entry in the file on disk, on the background executor and
+    /// after this page's earlier edits. Results apply in the order they reached the disk. A
+    /// failure shows inline and as a toast, then re-reads what the file holds. A ceiling's field
+    /// takes the saved value even while it has focus.
     pub(super) fn ai_edit(
         &mut self,
-        echo: Option<Limit>,
-        f: impl FnOnce(&mut WorkspacePolicy) + Send + 'static,
+        edit: PolicyEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.ai.state, PolicyState::Ready(_)) {
+        let Some(seen) = self.ai.seen() else {
             return;
-        }
+        };
         let Some((paths, dir)) = self
             .ai
             .context
@@ -242,10 +262,22 @@ impl SettingsView {
         else {
             return;
         };
-        let job = cx.background_spawn(async move { ai_settings::edit_stamped(&paths, &dir, f) });
+        self.ai.last_edit += 1;
+        let id = self.ai.last_edit;
+        self.ai.pending.push((id, edit));
+        self.ai.queue.push(QueuedEdit { id, seen, edit });
+        let queue = Arc::clone(&self.ai.queue);
+        let job = cx.background_spawn(async move { queue.run_next(&paths, &dir) });
         cx.spawn_in(window, async move |this, cx| {
-            let got = job.await;
+            let Some((ran, got)) = job.await else {
+                return;
+            };
             let _ = this.update_in(cx, |v, window, cx| {
+                v.ai.pending.retain(|&(id, _)| id != ran.id);
+                let echo = match ran.edit {
+                    PolicyEdit::Ceiling(limit, _) => Some(limit),
+                    _ => None,
+                };
                 let newest = v.ai.newest(got.stamp);
                 match got.result {
                     Ok(entry) if newest => {
@@ -255,10 +287,7 @@ impl SettingsView {
                     }
                     Ok(_) => return,
                     Err(e) => {
-                        let text = format!(
-                            "The AI settings were not saved: {}",
-                            ai_settings::clip_error(&e.to_string())
-                        );
+                        let text = e.to_string();
                         // A failure older than a shown success still toasts, but the newer
                         // entry stands and needs no re-read.
                         if newest {
@@ -292,12 +321,7 @@ impl SettingsView {
         let typed = ai_settings::parse_ceiling(limit, &input.read(cx).value());
         match typed {
             Some(value) if Some(value) != entry.ceiling(limit) => {
-                self.ai_edit(
-                    Some(limit),
-                    move |e| e.set_ceiling(limit, value),
-                    window,
-                    cx,
-                );
+                self.ai_edit(PolicyEdit::Ceiling(limit, value), window, cx);
             }
             _ => self.ai_show_ceilings(Some(limit), window, cx),
         }
@@ -400,9 +424,7 @@ impl SettingsView {
                     .on_click(move |_, window, cx| {
                         let now = jiff::Timestamp::now().as_millisecond();
                         let now = u64::try_from(now).unwrap_or_default();
-                        view.update(cx, |v, cx| {
-                            v.ai_edit(None, move |e| e.set_reset_at(now), window, cx)
-                        });
+                        view.update(cx, |v, cx| v.ai_edit(PolicyEdit::ResetAt(now), window, cx));
                     });
                 let below = self.reset_line(cx);
                 Self::row_with(entry, reset, below, narrow, cx)
@@ -505,9 +527,7 @@ impl SettingsView {
             .disabled(!ready)
             .on_click(move |checked: &bool, window, cx| {
                 let on = *checked;
-                view.update(cx, |v, cx| {
-                    v.ai_edit(None, move |e| e.set_enabled(on), window, cx)
-                });
+                view.update(cx, |v, cx| v.ai_edit(PolicyEdit::Enabled(on), window, cx));
             })
             .into_any_element()
     }
@@ -590,7 +610,7 @@ impl SettingsView {
         .on_click(move |checked: &bool, window, cx| {
             let on = *checked;
             view.update(cx, |v, cx| {
-                v.ai_edit(None, move |e| e.set_locked(limit, on), window, cx)
+                v.ai_edit(PolicyEdit::Locked(limit, on), window, cx)
             });
         })
         .into_any_element()

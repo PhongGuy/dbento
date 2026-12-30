@@ -1,11 +1,12 @@
 //! The AI page's model: paths, the workspace snapshot, the serialized writer and the text helpers.
 use dbento_app::ai_settings::{
-    AiEditError, AiPageContext, LogConnection, ceiling_hint, clip_error, edit, edit_stamped,
-    log_row, log_time_in, parse_ceiling, production_text, read_stamped, show_ceiling,
+    AiEditError, AiPageContext, EditQueue, LogConnection, QueuedEdit, ceiling_hint, clip_error,
+    edit_stamped, log_row, log_time_in, parse_ceiling, production_text, read_stamped, show_ceiling,
 };
 use dbento_app::app::AppPaths;
 use dbento_core::{
-    AuditOutcome, Limit, TuningAudit, Workspace, append_tuning_audit, read_tuning_log,
+    AuditOutcome, EditPolicyError, Limit, PolicyEdit, TuningAudit, Workspace, WorkspacePolicy,
+    append_tuning_audit, read_tuning_log,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,17 @@ fn raw(path: &Path) -> Value {
 }
 fn key(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
+}
+/// Makes `edit` as a page that shows what the file holds now.
+fn edit(f: &Fx, edit: PolicyEdit) -> Result<WorkspacePolicy, AiEditError> {
+    let seen = read_stamped(f.ctx.paths(), &f.dir).result;
+    edit_stamped(f.ctx.paths(), &f.dir, &seen.unwrap_or_default(), edit).result
+}
+fn lock_file(f: &Fx) -> PathBuf {
+    f.ctx
+        .paths()
+        .ai_policy
+        .with_file_name("ai_policy.json.lock")
 }
 
 #[test]
@@ -88,7 +100,7 @@ fn an_edit_changes_only_this_workspace_and_keeps_the_rest() {
         .to_string(),
     )
     .unwrap();
-    let saved = edit(f.ctx.paths(), &f.dir, |w| w.set_enabled(true)).expect("edits");
+    let saved = edit(&f, PolicyEdit::Enabled(true)).expect("edits");
     assert!(saved.enabled());
     let r = raw(path);
     assert_eq!(r["workspaces"][key(&f.dir)]["enabled"], true);
@@ -104,15 +116,12 @@ fn an_edit_changes_only_this_workspace_and_keeps_the_rest() {
 fn each_edit_starts_from_the_file_as_it_is_now() {
     let f = fx();
     let path = f.ctx.paths().ai_policy.clone();
-    edit(f.ctx.paths(), &f.dir, |w| w.set_enabled(true)).unwrap();
+    edit(&f, PolicyEdit::Enabled(true)).unwrap();
     let mut hand = raw(&path);
     hand["workspaces"]["/hand"] = json!({"enabled": true});
     hand["workspaces"][key(&f.dir)]["limits"]["timeout"]["locked"] = json!(true);
     std::fs::write(&path, hand.to_string()).unwrap();
-    let saved = edit(f.ctx.paths(), &f.dir, |w| {
-        w.set_locked(Limit::MaxRows, true)
-    })
-    .unwrap();
+    let saved = edit(&f, PolicyEdit::Locked(Limit::MaxRows, true)).unwrap();
     assert!(saved.locked(Limit::Timeout) && saved.locked(Limit::MaxRows) && saved.enabled());
     assert_eq!(raw(&path)["workspaces"]["/hand"]["enabled"], true);
 }
@@ -120,10 +129,7 @@ fn each_edit_starts_from_the_file_as_it_is_now() {
 #[test]
 fn an_edit_returns_the_clamped_saved_entry() {
     let f = fx();
-    let saved = edit(f.ctx.paths(), &f.dir, |w| {
-        w.set_ceiling(Limit::MaxRows, 99_999)
-    })
-    .unwrap();
+    let saved = edit(&f, PolicyEdit::Ceiling(Limit::MaxRows, 99_999)).unwrap();
     assert_eq!(saved.ceiling(Limit::MaxRows), Some(5000));
     assert_eq!(
         raw(&f.ctx.paths().ai_policy)["workspaces"][key(&f.dir)]["limits"]["max_rows"]["ceiling"],
@@ -136,9 +142,16 @@ fn an_unreadable_policy_is_never_written() {
     let f = fx();
     let path = &f.ctx.paths().ai_policy;
     std::fs::write(path, "{\"v\":1,").unwrap();
-    let e = edit(f.ctx.paths(), &f.dir, |w| w.set_enabled(true)).expect_err("unreadable");
-    assert!(matches!(e, AiEditError::Read(_)), "{e:?}");
-    assert!(!e.to_string().is_empty());
+    let e = edit(&f, PolicyEdit::Enabled(true)).expect_err("unreadable");
+    assert!(
+        matches!(e, AiEditError::Edit(EditPolicyError::Read(_))),
+        "{e:?}"
+    );
+    let says = e.to_string();
+    assert!(
+        says.starts_with("The AI settings were not saved: "),
+        "{says}"
+    );
     assert_eq!(std::fs::read(path).unwrap(), b"{\"v\":1,");
 }
 
@@ -157,12 +170,15 @@ fn concurrent_edits_lose_nothing() {
             let (paths, dir) = (f.ctx.paths().clone(), f.dir.clone());
             s.spawn(move || {
                 for _ in 0..10 {
-                    edit(&paths, &dir, |w| w.set_locked(limit, true)).unwrap();
+                    let edit = PolicyEdit::Locked(limit, true);
+                    edit_stamped(&paths, &dir, &WorkspacePolicy::default(), edit)
+                        .result
+                        .unwrap();
                 }
             });
         }
     });
-    let saved = edit(f.ctx.paths(), &f.dir, |_| {}).unwrap();
+    let saved = read_stamped(f.ctx.paths(), &f.dir).result.unwrap();
     for limit in limits {
         assert!(saved.locked(limit), "{limit:?}");
     }
@@ -171,40 +187,111 @@ fn concurrent_edits_lose_nothing() {
 #[test]
 fn stamps_follow_the_order_edits_reached_the_disk() {
     let f = fx();
-    let (go, wait) = std::sync::mpsc::channel();
-    let (first, second) = std::thread::scope(|s| {
-        // The edit issued second takes the lock first: it lets the other start only while it
-        // holds the lock, so the other runs strictly after it.
-        let (paths, dir) = (f.ctx.paths().clone(), f.dir.clone());
-        let second = s.spawn(move || {
-            edit_stamped(&paths, &dir, move |w| {
-                w.set_locked(Limit::CellCut, true);
-                go.send(()).unwrap();
+    let mut done: Vec<_> = std::thread::scope(|s| {
+        let edits = Limit::ALL.map(|limit| {
+            let (paths, dir) = (f.ctx.paths(), &f.dir);
+            s.spawn(move || {
+                let edit = PolicyEdit::Locked(limit, true);
+                edit_stamped(paths, dir, &WorkspacePolicy::default(), edit)
             })
         });
-        let (paths, dir) = (f.ctx.paths().clone(), f.dir.clone());
-        let first = s.spawn(move || {
-            wait.recv().unwrap();
-            edit_stamped(&paths, &dir, |w| w.set_enabled(true))
-        });
-        (first.join().unwrap(), second.join().unwrap())
+        edits.map(|e| e.join().unwrap()).into()
     });
-    assert!(
-        first.stamp > second.stamp,
-        "the later write has the later stamp"
-    );
-    let newest = first.result.expect("saved");
+    done.sort_by_key(|d| d.stamp);
+    let saved: Vec<_> = done.iter().map(|d| d.result.as_ref().unwrap()).collect();
+    for (n, entry) in saved.iter().enumerate() {
+        let locks = Limit::ALL.iter().filter(|&&l| entry.locked(l)).count();
+        assert_eq!(locks, n + 1, "each edit saw those with a lower stamp");
+    }
     let read = read_stamped(f.ctx.paths(), &f.dir);
     assert!(
-        read.stamp > first.stamp,
+        read.stamp > done.last().unwrap().stamp,
         "a read takes its place in the same order"
     );
     assert_eq!(
-        read.result.expect("reads"),
-        newest,
+        &read.result.expect("reads"),
+        *saved.last().unwrap(),
         "the newest stamp is what is on disk"
     );
-    assert!(newest.enabled() && newest.locked(Limit::CellCut));
+}
+
+#[test]
+fn queued_edits_run_in_the_order_they_were_made() {
+    let f = fx();
+    let queue = EditQueue::default();
+    let mut seen = WorkspacePolicy::default();
+    for (id, rows) in [(1, 2000), (2, 3000), (3, 2500)] {
+        let edit = PolicyEdit::Ceiling(Limit::MaxRows, rows);
+        let next = seen.with(edit);
+        queue.push(QueuedEdit { id, seen, edit });
+        seen = next;
+    }
+    for id in 1..=3 {
+        let (ran, done) = queue.run_next(f.ctx.paths(), &f.dir).expect("one waits");
+        assert_eq!(ran.id, id);
+        done.result.expect("each saw the one before it");
+    }
+    assert!(queue.run_next(f.ctx.paths(), &f.dir).is_none());
+    let saved = read_stamped(f.ctx.paths(), &f.dir).result.unwrap();
+    assert_eq!(saved.ceiling(Limit::MaxRows), Some(2500));
+}
+
+/// Asserts that no edit, a tightening included, gets past the lock in its way.
+fn refuses_all(f: &Fx, is: impl Fn(&AiEditError) -> bool) {
+    let path = &f.ctx.paths().ai_policy;
+    let before = std::fs::read(path).unwrap();
+    for change in [
+        PolicyEdit::Enabled(false),
+        PolicyEdit::Locked(Limit::MaxRows, true),
+        PolicyEdit::Ceiling(Limit::CellCut, 9000),
+    ] {
+        let e = edit(f, change).expect_err("no lock, no edit");
+        assert!(is(&e), "{e:?}");
+        assert_eq!(std::fs::read(path).unwrap(), before, "{change:?}");
+    }
+}
+
+#[test]
+fn an_edit_is_refused_while_another_holds_the_lock() {
+    let f = fx();
+    edit(&f, PolicyEdit::Enabled(true)).unwrap();
+    // A second handle keeps this process out just as another process would.
+    let held = std::fs::File::create(lock_file(&f)).unwrap();
+    held.lock().unwrap();
+    refuses_all(&f, |e| {
+        matches!(e, AiEditError::Busy) && e.to_string() == "Another window is saving; try again."
+    });
+    held.unlock().unwrap();
+    assert!(!edit(&f, PolicyEdit::Enabled(false)).unwrap().enabled());
+}
+
+#[test]
+fn an_edit_is_refused_where_the_file_cannot_be_locked() {
+    let f = fx();
+    edit(&f, PolicyEdit::Enabled(true)).unwrap();
+    std::fs::remove_file(lock_file(&f)).unwrap();
+    std::fs::create_dir(lock_file(&f)).unwrap();
+    refuses_all(&f, |e| {
+        matches!(e, AiEditError::LockUnavailable { .. })
+            && e.to_string().contains("ai_policy.json by hand")
+    });
+}
+
+#[test]
+fn a_stale_loosening_says_another_window_changed_the_settings() {
+    let f = fx();
+    let seen = WorkspacePolicy::default();
+    edit(&f, PolicyEdit::Ceiling(Limit::MaxRows, 5000)).unwrap();
+    let on = PolicyEdit::Enabled(true);
+    let e = edit_stamped(f.ctx.paths(), &f.dir, &seen, on)
+        .result
+        .expect_err("the page showed a lower ceiling");
+    assert!(e.is_changed(), "{e:?}");
+    assert!(e.to_string().starts_with("Another Dbento window changed"));
+    assert_eq!(
+        raw(&f.ctx.paths().ai_policy)["workspaces"][key(&f.dir)]["enabled"],
+        Value::Null
+    );
 }
 
 #[test]

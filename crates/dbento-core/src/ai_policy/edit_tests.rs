@@ -307,22 +307,19 @@ fn a_save_lands_while_a_reader_has_the_file_open() {
     assert!(f.now().locked(Limit::MaxRows));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_save_that_cannot_make_its_folder_names_the_file() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("sub")).unwrap();
-    let path = dir.path().join("sub").join("gone").join(NAME);
+    let f = Fx::new();
+    let folder = f.dir.path().join("config");
+    // A link to nowhere reads as a missing file, and no folder can be made in its place.
+    std::os::unix::fs::symlink(f.dir.path().join("no/where"), &folder).unwrap();
+    let path = folder.join(NAME);
     let edit = PolicyEdit::Locked(Limit::MaxRows, true);
-    std::fs::write(dir.path().join("sub/gone"), "").unwrap();
-    let got = edit_ai_policy(&path, Path::new(WS), &WorkspacePolicy::default(), edit);
-    // Opening under a file is an error on Unix and a missing file on Windows.
-    match got {
-        Err(
-            EditPolicyError::Save { path: p, .. }
-            | EditPolicyError::Read(ReadPolicyError::Io { path: p, .. }),
-        ) => {
-            assert_eq!(p, path)
-        }
-        other => panic!("{other:?}"),
-    }
+    let e = edit_ai_policy(&path, Path::new(WS), &WorkspacePolicy::default(), edit)
+        .expect_err("no folder to save in");
+    assert!(
+        matches!(&e, EditPolicyError::Save { path: p, .. } if *p == path),
+        "{e:?}"
+    );
 }
