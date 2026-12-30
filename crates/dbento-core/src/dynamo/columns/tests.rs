@@ -80,10 +80,24 @@ fn a_column_of_several_types_is_mixed_and_absent_attributes_do_not_count() {
     let first = [
         item(&[("a", n("1")), ("b", s("x"))]),
         item(&[("a", s("1"))]),
-        item(&[("b", AttributeValue::Null(true))]),
+        item(&[("a", AttributeValue::Null(true))]),
     ];
     let (_, columns) = ColumnModel::of(&first, None, &[], true);
-    assert_eq!(described(&columns), [("a", "mixed"), ("b", "mixed")]);
+    assert_eq!(described(&columns), [("a", "mixed"), ("b", "S")]);
+}
+
+#[test]
+fn a_null_leaves_a_column_its_one_type() {
+    let null = || AttributeValue::Null(true);
+    let first = [
+        item(&[("first", null()), ("last", s("x")), ("none", null())]),
+        item(&[("first", n("1")), ("last", null()), ("none", null())]),
+    ];
+    let (_, columns) = ColumnModel::of(&first, None, &[], true);
+    assert_eq!(
+        described(&columns),
+        [("first", "N"), ("last", "S"), ("none", "NULL")]
+    );
 }
 
 #[test]

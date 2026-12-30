@@ -466,6 +466,20 @@ fn iso_date(text: &str) -> Option<&str> {
     text.strip_prefix("ISODate('")?.strip_suffix("')")
 }
 
+/// Whether `text` is how the MongoDB driver shows an identifier, binary, array or document.
+fn is_wrapped(text: &str) -> bool {
+    const WRAPPERS: [(&str, &str); 6] = [
+        ("ObjectId('", "')"),
+        ("UUID('", "')"),
+        ("Binary.createFromBase64('", ")"),
+        ("Timestamp({ ", " })"),
+        ("[ ", " ]"),
+        ("{ ", " }"),
+    ];
+    let within = |&(start, end): &(&str, &str)| text.starts_with(start) && text.ends_with(end);
+    matches!(text, "[]" | "{}") || WRAPPERS.iter().any(within)
+}
+
 /// A timestamp's text without the `Z` that marks it as UTC.
 fn unzoned(text: &str) -> &str {
     text.strip_suffix('Z').unwrap_or(text)
@@ -593,6 +607,14 @@ impl CellTest {
             Ask::Null | Ask::NotNull => false,
             Ask::Contains(needle) => folded(text).contains(needle.as_str()),
             Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
+            // MongoDB orders values of one type only, and the value asked for is none of these.
+            Ask::Cmp { op, .. }
+                if op.orders()
+                    && (self.kind, self.form) == (Kind::Loose, Form::IsoDate)
+                    && is_wrapped(text) =>
+            {
+                false
+            }
             Ask::Cmp { op, value, number } => {
                 op.holds(self.order(text, stored_number, value, number.as_ref()))
             }
