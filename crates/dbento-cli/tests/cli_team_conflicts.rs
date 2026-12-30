@@ -782,13 +782,23 @@ impl Watching {
 
     /// Reads on to the next line `want`.
     pub(crate) fn until(&self, want: &str) {
+        self.read_to(want, |line| line == want);
+    }
+
+    /// Reads on to the next line with `part` in it, and returns every line up to that.
+    pub(crate) fn until_part(&self, part: &str) -> Vec<String> {
+        self.read_to(part, |line| line.contains(part))
+    }
+
+    fn read_to(&self, want: &str, is_it: impl Fn(&str) -> bool) -> Vec<String> {
         let mut seen = self.seen.borrow_mut();
+        let from = seen.len();
         loop {
             let line = self.lines.recv_timeout(Duration::from_secs(30));
             let line = line.unwrap_or_else(|_| panic!("no {want}: {seen:?}"));
             seen.push(line);
-            if seen.last().is_some_and(|line| line == want) {
-                return;
+            if seen.last().is_some_and(|line| is_it(line)) {
+                return seen[from..].to_vec();
             }
         }
     }

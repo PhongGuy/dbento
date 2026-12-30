@@ -1,10 +1,8 @@
 //! `dbento team` asks about the files that a rule kept here until it went, and takes the answers.
 
-use std::io::{BufRead as _, BufReader};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+use crate::cli_team_conflicts::Watching;
 use crate::cli_team_folder::{Env, joined};
 use crate::common::team::git;
 
@@ -175,95 +173,41 @@ async fn the_answers_exclude_the_others_and_the_help_tells_them() {
     }
 }
 
-/// Reads lines until one has `part`, and returns them.
-fn until(lines: &Receiver<String>, part: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    while !out.last().is_some_and(|l: &String| l.contains(part)) {
-        let line = lines.recv_timeout(Duration::from_secs(30));
-        out.push(line.unwrap_or_else(|_| panic!("{part:?} after {out:?}")));
-    }
-    out
-}
-
-/// `sync --watch` on the workspace, and the lines it prints.
-fn watching(e: &Env) -> (Child, Receiver<String>) {
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin("dbento"));
-    command
-        .env("DBENTO_STATE_DIR", &e.state)
-        .env("DBENTO_TEST_TOKEN_STORE", "memory")
-        .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
-        .env("DBENTO_TEST_POLL_MS", "300")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["team", "--workspace", e.ws.to_str().unwrap()])
-        .args(["sync", "--watch"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().unwrap();
-    let (tx, lines) = std::sync::mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    (child, lines)
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_tells_once_that_a_yes_is_not_sent_yet() {
     let (e, away, _) = unsent().await;
-    let (mut child, lines) = watching(&e);
-    let there = e.bare.clone();
-    let said = tokio::task::spawn_blocking(move || {
-        let first = until(&lines, "to keep it here instead");
-        // It tries again all the while.
-        std::thread::sleep(Duration::from_secs(1));
-        std::fs::rename(&away, &there).unwrap();
-        [first, until(&lines, "synced")].concat()
-    });
-    let said = said.await;
-    let _ = child.kill();
-    let _ = child.wait();
-    let said = said.unwrap();
+    let watching = Watching::start(&e);
+    watching.until_part("to keep it here instead");
+    // It tries again all the while.
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::rename(&away, &e.bare).unwrap();
+    watching.until("synced acme/shared");
+    let said = watching.stop();
     let told = said.iter().filter(|l| l.contains("not sent yet"));
     assert_eq!(told.count(), 1, "{said:?}");
     assert_eq!(e.origin_show(OWN), "my own\n");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_asks_whenever_the_files_are_others() {
     let e = asking().await;
-    let (mut child, lines) = watching(&e);
-    let is_question = |l: &&String| l.contains("for now");
-    let first = tokio::task::spawn_blocking(move || {
-        let first = until(&lines, "--share");
-        (first, lines)
-    });
-    let (first, lines) = first.await.unwrap();
-    assert_eq!(first.iter().filter(is_question).count(), 1, "{first:?}");
-    let ws = e.ws.clone();
-    let rest = tokio::task::spawn_blocking(move || {
-        // An ordinary sync is no reason to ask again, and another file is.
-        std::fs::write(ws.join("queries/new.sql"), "new\n").unwrap();
-        let quiet = until(&lines, "synced");
-        std::thread::sleep(Duration::from_secs(1));
-        std::fs::write(ws.join(TWO), "two\n").unwrap();
-        let again = until(&lines, "--share");
-        (quiet, again, lines)
-    });
-    let (quiet, again, lines) = rest.await.unwrap();
-    assert_eq!(quiet.iter().filter(is_question).count(), 0, "{quiet:?}");
-    assert_eq!(again.iter().filter(is_question).count(), 1, "{again:?}");
+    let watching = Watching::start(&e);
+    let questions = |said: &[String]| said.iter().filter(|l| l.contains("for now")).count();
+    let first = watching.until_part("--share");
+    assert_eq!(questions(&first), 1, "{first:?}");
+    // An ordinary sync is no reason to ask again, and another file is.
+    e.write("queries/new.sql", "new\n");
+    let quiet = watching.until_part("synced");
+    assert_eq!(questions(&quiet), 0, "{quiet:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    e.write(TWO, "two\n");
+    let again = watching.until_part("--share");
+    assert_eq!(questions(&again), 1, "{again:?}");
     // The answer from another terminal ends it here too.
     let (code, _, stderr) = e.sync_with(&["--keep-here"]).await;
     assert_eq!(code, 0, "{stderr}");
-    let over = tokio::task::spawn_blocking(move || until(&lines, "no file waits"));
-    let over = over.await;
-    let _ = child.kill();
-    let _ = child.wait();
-    assert_eq!(over.unwrap().iter().filter(is_question).count(), 0);
+    let over = watching.until_part("no file waits");
+    assert_eq!(questions(&over), 0, "{over:?}");
 }
 
 /// [`asking`] after a yes that the server never got: the workspace, where the server is, where it has
