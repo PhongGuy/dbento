@@ -423,7 +423,7 @@ pub enum ConnectReason {
     LoginRefused,
     /// The server has no such database.
     NoDatabase,
-    /// The server could not open the database, and does not say whether it exists.
+    /// The server could not open the database, and does not say why.
     DatabaseNotOpened,
     /// The server, the database or the login has all the connections it may have.
     TooManyConnections,

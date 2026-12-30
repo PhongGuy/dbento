@@ -63,7 +63,7 @@ impl ConnectReason {
             ConnectReason::LoginRefused => "the server refused the login.",
             ConnectReason::NoDatabase => "the database does not exist.",
             ConnectReason::DatabaseNotOpened => {
-                "the database could not be opened: it does not exist, or this login may not open it."
+                "the server could not open the database: it may not exist, be offline, or be closed to this login."
             }
             ConnectReason::TooManyConnections => "too many connections are open.",
             ConnectReason::SshSettings => SSH_SETTINGS,

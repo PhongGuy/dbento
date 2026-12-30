@@ -91,11 +91,13 @@ async fn a_server_that_stalls_after_it_is_selected_fails_the_connect() {
     let stalled = std::future::pending::<Result<(), ConnectError>>();
     let failure = within(Duration::from_millis(10), "h:1".to_owned(), stalled).await;
     match failure {
-        Err(ConnectError::Open { message, .. }) => {
+        Err(ConnectError::Open { message, cause }) => {
             assert!(
                 message.starts_with("h:1: the server did not answer"),
                 "{message}"
             );
+            let after = Duration::from_millis(10);
+            assert_eq!(cause, ConnectReason::TimedOut { after });
         }
         other => panic!("{other:?}"),
     }

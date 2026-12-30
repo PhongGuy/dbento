@@ -489,7 +489,7 @@ fn every_cause() -> [(ConnectReason, &'static str, &'static str); 9] {
         ),
         (
             ConnectReason::DatabaseNotOpened,
-            "the database could not be opened: it does not exist, or this login may not open it.",
+            "the server could not open the database: it may not exist, be offline, or be closed to this login.",
             UNKNOWN,
         ),
         (
