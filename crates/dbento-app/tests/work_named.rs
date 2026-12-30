@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use crate::at_stake::{at_risk, closed, commit_prompt, export_whole, writing_loaded};
 use crate::support::{
-    Opened, app_sqlite, click_id, db, file_opened, fixture, label_of, opened, present, wait_real,
+    Opened, app_sqlite, click_id, db, file_opened, files_changed, fixture, label_of, opened,
+    present, rewrite, wait_real,
 };
 use crate::value_panel::{browsing_v, press, select};
 use crate::{at_stake, import_dialog};
 use dbento_app::open_work::Work;
+use dbento_app::query_tab::QueryTabEvent;
 use dbento_app::shell::{Shell, TXN_END_CAP};
 use dbento_app::tab_model::TabModel;
 use gpui_kit::test::TestWindowExt as _;
@@ -93,6 +95,68 @@ fn disconnecting_names_a_running_export(cx: &mut TestAppContext) {
     assert!(exporting(cx, &m), "it waits for the answer");
     click_id(cx, o.win, "discard-close");
     stopped(cx, &m, &out);
+}
+
+/// Fences the tab off by a changed setting, so the toolbar offers Reconnect.
+fn fenced(cx: &mut TestAppContext, o: &Opened) {
+    rewrite(&o.fx, "read_only = true\nstatement_timeout = \"5s\"", "");
+    files_changed(cx, o);
+    assert!(present(cx, o.win, "conn-reconnect"), "Reconnect shows");
+}
+
+#[gpui_kit::test]
+fn reconnecting_names_a_running_export(cx: &mut TestAppContext) {
+    const CANCELS: &str = "Reconnecting cancels the export to a.csv.";
+    let o = opened(cx, "", "read_only = true", 0);
+    let (m, out) = (o.model(cx), o.files.path().join("a.csv"));
+    export_whole(cx, &m, out.clone());
+    // Retry reconnects without a question of its own.
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    tab.update(cx, |_, cx| cx.emit(QueryTabEvent::Retry));
+    assert_eq!(asked(cx, o.win).as_deref(), Some(CANCELS));
+    click_id(cx, o.win, "discard-keep");
+    assert!(exporting(cx, &m), "Keep");
+    // The toolbar's own question names it, and its answer needs no second one.
+    fenced(cx, &o);
+    click_id(cx, o.win, "conn-reconnect");
+    wait_real(cx, "the question", |cx| present(cx, o.win, "reconnect-ok"));
+    let says = label_of(cx, o.win, "confirm-detail").unwrap_or_default();
+    assert!(says.ends_with(CANCELS), "{says}");
+    assert!(exporting(cx, &m), "it waits for the answer");
+    click_id(cx, o.win, "reconnect-ok");
+    assert_eq!(asked(cx, o.win), None);
+    stopped(cx, &m, &out);
+}
+
+#[gpui_kit::test]
+fn an_export_begun_under_the_reconnect_question_is_named(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    let (m, out) = (o.model(cx), o.files.path().join("a.csv"));
+    fenced(cx, &o);
+    click_id(cx, o.win, "conn-reconnect");
+    wait_real(cx, "the question", |cx| present(cx, o.win, "reconnect-ok"));
+    // Back on the settings the session has, so it runs again behind the question.
+    rewrite(&o.fx, "read_only = true", "");
+    files_changed(cx, &o);
+    export_whole(cx, &m, out.clone());
+    click_id(cx, o.win, "reconnect-ok");
+    assert_eq!(
+        asked(cx, o.win).as_deref(),
+        Some("Reconnecting cancels the export to a.csv.")
+    );
+    assert!(exporting(cx, &m), "it waits for the answer");
+    click_id(cx, o.win, "discard-close");
+    stopped(cx, &m, &out);
+}
+
+#[gpui_kit::test]
+fn reconnecting_an_idle_tab_asks_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let (m, epoch) = (o.model(cx), o.model(cx).read_with(cx, |m, _| m.epoch()));
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    tab.update(cx, |_, cx| cx.emit(QueryTabEvent::Retry));
+    assert_eq!(asked(cx, o.win), None);
+    assert_ne!(m.read_with(cx, |m, _| m.epoch()), epoch, "it reconnected");
 }
 
 #[gpui_kit::test]

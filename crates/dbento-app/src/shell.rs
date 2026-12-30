@@ -2430,7 +2430,7 @@ impl Shell {
                 this.open_relation_named(&name, rel, RelationKind::Table, window, cx);
             }
             // No session opened, so nothing is lost by reconnecting without asking.
-            QueryTabEvent::Retry => this.reconnect_asked(tab, window, cx),
+            QueryTabEvent::Retry => this.reconnect_asked(tab, None, window, cx),
             QueryTabEvent::Retarget(uses) => this.allow_new_targets(tab, uses.clone(), window, cx),
             QueryTabEvent::EditConnection => {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
@@ -4726,14 +4726,17 @@ impl Shell {
                 "Reconnecting",
                 window,
                 cx,
-                move |shell, window, cx| shell.reconnect_asked(&tab, window, cx),
+                move |shell, window, cx| shell.reconnect_asked(&tab, None, window, cx),
             );
         }
+        let (risks, exports) = self.reconnect_risks(tab, cx);
+        let detail = ["An open transaction will be rolled back.".to_owned()];
+        let detail: Vec<String> = detail.into_iter().chain(exports).collect();
         let name = tab.read(cx).session_conn().name().to_owned();
         let reply = ask(
             Ask {
                 title: format!("Reconnect {name}?").into(),
-                detail: Some("An open transaction will be rolled back.".into()),
+                detail: Some(detail.join(" ").into()),
                 sql: None,
                 language: "sql",
                 choices: vec![
@@ -4761,7 +4764,7 @@ impl Shell {
             }
             let _ = this.update_in(cx, |shell, window, cx| {
                 if let Some(tab) = tab.upgrade() {
-                    shell.reconnect_asked(&tab, window, cx);
+                    shell.reconnect_asked(&tab, Some(risks), window, cx);
                 }
             });
         })
@@ -4941,19 +4944,6 @@ impl Shell {
         .detach();
     }
 
-    // `reconnect_tab` when the user asked for it: a connection gone meanwhile is named.
-    fn reconnect_asked(
-        &mut self,
-        tab: &Entity<QueryTab>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = tab.read(cx).session_conn().name().to_owned();
-        if self.tabs.contains(tab) && self.may_open_on(&name, window, cx) {
-            self.reconnect_tab(tab, cx);
-        }
-    }
-
     /// Reconnects `tab` on the current dbento.toml; nothing while closing or once the tab
     /// or its connection is gone.
     fn reconnect_tab(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
@@ -5000,7 +4990,7 @@ impl Shell {
                     return;
                 };
                 match outcome {
-                    Ok(()) => shell.reconnect_asked(&tab, window, cx),
+                    Ok(()) => shell.reconnect_asked(&tab, None, window, cx),
                     Err(message) => {
                         let model = tab.read(cx).model().clone();
                         model.update(cx, |m, cx| {
@@ -7500,8 +7490,6 @@ impl Shell {
         // A new connection has no old passphrase slot, so its key comes from the written plan.
         let passphrase_from = base
             .key_passphrase_target(old_name)
-            let memory = cx.default_global::<ParamMemory>();
-            memory.folder_moved(plan.workspace().dir(), &from, &to);
             .or_else(|| plan.workspace().key_passphrase_target(name));
         // Open tabs follow the moved folder before install, so no reload reads them as deleted.
         if let (Some(Ok(())), Some((old, new))) = (&moved, &renamed) {
@@ -7512,6 +7500,8 @@ impl Shell {
             for tab in &self.tabs {
                 tab.update(cx, |t, cx| t.rebase_file(&from, &to, cx));
             }
+            let memory = cx.default_global::<ParamMemory>();
+            memory.folder_moved(plan.workspace().dir(), &from, &to);
         }
         if let Some((old, new)) = &renamed {
             rename_left_out(&mut self.left_out, old, new, matches!(moved, Some(Ok(()))));

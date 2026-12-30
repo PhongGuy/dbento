@@ -215,7 +215,7 @@ impl Shell {
                 shell.disconnect_asked(dir, conn, agreed, window, cx);
             });
         }
-        let risks = self.retire_risks(&conn, cx);
+        let risks = self.retire_risks(&conn, window, cx);
         if covered(&risks, agreed.as_deref()) {
             return self.disconnect_now(&conn, cx);
         }
@@ -247,7 +247,7 @@ impl Shell {
         let Some(conn) = first.map(|c| c.name().to_owned()) else {
             return;
         };
-        let risks = self.retire_risks(&conn, cx);
+        let risks = self.retire_risks(&conn, window, cx);
         if covered(&risks, agreed.as_deref()) {
             return self.unlock_now(&conn, window, cx);
         }
@@ -258,6 +258,46 @@ impl Shell {
         });
     }
 
+    /// Reconnects `tab` when the user asked for it, once an export not in `agreed` was asked
+    /// about. A connection gone meanwhile is named.
+    pub(super) fn reconnect_asked(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        agreed: Option<Vec<TabRisk>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = tab.read(cx).session_conn().name().to_owned();
+        if !self.tabs.contains(tab) || !self.may_open_on(&name, window, cx) {
+            return;
+        }
+        let (risks, detail) = self.reconnect_risks(tab, cx);
+        if covered(&risks, agreed.as_deref()) {
+            return self.reconnect_tab(tab, cx);
+        }
+        let (title, go) = (format!("Reconnect {name}?"), "Reconnect");
+        let answers = Answers { keep: "Keep", go };
+        let (detail, tab) = (detail.unwrap_or_default(), tab.clone());
+        self.ask_once(title, detail, answers, window, cx, move |shell, w, cx| {
+            shell.reconnect_asked(&tab, Some(risks), w, cx);
+        });
+    }
+
+    /// The whole-result export that reconnecting `tab` would cancel, and the sentence naming it.
+    /// Staged edits and typed text outlive a reconnect.
+    pub(super) fn reconnect_risks(
+        &self,
+        tab: &Entity<QueryTab>,
+        cx: &App,
+    ) -> (Vec<TabRisk>, Option<String>) {
+        let mut risk = self.tab_risk(tab, Vec::new(), cx);
+        (risk.edits, risk.run) = (None, None);
+        risk.drafts.clear();
+        let risks = vec![risk];
+        let detail = exports_detail("Reconnecting", &risks);
+        (risks, detail)
+    }
+
     // The tabs on `conn` or a child of it.
     fn tabs_on(&self, conn: &str, cx: &App) -> Vec<Entity<QueryTab>> {
         let on =
@@ -265,15 +305,23 @@ impl Shell {
         self.tabs.iter().filter(on).cloned().collect()
     }
 
-    // What retiring the sessions of `conn` would lose. The tabs stay open, and with them what is
-    // typed in the value panel and in open fields.
-    fn retire_risks(&self, conn: &str, cx: &App) -> Vec<TabRisk> {
+    // What retiring the sessions of `conn` would lose, with what is typed in open cell and field
+    // editors staged first. The tabs stay open, and with them what is typed in the value panel
+    // and in fields whose text cannot be staged.
+    fn retire_risks(
+        &self,
+        conn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<TabRisk> {
+        let tabs = self.tabs_on(conn, cx);
         let risk = |tab: &Entity<QueryTab>| {
+            settle(tab, window, cx);
             let mut risk = self.tab_risk(tab, Vec::new(), cx);
             risk.drafts.clear();
             risk
         };
-        self.tabs_on(conn, cx).iter().map(risk).collect()
+        tabs.iter().map(risk).collect()
     }
 }
 
