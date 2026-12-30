@@ -1098,9 +1098,14 @@ fn field_label(
 /// "type a value, still filtered by <=2".
 fn field_mistake(error: FilterTextError, applied: Option<&str>) -> String {
     match applied {
-        Some(applied) => format!("{error}, still filtered by {}", clip_error(applied)),
+        Some(applied) => format!("{error}{}", still_filtered(applied)),
         None => error.to_string(),
     }
+}
+
+/// ", still filtered by <=2", after why a text was refused.
+pub(crate) fn still_filtered(applied: &str) -> String {
+    format!(", still filtered by {}", clip_error(applied))
 }
 
 impl ResultsDelegate {

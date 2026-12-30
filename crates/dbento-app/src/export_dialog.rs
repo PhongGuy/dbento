@@ -106,7 +106,7 @@ pub fn ask_export(
     let which = if spec.filtered { "Filtered" } else { "Loaded" };
     let loaded_label = format!("{which} rows ({})", group_digits(spec.loaded_rows));
     let note = spec.whole.as_ref().map(|w| whole_note(w, spec.filtered));
-    let title = match &note {
+    let loaded_title = match &note {
         _ if spec.filtered => "Export filtered rows",
         Some(_) => "Export rows",
         None => "Export loaded rows",
@@ -120,6 +120,11 @@ pub fn ask_export(
                 let handle = save_focus.clone();
                 window.defer(cx, move |window, cx| handle.focus(window, cx));
             }
+            let title = if whole.get() {
+                "Export the whole result"
+            } else {
+                loaded_title
+            };
             // The choices are the dialog's own state, painted as the selected rows; a click only
             // moves one, and Export sends whatever they hold then.
             let scope_row = |id: &'static str, label: String, is_whole: bool| {

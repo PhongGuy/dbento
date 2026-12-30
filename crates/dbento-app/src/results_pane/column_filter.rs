@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::{ResultView, ResultsPane, displayed};
 use crate::ai_settings::clip_error;
-use crate::grid::{FieldOpener, data_col};
+use crate::grid::{FieldOpener, data_col, still_filtered};
 use crate::result_body::{ResultBody, result_body};
 use crate::tab_model::Discard;
 use crate::{settings_store, ui};
@@ -180,12 +180,15 @@ impl ResultsPane {
         }
         let (text, error) = m.field_at(at.stmt, at.col)?;
         let column = m.results().get(at.stmt)?.store.columns().get(at.col)?;
-        let why = format!(
+        let mut why = format!(
             "the filter on {}: {} (typed: {})",
             column.name(),
             error?,
             clip_error(text)
         );
+        if let Some(applied) = m.loaded_applied(at.stmt, at.col) {
+            why.push_str(&still_filtered(applied));
+        }
         Some(refusal_strip("column-filter-error", why, None, cx))
     }
 

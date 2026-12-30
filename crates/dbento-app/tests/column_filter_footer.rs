@@ -13,6 +13,7 @@ use gpui_kit::{AppContext as _, Focusable as _, Role, TestAppContext, px};
 use std::time::Duration;
 
 const MATCHES: &str = "column-filter-matches";
+const REST: &str = "column-filter-rest";
 const CLEAR: &str = "loaded-filters-clear";
 
 fn matches(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
@@ -124,6 +125,11 @@ fn whole_at_every_width(cx: &mut TestAppContext, o: &Opened, text: &str, paused:
         resize(cx, o, w);
         assert_eq!(matches(cx, o).as_deref(), Some(text), "{w} px");
         assert!(present(cx, o.win, CLEAR), "{w} px");
+        let admits = text.ends_with("the rest is not searched");
+        assert_eq!(present(cx, o.win, REST), admits, "drawn at {w} px");
+        if admits {
+            rest_is_whole(cx, o);
+        }
         assert_eq!(
             label_of(cx, o.win, "auto-load-paused").as_deref(),
             paused.then_some("Auto-load paused while columns are filtered"),
@@ -143,6 +149,48 @@ fn whole_at_every_width(cx: &mut TestAppContext, o: &Opened, text: &str, paused:
         present(cx, o.win, "footer-rows"),
         "both counts where there is room"
     );
+}
+
+/// Asserts that the footer draws all of ", the rest is not searched".
+#[track_caller]
+fn rest_is_whole(cx: &mut TestAppContext, o: &Opened) {
+    let [rest, clear, footer] = [REST, CLEAR, "result-footer"].map(|id| {
+        cx.update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find(id).bounds()
+        })
+        .unwrap()
+    });
+    assert!(rest.size.width > px(60.), "{rest:?}");
+    assert!(
+        rest.left() >= footer.left() && rest.right() <= clear.left(),
+        "{rest:?} is cut before {clear:?} in {footer:?}"
+    );
+    assert!(
+        rest.top() >= footer.top() && rest.bottom() <= footer.bottom(),
+        "{rest:?} leaves {footer:?}"
+    );
+}
+
+/// The words that matter less give way first, so 1,280 px have room for the rest.
+#[gpui_kit::test]
+fn the_rest_is_admitted_while_rows_arrive(cx: &mut TestAppContext) {
+    let o = part(cx, 1_000, "<=12");
+    let m = o.model(cx);
+    resize(cx, &o, 1_280.);
+    rest_is_whole(cx, &o);
+    m.update(cx, |m, cx| {
+        m.fetch_all();
+        assert!(m.running());
+        cx.notify();
+    });
+    // Frames without a turn for the runner: the footer fits itself to its new texts.
+    for _ in 0..4 {
+        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+    }
+    assert!(m.read_with(cx, |m, _| m.running()), "still arriving");
+    rest_is_whole(cx, &o);
 }
 
 /// [`MANY`] with a row limit of `cap`, filtered by `text` once its first rows are there.
@@ -389,18 +437,26 @@ fn large_counts_are_whole_at_the_narrowest_width_and_the_largest_text(cx: &mut T
 #[gpui_kit::test]
 fn the_shorter_texts_show_as_the_footer_narrows(cx: &mut TestAppContext) {
     let o = part(cx, 1_000, "<=12");
-    let mut widths = Vec::new();
+    let mut sizes = Vec::new();
     for step in 0..96u16 {
         resize(cx, &o, 2_400. - 20. * f32::from(step));
-        let w = cx
-            .update_window(o.win, |_, w, _| w.find(MATCHES).bounds().size.width)
+        let size = cx
+            .update_window(o.win, |_, w, _| w.find(MATCHES).bounds().size)
             .unwrap();
-        if widths.last() != Some(&w) {
-            widths.push(w);
+        if sizes.last() != Some(&size) {
+            sizes.push(size);
         }
+        rest_is_whole(cx, &o);
     }
-    assert_eq!(widths.len(), 3, "whole, short and compact: {widths:?}");
+    let line = sizes[0].height;
+    let widths: Vec<_> = (sizes.iter().take_while(|s| s.height == line))
+        .map(|s| s.width)
+        .collect();
+    assert_eq!(widths.len(), 3, "whole, short and compact: {sizes:?}");
     assert!(widths[0] > widths[1] && widths[1] > widths[2], "{widths:?}");
+    // Narrower yet it wraps rather than being cut.
+    let wrapped = sizes.iter().skip(3).all(|s| s.height > line);
+    assert!(wrapped, "{sizes:?}");
 }
 
 #[gpui_kit::test]

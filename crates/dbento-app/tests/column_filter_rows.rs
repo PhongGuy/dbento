@@ -107,12 +107,15 @@ fn the_export_writes_and_names_the_filtered_rows(cx: &mut TestAppContext) {
     ] {
         assert_eq!(label_of(cx, o.win, id).as_deref(), Some(text));
     }
+    let title = |cx: &mut TestAppContext| label_of(cx, o.win, "export-dialog");
     click_id(cx, o.win, "export-scope-whole");
+    assert_eq!(title(cx).as_deref(), Some("Export the whole result"));
     assert_eq!(
         label_of(cx, o.win, "export-scope-note").as_deref(),
         Some("The statement timeout covers the whole export. The column filters do not apply.")
     );
     click_id(cx, o.win, "export-scope-loaded");
+    assert_eq!(title(cx).as_deref(), Some("Export filtered rows"));
     let out = o.files.path().join("rows.csv");
     let target = out.clone();
     click_id(cx, o.win, "export-save");

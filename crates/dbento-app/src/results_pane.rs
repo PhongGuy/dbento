@@ -253,15 +253,14 @@ pub(crate) fn loaded_rows(n: u64) -> String {
     format!("{} loaded {noun}", group_digits(n))
 }
 
+// Drawn at every footer level: it is what keeps a count of the loaded rows honest.
+const REST_WORDS: &str = ", the rest is not searched";
+
 /// What the column filters left of the `searched` loaded rows: "12 of 1,000 loaded rows match",
 /// with ", the rest is not searched" when `rest`.
 pub fn match_text(shown: u64, searched: u64, rest: bool) -> String {
     let verb = if searched == 1 { "matches" } else { "match" };
-    let rest = if rest {
-        ", the rest is not searched"
-    } else {
-        ""
-    };
+    let rest = if rest { REST_WORDS } else { "" };
     format!("{} {verb}{rest}", match_short(shown, searched))
 }
 
@@ -4822,7 +4821,7 @@ impl Render for ResultsPane {
                     (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
                 })
                 .flatten();
-            // Beside "12 of 1,000 loaded" a compact footer has no room for the row count, so it
+            // Beside "12 of 1,000 loaded, the rest is not searched" a compact footer has no room for the row count, so it
             // moves to that text's tooltip with the time.
             let row_count_shown = counts_rows && !(compact && matching.is_some());
             let clear_loaded = matching
@@ -4832,7 +4831,7 @@ impl Render for ResultsPane {
             let settled = !m.running() && !waiting;
             let matches = matching.map(|text| {
                 let words = match level {
-                    0 => text.clone(),
+                    0 => match_text(shown_rows, searched, false),
                     1 => match_short(shown_rows, searched),
                     _ => match_compact(shown_rows, searched),
                 };
@@ -4855,12 +4854,17 @@ impl Render for ResultsPane {
                     .test_support()
                     // On a line of its own it wraps under a large font rather than being cut.
                     .map(|d| match last {
-                        true => d.min_w_0().flex_initial(),
+                        true => d.min_w_0().flex_initial().flex_wrap(),
                         false => d.flex_none().whitespace_nowrap(),
                     })
+                    .flex()
                     .text_color(fg)
                     .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
                     .child(words)
+                    .when(rest, |d| {
+                        let rest = div().id("column-filter-rest").test_support();
+                        d.child(rest.child(REST_WORDS))
+                    })
             });
             // The last level has no room for both between its buttons, and a cut count would hide
             // how little was searched, so there they get a line of their own.

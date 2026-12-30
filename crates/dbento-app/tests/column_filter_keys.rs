@@ -95,7 +95,7 @@ fn a_reason_does_not_come_back_with_the_next_mistake(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         label_of(cx, o.win, REASON).as_deref(),
-        Some("the filter on id: type a value (typed: <=)")
+        Some("the filter on id: type a value (typed: <=), still filtered by <=2")
     );
     assert_eq!(shown(cx, &o), 2, "the last good filter stays");
     cx.simulate_input(o.win, "2");
