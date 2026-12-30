@@ -100,6 +100,7 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
+use crate::queries_panel::{QueriesPanel, QueriesPanelEvent};
 use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
@@ -180,6 +181,7 @@ enum Dock {
     Approvals,
     Definition,
     Value,
+    Queries,
 }
 
 // The list `list` answers within `cap`, or empty when it fails; `None` once the cap passes,
@@ -733,10 +735,12 @@ pub struct Shell {
     services: Services,
     // Every tab records its ended statements here.
     history_log: Entity<HistoryLog>,
-    // The panel the right dock shows; only history, the inspector and the value panel are saved.
+    // The panel the right dock shows; approvals and a definition are never saved.
     dock: Dock,
     // The open workspace's history dock.
     history_panel: Option<Entity<HistoryPanel>>,
+    // The open workspace's saved queries dock.
+    queries_panel: Option<Entity<QueriesPanel>>,
     // The row inspector; it follows the active tab whether shown or not.
     inspector: Entity<Inspector>,
     // The value panel, shown in the dock or not.
@@ -871,6 +875,7 @@ pub struct Shell {
     // The foot reads the sidebar's link, so its changes redraw the shell.
     _sidebar_notify: Option<Subscription>,
     _history_events: Option<Subscription>,
+    _queries_events: Option<Subscription>,
     _inspector_events: Subscription,
     // The open connection dialog's form and its event subscription.
     connection_form: Option<(Entity<ConnectionForm>, Subscription)>,
@@ -1061,7 +1066,7 @@ impl Shell {
                 window,
                 |this, _, Used(entry), window, cx| match entry {
                     Entry::Explorer => this.focus_filter(window, cx),
-                    Entry::Queries => this.open_query(window, cx),
+                    Entry::Queries => this.toggle_queries(cx),
                     Entry::History => this.toggle_history(cx),
                     Entry::Approvals => this.toggle_approvals(cx),
                     Entry::Settings => this.open_settings(window, cx),
@@ -1077,13 +1082,15 @@ impl Shell {
                 }
             }
         });
-        // History wins over the inspector, and both over the value panel, as the saved state reads.
+        // With several flags saved the first of these wins, as the saved state reads.
         let dock = if history_open {
             Dock::History
         } else if saved.inspector_open {
             Dock::Inspector
         } else if saved.value_panel_open {
             Dock::Value
+        } else if saved.queries_open {
+            Dock::Queries
         } else {
             Dock::Closed
         };
@@ -1122,6 +1129,7 @@ impl Shell {
             history_log,
             dock,
             history_panel: None,
+            queries_panel: None,
             inspector,
             value_panel,
             _value_panel_events: value_panel_events,
@@ -1193,6 +1201,7 @@ impl Shell {
             _sidebar_events: None,
             _sidebar_notify: None,
             _history_events: None,
+            _queries_events: None,
             _inspector_events: inspector_events,
             connection_form: None,
             settings_view: None,
@@ -1667,6 +1676,28 @@ impl Shell {
         self.toggle_dock(Dock::History, cx);
     }
 
+    /// The open workspace's saved queries panel, if any.
+    pub fn queries_panel(&self) -> Option<&Entity<QueriesPanel>> {
+        self.queries_panel.as_ref()
+    }
+
+    /// Whether the saved queries panel shows.
+    pub fn queries_open(&self) -> bool {
+        self.dock == Dock::Queries
+    }
+
+    /// Shows the panel when hidden (closing any other dock), else hides it; saved.
+    pub fn toggle_queries(&mut self, cx: &mut Context<Self>) {
+        self.toggle_dock(Dock::Queries, cx);
+    }
+
+    // Lists the saved queries again after their files may have changed.
+    fn refresh_queries(&self, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.queries_panel {
+            panel.update(cx, |p, cx| p.refresh(cx));
+        }
+    }
+
     /// The icon side bar, drawn while a workspace is open.
     pub fn rail(&self) -> &Entity<Rail> {
         &self.rail
@@ -1763,19 +1794,24 @@ impl Shell {
         if dock != Dock::Closed {
             self.rail.update(cx, Rail::hide_card);
         }
-        let (history, inspector, value) = (
+        let (history, inspector, value, queries) = (
             dock == Dock::History,
             dock == Dock::Inspector,
             dock == Dock::Value,
+            dock == Dock::Queries,
         );
         if let Some(panel) = &self.history_panel {
             panel.update(cx, |p, cx| p.set_visible(history, cx));
+        }
+        if let Some(panel) = &self.queries_panel {
+            panel.update(cx, |p, cx| p.set_visible(queries, cx));
         }
         self.value_panel.update(cx, |p, cx| p.set_open(value, cx));
         self.update_saved(
             move |s| {
                 (s.history_open, s.inspector_open, s.value_panel_open) =
                     (history, inspector, value);
+                s.queries_open = queries;
             },
             cx,
         );
@@ -3234,7 +3270,11 @@ impl Shell {
         }
         let text = match ws.read_query(q) {
             Ok(text) => text,
-            Err(e) => return show_error("Cannot open", e.to_string(), window, cx),
+            Err(e) => {
+                // Most often the file is gone, so the list that offered it is out of date.
+                self.refresh_queries(cx);
+                return show_error("Cannot open", e.to_string(), window, cx);
+            }
         };
         // A folder naming a connection that is gone asks rather than landing on another one.
         let folder = ws.folder_connection(q.path());
@@ -3542,6 +3582,7 @@ impl Shell {
         };
         match written {
             Ok(bound) => {
+                self.refresh_queries(cx);
                 // Only one tab is ever bound to a file: another tab on it keeps its text, unbound.
                 let unbound: Vec<_> = self
                     .tabs
@@ -4188,6 +4229,8 @@ impl Shell {
         self._sidebar_notify = None;
         self.history_panel = None;
         self._history_events = None;
+        self.queries_panel = None;
+        self._queries_events = None;
     }
 
     // The welcome view, which the next start shows too; the folder stays in the recents.
@@ -4514,7 +4557,7 @@ impl Shell {
         self.save_session(cx);
     }
 
-    /// Installs an opened workspace as the window's: its sidebar and history dock, then its
+    /// Installs an opened workspace as the window's: its sidebar and dock panels, then its
     /// tabs. A folder also gets its watcher and team session and is remembered for the next start.
     fn adopt(
         &mut self,
@@ -4672,6 +4715,26 @@ impl Shell {
                 }),
             );
         self.history_panel = Some(panel);
+        let open = self.dock == Dock::Queries;
+        // A database file opened on its own has no folder to keep queries in.
+        let saved_in = (!file_mode).then(|| Arc::clone(&ws));
+        let panel = cx.new(|cx| {
+            let mut panel = QueriesPanel::new(saved_in, window, cx);
+            panel.set_visible(open, cx);
+            panel
+        });
+        self._queries_events =
+            Some(
+                cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+                    QueriesPanelEvent::Open(q) => this.open_saved(q, window, cx),
+                    QueriesPanelEvent::Close => {
+                        if this.dock == Dock::Queries {
+                            this.toggle_queries(cx);
+                        }
+                    }
+                }),
+            );
+        self.queries_panel = Some(panel);
         // Recent entries name the real folder, so a link or `..` path adds no duplicate.
         let real = ws.dir().to_path_buf();
         self.seen = seen_text(&ws);
@@ -5146,6 +5209,7 @@ impl Shell {
             return;
         }
         self.load_snippets(cx);
+        self.refresh_queries(cx);
         if self.reload_running {
             self.reload_again = true;
             return;
@@ -5652,7 +5716,7 @@ impl Shell {
         self.workspace_files_changed(window, cx);
     }
 
-    /// Makes `ws` current for the explorer, the history panel, new tabs and open tabs; an open
+    /// Makes `ws` current for the explorer, the dock panels, new tabs and open tabs; an open
     /// tab shows the new settings but keeps its session until the user reconnects.
     pub fn install_workspace(
         &mut self,
@@ -5673,6 +5737,9 @@ impl Shell {
             self.keep_closing(closing.wait(), cx);
         }
         if let Some(panel) = &self.history_panel {
+            panel.update(cx, |p, cx| p.set_workspace(Arc::clone(&ws), cx));
+        }
+        if let Some(panel) = self.queries_panel.as_ref().filter(|_| self.file.is_none()) {
             panel.update(cx, |p, cx| p.set_workspace(Arc::clone(&ws), cx));
         }
         for tab in &self.tabs {
@@ -8935,6 +9002,7 @@ impl Render for Shell {
             Dock::Approvals => Some(self.approvals_panel.clone().into()),
             Dock::Definition => Some(self.definition_panel.clone().into()),
             Dock::Value => Some(self.value_panel.clone().into()),
+            Dock::Queries => self.queries_panel.clone().map(Into::into),
         };
         let sides = if docked.is_some() { 2. } else { 1. };
         let split_width = content_size(window).width - rail::WIDTH - GUTTER;
@@ -8944,7 +9012,9 @@ impl Render for Shell {
         // a box edge, reaching into the gap beside it.
         let dock_width = match self.dock {
             Dock::Definition | Dock::Value => DEFINITION_DOCK_WIDTH,
-            Dock::Closed | Dock::History | Dock::Inspector | Dock::Approvals => DOCK_WIDTH,
+            Dock::Closed | Dock::History | Dock::Inspector | Dock::Approvals | Dock::Queries => {
+                DOCK_WIDTH
+            }
         };
         let shown = docked.as_ref().map(|_| dock_width);
         if let (Some(was), Some(now)) = (self.dock_width, shown)
@@ -9008,6 +9078,7 @@ impl Render for Shell {
             open: match self.dock {
                 Dock::History => Some(Entry::History),
                 Dock::Approvals => Some(Entry::Approvals),
+                Dock::Queries => Some(Entry::Queries),
                 Dock::Closed | Dock::Inspector | Dock::Definition | Dock::Value => None,
             },
             waiting: self.approvals_waiting.len(),

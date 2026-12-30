@@ -30,7 +30,7 @@ fn every_entry_tells_its_name_line_and_state(cx: &mut TestAppContext) {
             "rail-queries",
             "Saved queries",
             "Open a query saved in this workspace",
-            None,
+            Some(false),
         ),
         (
             "history-toggle",

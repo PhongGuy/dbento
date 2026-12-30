@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use self::card::{Card, HOVER_DELAY};
-use crate::keymap::{OpenQuery, OpenSettings, ToggleHistory, chip_keys, keys_for, plus_keys};
+use crate::keymap::{OpenSettings, ToggleHistory, chip_keys, keys_for, plus_keys};
 use crate::scroll::ScrollArea as _;
 use crate::shell::content_size;
 use crate::theme::{self, Appearance, CycleAppearance};
@@ -122,7 +122,7 @@ pub fn face(entry: Entry, shows: &Shows, cx: &App) -> Face {
             "Find a connection or table by name",
         ),
         Entry::Queries => Face {
-            keys: keys_for(&OpenQuery, cx),
+            pressed,
             ..plain(
                 Icons::FileCode,
                 "Saved queries",
