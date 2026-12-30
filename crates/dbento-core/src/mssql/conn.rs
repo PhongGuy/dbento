@@ -29,8 +29,8 @@ use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
 use crate::session::{
-    Classification, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits, OnTruncate,
-    Outcome, Prepared, ServerInfo, TruncatedBy, Writes,
+    Classification, ConnectError, ConnectReason, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits,
+    OnTruncate, Outcome, Prepared, ServerInfo, TruncatedBy, Writes, io_cause,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -159,7 +159,7 @@ pub(crate) async fn start(
     rules: Rules,
     dialer: Dialer,
 ) -> Result<Opened, ConnectError> {
-    let open = |message: String| ConnectError::Open { message };
+    let open = |message: String| ConnectError::open(message);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -251,6 +251,9 @@ fn unanswered(target: &str) -> ConnectError {
             "{target}: the server did not answer within {} s",
             CONNECT_TIMEOUT.as_secs()
         ),
+        cause: ConnectReason::TimedOut {
+            after: CONNECT_TIMEOUT,
+        },
     }
 }
 
@@ -273,12 +276,13 @@ async fn login(
     target: &str,
     reader: Option<&str>,
 ) -> Result<(MsClient, ServerInfo, String), ConnectError> {
-    let failed = |e: &dyn Display| ConnectError::Open {
-        message: format!("{target}: {e}"),
-    };
+    let failed = |e: &dyn Display| ConnectError::open(format!("{target}: {e}"));
     let refused = |e: tiberius::error::Error| connect_error(host, target, &e);
     let stream = dial(dialer, &to.0, to.1).await.map_err(|e| match e {
-        DialError::Io(e) => failed(&e),
+        DialError::Io(e) => ConnectError::Open {
+            message: format!("{target}: {e}"),
+            cause: io_cause(&e),
+        },
         DialError::Route(e) => e,
     })?;
     let mut client = Client::connect(config, stream.compat_write())
@@ -419,9 +423,7 @@ fn database_refuses(read_only: bool, cannot_write: bool) -> bool {
 /// "{target}: read_only_user {name:?}: {why}".
 fn switch_failed(target: &str, name: &str, ai: bool, why: &dyn Display) -> ConnectError {
     let key = if ai { "ai.user" } else { "read_only_user" };
-    ConnectError::Open {
-        message: format!("{target}: {key} {name:?}: {why}"),
-    }
+    ConnectError::open(format!("{target}: {key} {name:?}: {why}"))
 }
 
 /// How long a catalog call may run before Dbento stops it with `Timeout`.

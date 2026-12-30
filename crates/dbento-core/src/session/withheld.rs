@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use super::ConnectError;
+use super::{ConnectError, ConnectReason};
 use crate::{ConnectionConfig, Engine};
 use dbento_workspace::{FieldKind, WITHHELD, shown, shown_login};
 
@@ -26,6 +26,12 @@ fn why_withheld(field: &str) -> String {
     }
 }
 
+/// What an error says when its cause is not known.
+const COULD_NOT_CONNECT: &str = "could not connect.";
+
+/// What a failure to read the SSH settings says, whichever error carries it.
+pub(crate) const SSH_SETTINGS: &str = "the SSH settings could not be read.";
+
 /// The first field of `conn` that may hold a login and that a server, a driver or `ssh` may
 /// repeat. None of them sees the folder.
 pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
@@ -43,7 +49,75 @@ pub fn login_shown<'a>(conn: &ConnectionConfig, login: &'a str) -> Cow<'a, str> 
     }
 }
 
+impl ConnectReason {
+    /// The cause in fixed words.
+    fn sentence(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            ConnectReason::Other => COULD_NOT_CONNECT,
+            ConnectReason::TimedOut { after } => {
+                let secs = after.as_secs();
+                return Cow::Owned(format!("the server did not answer within {secs} s."));
+            }
+            ConnectReason::HostNotFound => "the host name could not be looked up.",
+            ConnectReason::NothingListens => "nothing accepts connections there.",
+            ConnectReason::LoginRefused => "the server refused the login.",
+            ConnectReason::NoDatabase => "the database does not exist.",
+            ConnectReason::DatabaseNotOpened => {
+                "the server could not open the database: it may not exist, be offline, or be closed to this login."
+            }
+            ConnectReason::TooManyConnections => "too many connections are open.",
+            ConnectReason::SshSettings => SSH_SETTINGS,
+        })
+    }
+
+    /// [`ConnectReason::sentence`] about a proxy, so nobody looks for the fault in the database's
+    /// own host. The causes that only a server or `ssh` gives are no fault of a proxy.
+    fn proxy_sentence(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            ConnectReason::TimedOut { after } => {
+                let secs = after.as_secs();
+                return Cow::Owned(format!("the proxy did not answer within {secs} s."));
+            }
+            ConnectReason::HostNotFound => "the proxy's host name could not be looked up.",
+            ConnectReason::NothingListens => "nothing accepts connections at the proxy.",
+            ConnectReason::Other
+            | ConnectReason::LoginRefused
+            | ConnectReason::NoDatabase
+            | ConnectReason::DatabaseNotOpened
+            | ConnectReason::TooManyConnections
+            | ConnectReason::SshSettings => COULD_NOT_CONNECT,
+        })
+    }
+}
+
 impl ConnectError {
+    /// The cause this error names, for the tests.
+    #[cfg(test)]
+    pub(crate) fn cause(&self) -> ConnectReason {
+        match self {
+            ConnectError::Open { cause, .. }
+            | ConnectError::SshConnect { cause, .. }
+            | ConnectError::ProxyConnect { cause, .. } => *cause,
+            ConnectError::Refused { .. } => ConnectReason::NothingListens,
+            ConnectError::NotFound { .. }
+            | ConnectError::Tls { .. }
+            | ConnectError::TlsFile { .. }
+            | ConnectError::InvalidTimeout { .. }
+            | ConnectError::Unsupported { .. }
+            | ConnectError::LoginInField { .. }
+            | ConnectError::SshAuth { .. }
+            | ConnectError::SshUnsupported { .. }
+            | ConnectError::SshHostKeyUnknown { .. }
+            | ConnectError::SshHostKeyChanged { .. }
+            | ConnectError::SshTunnel { .. }
+            | ConnectError::SshPromptUnavailable { .. }
+            | ConnectError::SshPromptCancelled { .. }
+            | ConnectError::SshPromptTimedOut { .. }
+            | ConnectError::ProxyAuth { .. }
+            | ConnectError::AiAccess { .. } => ConnectReason::Other,
+        }
+    }
+
     /// This error as `conn` may show it: unchanged, or, with a flagged field, its kind and address
     /// with fixed words in place of its message. Every variant is built anew and each field named,
     /// so a new one does not compile until it says what it may show.
@@ -53,21 +127,25 @@ impl ConnectError {
         };
         let because = because(field);
         let say = |what: &str| format!("{what} {because}");
-        let failed = || say("could not connect.");
+        let failed = || say(COULD_NOT_CONNECT);
+        let told = |cause: ConnectReason| say(&cause.sentence());
         let unable = || say("the connection needs something Dbento can't do.");
         match self {
             ConnectError::NotFound { path } => ConnectError::NotFound {
                 path: file_shown(conn, &path),
             },
-            ConnectError::Open { message } => {
+            ConnectError::Open { message, cause } => {
                 drop(message);
-                ConnectError::Open { message: failed() }
+                ConnectError::Open {
+                    message: told(cause),
+                    cause,
+                }
             }
             ConnectError::Refused { address, message } => {
                 drop(message);
                 ConnectError::Refused {
                     address: address_shown(FieldKind::Host, &address),
-                    message: say("nothing accepts connections there."),
+                    message: told(ConnectReason::NothingListens),
                 }
             }
             ConnectError::Tls { host, message } => {
@@ -97,11 +175,16 @@ impl ConnectError {
                 ConnectError::Unsupported { reason: unable() }
             }
             ConnectError::LoginInField { field } => ConnectError::LoginInField { field },
-            ConnectError::SshConnect { address, message } => {
+            ConnectError::SshConnect {
+                address,
+                message,
+                cause,
+            } => {
                 drop(message);
                 ConnectError::SshConnect {
                     address: address_shown(FieldKind::SshHost, &address),
-                    message: failed(),
+                    message: told(cause),
+                    cause,
                 }
             }
             ConnectError::SshAuth {
@@ -167,11 +250,16 @@ impl ConnectError {
                     tried: String::new(),
                 }
             }
-            ConnectError::ProxyConnect { address, message } => {
+            ConnectError::ProxyConnect {
+                address,
+                message,
+                cause,
+            } => {
                 drop(message);
                 ConnectError::ProxyConnect {
                     address: address_shown(FieldKind::Host, &address),
-                    message: failed(),
+                    message: say(&cause.proxy_sentence()),
+                    cause,
                 }
             }
             ConnectError::ProxyAuth { address } => ConnectError::ProxyAuth {

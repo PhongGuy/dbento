@@ -31,7 +31,7 @@ fn count(c: &Connection) -> i64 {
 
 fn open_message(r: Result<super::Lease, ConnectError>) -> String {
     match r {
-        Err(ConnectError::Open { message }) => message,
+        Err(ConnectError::Open { message, .. }) => message,
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("opened"),
     }

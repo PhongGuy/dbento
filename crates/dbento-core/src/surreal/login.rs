@@ -42,18 +42,16 @@ pub(crate) fn version_check(
     target: &str,
 ) -> Result<(Version, Option<String>), ConnectError> {
     let Some(version) = server_version(text) else {
-        return Err(ConnectError::Open {
-            message: format!("{target}: cannot read the server version {text:?}"),
-        });
+        return Err(ConnectError::open(format!(
+            "{target}: cannot read the server version {text:?}"
+        )));
     };
     if version < FLOOR {
-        return Err(ConnectError::Open {
-            message: format!(
-                "{target}: SurrealDB {}.{}.{} is below the minimum {}.{}.{}, where streaming \
+        return Err(ConnectError::open(format!(
+            "{target}: SurrealDB {}.{}.{} is below the minimum {}.{}.{}, where streaming \
                  starts",
-                version.0, version.1, version.2, FLOOR.0, FLOOR.1, FLOOR.2
-            ),
-        });
+            version.0, version.1, version.2, FLOOR.0, FLOOR.1, FLOOR.2
+        )));
     }
     let name = text.strip_prefix("surrealdb-").unwrap_or(text);
     let warning = (version.0 > KNOWN_MAJOR || name.contains('-')).then(|| {
@@ -85,9 +83,9 @@ pub(crate) fn identity_of(token: &Wire) -> Result<Identity, ConnectError> {
         });
     }
     let Some(Wire::Text(name)) = field(token, "ID") else {
-        return Err(ConnectError::Open {
-            message: "the login's token has no ID claim".to_owned(),
-        });
+        return Err(ConnectError::open(
+            "the login's token has no ID claim".to_owned(),
+        ));
     };
     let level = match (field(token, "NS"), field(token, "DB")) {
         (Some(_), Some(_)) => AuthLevel::Database,
@@ -147,12 +145,10 @@ pub(crate) fn read_only_level(
         Ok(Role::Viewer) => Ok(Some(ReadOnlyEnforcement::Database)),
         Ok(_) | Err(_) if requested => Ok(Some(ReadOnlyEnforcement::BestEffort)),
         Ok(_) => Ok(None),
-        Err(why) => Err(ConnectError::Open {
-            message: format!(
-                "{target}: cannot read this login's role ({why}), and without it a swallowed \
+        Err(why) => Err(ConnectError::open(format!(
+            "{target}: cannot read this login's role ({why}), and without it a swallowed \
                  write would look like success; set read_only = true to connect anyway"
-            ),
-        }),
+        ))),
     }
 }
 
@@ -295,9 +291,7 @@ pub(crate) async fn login(
     requested: bool,
 ) -> Result<Login, ConnectError> {
     let target = conn.display_target();
-    let open = |message: String| ConnectError::Open {
-        message: format!("{target}: {message}"),
-    };
+    let open = |message: String| ConnectError::open(format!("{target}: {message}"));
     let reply = rpc
         .call("version", &[], None)
         .await
@@ -382,13 +376,13 @@ async fn signin(
     rpc.call("signin", &[Param::Object(fields)], None)
         .await
         .map(drop)
-        .map_err(|e| ConnectError::Open {
-            message: format!(
+        .map_err(|e| {
+            ConnectError::open(format!(
                 "{target}: {}; check the password, and that the user exists at auth_level {} \
                  in namespace {namespace:?}, database {database:?}",
                 wire_message(e),
                 level.name()
-            ),
+            ))
         })
 }
 

@@ -465,7 +465,9 @@ async fn a_jump_host_that_cannot_reach_the_next_hop_names_both() {
     r.port = 2;
     let next = format!("{}:2", c.inner.alias());
     match c.open(&r, &password(SSH_PASSWORD)).await {
-        Err(ConnectError::SshConnect { address, message }) => {
+        Err(ConnectError::SshConnect {
+            address, message, ..
+        }) => {
             assert_eq!(address, next, "the hop that could not be reached");
             let says = format!(
                 "jump host {} would not open a channel to {next}",
@@ -508,7 +510,9 @@ async fn a_closed_first_hop_is_named_as_jump_host_1_of_1() {
         true,
     )];
     match SshChainCheck::open(conn, &r, &env, &password("x")).await {
-        Err(ConnectError::SshConnect { address, message }) => {
+        Err(ConnectError::SshConnect {
+            address, message, ..
+        }) => {
             assert_eq!(
                 address,
                 format!("127.0.0.1:{closed}"),

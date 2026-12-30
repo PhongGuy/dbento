@@ -421,9 +421,7 @@ impl Rpc {
 }
 
 fn open_error(conn: &ConnectionConfig, message: String) -> ConnectError {
-    ConnectError::Open {
-        message: format!("{}: {message}", conn.display_target()),
-    }
+    ConnectError::open(format!("{}: {message}", conn.display_target()))
 }
 
 // The wrong pairing of `ws` and `wss` fails in two ways, and neither says "wrong scheme", so

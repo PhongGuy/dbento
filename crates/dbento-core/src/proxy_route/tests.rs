@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{PROXY_CONNECT_TIMEOUT, Protocol, ProxyRoute};
-use crate::{ConnectError, Secret};
+use crate::{ConnectError, ConnectReason, Secret};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const PW: &str = "s3cret-Pw";
@@ -308,6 +308,8 @@ async fn a_proxy_that_stalls_mid_handshake_times_out() {
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(3), "{protocol:?}");
         assert_eq!(message(&e), "timed out", "{protocol:?}");
+        let after = Duration::from_millis(300);
+        assert_eq!(e.cause(), ConnectReason::TimedOut { after }, "{protocol:?}");
     }
 }
 
@@ -325,6 +327,10 @@ async fn an_unreachable_proxy_names_its_address() {
         )),
         "{e}"
     );
+    assert_eq!(e.cause(), ConnectReason::NothingListens);
+    let unknown = ProxyRoute::new(Protocol::Http, "dbento.invalid", 1, None, None);
+    let e = refused(&unknown, "db", 5432).await;
+    assert_eq!(e.cause(), ConnectReason::HostNotFound, "{e:?}");
 }
 
 #[tokio::test]

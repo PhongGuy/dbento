@@ -402,6 +402,35 @@ impl std::fmt::Display for TlsSetting {
     }
 }
 
+/// Why a connect failed, as far as a code or a type told. It holds no text, so it can be named
+/// where a server's or a driver's words are withheld.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectReason {
+    /// Nothing more is known.
+    #[default]
+    Other,
+    /// No answer came in time.
+    TimedOut {
+        /// How long Dbento waited.
+        after: Duration,
+    },
+    /// The host name could not be looked up: it is unknown, or no name server answered.
+    HostNotFound,
+    /// Nothing accepts connections at the address.
+    NothingListens,
+    /// The server refused the user or the password.
+    LoginRefused,
+    /// The server has no such database.
+    NoDatabase,
+    /// The server could not open the database, and does not say why.
+    DatabaseNotOpened,
+    /// The server, the database or the login has all the connections it may have.
+    TooManyConnections,
+    /// The SSH settings could not be read.
+    SshSettings,
+}
+
 /// Why [`connect`] failed.
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -417,6 +446,8 @@ pub enum ConnectError {
     Open {
         /// The engine's message.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// Nothing accepted the connection at the server's address: the server is down or
     /// listens elsewhere. It reads as `Open` does, so only the variant tells them apart.
@@ -478,6 +509,8 @@ pub enum ConnectError {
         address: String,
         /// What failed.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// The SSH server refused the login, or nothing was there to log in with.
     #[error("SSH login failed: {message}")]
@@ -552,6 +585,8 @@ pub enum ConnectError {
         address: String,
         /// What failed, in Dbento's words; nothing the proxy sent is quoted.
         message: String,
+        /// Why, as far as a code or a type told.
+        cause: ConnectReason,
     },
     /// The proxy refused the login, or wants one and none is configured.
     #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
@@ -581,6 +616,16 @@ pub enum ConnectError {
         /// What the check found.
         error: AiAccessError,
     },
+}
+
+impl ConnectError {
+    /// `Open` with a cause nobody knows.
+    pub(crate) fn open(message: impl Into<String>) -> ConnectError {
+        ConnectError::Open {
+            message: message.into(),
+            cause: ConnectReason::Other,
+        }
+    }
 }
 
 /// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.
@@ -641,18 +686,39 @@ fn host_key_refusal(
     }
 }
 
-/// Whether a refused TCP connect sits anywhere in `e`'s chain of sources.
-pub(crate) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(e);
-    while let Some(c) = cause {
-        if c.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-        {
-            return true;
-        }
-        cause = c.source();
+/// The cause that the kind or the OS code of `e` names. Its text is never read.
+pub(crate) fn io_cause(e: &std::io::Error) -> ConnectReason {
+    if e.kind() == std::io::ErrorKind::ConnectionRefused {
+        ConnectReason::NothingListens
+    } else if lookup_failed(e) {
+        ConnectReason::HostNotFound
+    } else {
+        ConnectReason::Other
     }
-    false
+}
+
+/// Whether `e` is a failed name lookup. The standard library has no public kind for one: it comes
+/// without an OS code, and with the kind that a code unknown to it gets.
+#[cfg(not(windows))]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    let unknown = std::io::Error::from_raw_os_error(i32::MAX).kind();
+    e.raw_os_error().is_none() && e.kind() == unknown
+}
+
+/// Whether `e` is a failed name lookup: WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY or
+/// WSANO_DATA.
+#[cfg(windows)]
+fn lookup_failed(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(11001..=11004))
+}
+
+/// The first cause an I/O error in `e`'s chain of sources names.
+pub(crate) fn dial_cause(e: &(dyn std::error::Error + 'static)) -> ConnectReason {
+    std::iter::successors(Some(e), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .map(io_cause)
+        .find(|cause| *cause != ConnectReason::Other)
+        .unwrap_or_default()
 }
 
 /// Why a MySQL or MariaDB session ended when it was lost inside a transaction that had written.

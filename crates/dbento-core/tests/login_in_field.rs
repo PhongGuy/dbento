@@ -10,7 +10,7 @@ use dbento_core::{
     probe_host_key, proxy_secret_for, release_secret, resolve_ssh, secret_hint_for,
     ssh_channel_check,
 };
-use dbento_testkit::{closed_port, pg_db};
+use dbento_testkit::{closed_port, mysql_db, pg_db};
 
 const CANARY: &str = "hunter2";
 
@@ -160,14 +160,19 @@ async fn a_flagged_host_behind_ssh_is_not_refused() {
     assert_eq!(
         e.to_string(),
         format!(
-            "cannot reach the SSH server 127.0.0.1:{port}: could not connect. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
+            "cannot reach the SSH server 127.0.0.1:{port}: nothing accepts connections there. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
         )
     );
     let proxied = workspace(&format!(
         "{flagged}\nproxy = {{ type = \"http\", host = \"127.0.0.1\", port = {port} }}"
     ));
     let e = failed(open(&proxied, SessionOptions::default()).await);
-    assert!(matches!(e, ConnectError::ProxyConnect { .. }), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "cannot reach the database through the proxy 127.0.0.1:{port}: nothing accepts connections at the proxy. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
+        )
+    );
 }
 
 #[cfg(unix)]
@@ -220,8 +225,32 @@ async fn a_70_byte_user_cut_by_postgres_does_not_leak() {
     );
     assert_eq!(
         failed(opened.await).to_string(),
-        "cannot open the database: could not connect. The error message is withheld, because `user` may hold a password."
+        "cannot open the database: the server refused the login. The error message is withheld, because `user` may hold a password."
     );
+}
+
+#[tokio::test]
+async fn a_refused_login_is_named_for_a_flagged_user() {
+    let (pg, my) = tokio::join!(pg_db(), mysql_db());
+    // The user exists, as MySQL asks an unknown one for a sign-in method the driver may not have.
+    let user = my.login("app:hunter2").await;
+    let servers = [
+        ("postgres", pg.host(), pg.port(), pg.database()),
+        ("mysql", my.host(), my.port(), my.database()),
+    ];
+    for (engine, host, port, database) in servers {
+        let ws = workspace(&format!(
+            "engine = \"{engine}\"\nhost = \"{host}\"\nport = {port}\nuser = \"{user}\"\ndatabase = \"{database}\"\ntls = \"off\""
+        ));
+        let conn = ws.declared("c").unwrap();
+        let wrong = Some(Secret::new("wrong"));
+        let e = failed(connect(&ws, conn, wrong, SessionOptions::default()).await);
+        assert_eq!(
+            e.to_string(),
+            "cannot open the database: the server refused the login. The error message is withheld, because `user` may hold a password.",
+            "{engine}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -294,4 +323,87 @@ fn a_flagged_proxy_host_is_refused_on_every_way_to_an_ssh_server() {
             "{e:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn unreadable_ssh_settings_are_named() {
+    let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/config"), "Host b\n  Port hunter2\n").unwrap();
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(SshEnv::new(
+        SshHome::new(home.path(), "tester"),
+        StatePaths::in_dir(state.path()).ssh_known_hosts,
+    ));
+    let ws = workspace(
+        "engine = \"postgres\"\nhost = \"db\"\nuser = \"app:hunter2\"\ndatabase = \"d\"\nssh = { host = \"b\" }",
+    );
+    assert_eq!(
+        failed(open(&ws, opts).await).to_string(),
+        "cannot reach the SSH server b: the SSH settings could not be read. The error message is withheld, because `user` may hold a password."
+    );
+}
+
+/// How a connect to `port` with a flagged user fails.
+async fn flagged_at(engine: &str, port: u16) -> String {
+    let ws = workspace(&format!(
+        "engine = \"{engine}\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"app:hunter2\"\ndatabase = \"0\"\ntls = \"off\""
+    ));
+    let conn = ws.declared("c").unwrap();
+    let secret = Some(Secret::new("pw"));
+    failed(connect(&ws, conn, secret, SessionOptions::default()).await).to_string()
+}
+
+#[tokio::test]
+async fn a_timeout_and_a_closed_port_are_named() {
+    const W: &str = "The error message is withheld, because `user` may hold a password.";
+    // It takes the connection into its backlog and never says a word.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let engines = ["postgres", "mysql", "redis"];
+    let (pg, my, redis) = tokio::join!(
+        flagged_at(engines[0], port),
+        flagged_at(engines[1], port),
+        flagged_at(engines[2], port)
+    );
+    for (engine, late) in engines.into_iter().zip([pg, my, redis]) {
+        assert_eq!(
+            late,
+            format!("cannot open the database: the server did not answer within 10 s. {W}"),
+            "{engine}"
+        );
+        assert_eq!(
+            flagged_at(engine, closed_port()).await,
+            format!("cannot open the database: nothing accepts connections there. {W}"),
+            "{engine}"
+        );
+    }
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_mongodb_login_is_refused_only_by_the_server() {
+    use dbento_core::{HintAudience, MemoryStore, secret_hint_for};
+    const W: &str = "The error message is withheld, because `uri` may hold a password.";
+    let db = dbento_testkit::mongo_db().await;
+    let uri = db.uri(dbento_testkit::MgUser::Anonymous);
+    let uri = uri.replacen("mongodb://", "mongodb://app%3Ahunter2@", 1);
+    let ws = workspace(&format!("engine = \"mongodb\"\nuri = \"{uri}\""));
+    let conn = ws.declared("c").unwrap();
+    let at = |secret| connect(&ws, conn, secret, SessionOptions::default());
+    // Without a password the driver gives up by itself, and no login is sent.
+    assert_eq!(
+        failed(at(None).await).to_string(),
+        format!("cannot open the database: could not connect. {W}")
+    );
+    assert_eq!(
+        secret_hint_for(&ws, conn, &MemoryStore::new(), HintAudience::App).as_deref(),
+        Some(
+            "no password is saved for 'c': edit the connection to enter it, or set DBENTO_SECRET_C"
+        )
+    );
+    assert_eq!(
+        failed(at(Some(Secret::new("wrong"))).await).to_string(),
+        format!("cannot open the database: the server refused the login. {W}")
+    );
 }

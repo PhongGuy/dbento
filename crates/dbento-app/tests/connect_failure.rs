@@ -40,6 +40,7 @@ fn a_refused_connection_points_at_the_server() {
 fn other_failures_have_no_hint() {
     let open = ConnectError::Open {
         message: "password authentication failed".into(),
+        cause: dbento_core::ConnectReason::Other,
     };
     assert_eq!(
         fix_hint(ConnectCause::Connect(&open)),
