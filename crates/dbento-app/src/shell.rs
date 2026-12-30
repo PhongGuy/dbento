@@ -7500,6 +7500,8 @@ impl Shell {
         // A new connection has no old passphrase slot, so its key comes from the written plan.
         let passphrase_from = base
             .key_passphrase_target(old_name)
+            let memory = cx.default_global::<ParamMemory>();
+            memory.folder_moved(plan.workspace().dir(), &from, &to);
             .or_else(|| plan.workspace().key_passphrase_target(name));
         // Open tabs follow the moved folder before install, so no reload reads them as deleted.
         if let (Some(Ok(())), Some((old, new))) = (&moved, &renamed) {

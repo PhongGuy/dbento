@@ -1,7 +1,7 @@
 //! The query parameter values a tab or file was last run with, kept for this process only.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dbento_core::ParamValues;
 use gpui_kit::Global;
@@ -51,6 +51,23 @@ impl ParamMemory {
         }
         if let Some(values) = self.values.remove(from) {
             self.values.insert(to, values);
+        }
+    }
+
+    /// The files under folder `from` of `workspace` were moved to under `to`: their values go
+    /// along, so a new file at an old path is offered none.
+    pub fn folder_moved(&mut self, workspace: &Path, from: &Path, to: &Path) {
+        let moved = |key: &MemoryKey| match key {
+            MemoryKey::File { workspace: w, path } if w == workspace => {
+                let path = to.join(path.strip_prefix(from).ok()?);
+                let workspace = w.clone();
+                Some((key.clone(), MemoryKey::File { workspace, path }))
+            }
+            MemoryKey::File { .. } | MemoryKey::Tab(_) => None,
+        };
+        let moves: Vec<_> = self.values.keys().filter_map(moved).collect();
+        for (old, new) in moves {
+            self.moved(&old, new);
         }
     }
 }
