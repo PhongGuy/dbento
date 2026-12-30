@@ -572,9 +572,11 @@ fn card_beside<B: IntoElement + Styled + 'static>(
             let (_, hitbox) = spots.iter().find(|(at, _)| *at == entry)?;
             Some(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
         };
+        // Windows sends no exit event, only a redraw with the window no longer hovered.
+        let left = cfg!(target_os = "windows") && !window.is_window_hovered();
         let shown = rail.update(cx, |rail, _| {
             let under = rail.card.hovered().and_then(spot);
-            if under.is_some_and(|icon| !icon.contains(&window.mouse_position())) {
+            if left || under.is_some_and(|icon| !icon.contains(&window.mouse_position())) {
                 rail.card.lose_pointer();
             }
             rail.card.shown()
