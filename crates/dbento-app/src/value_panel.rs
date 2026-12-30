@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use dbento_core::{CellRef, EditValue};
+use dbento_core::{CellRef, EditValue, display_key};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -20,6 +20,7 @@ use crate::export::land_error_text;
 use crate::objects::size_words;
 use crate::open_work::{self, Work};
 use crate::query_tab::QueryTab;
+use crate::record::row_title;
 use crate::results_pane::CursorCell;
 use crate::scroll::scroll_list;
 use crate::shell::panel_box;
@@ -107,6 +108,20 @@ struct Target {
     at: CursorCell,
     run: u64,
     row_id: Option<u64>,
+}
+
+// The cell a Save to file began on, and what its failure calls it.
+struct Saved {
+    target: Target,
+    order: Option<((usize, bool), u64)>,
+    place: String,
+}
+
+// How result `stmt` is sorted in the grid and over how many rows, since a new sort or more rows
+// under one put another cell in the same place; None in loaded order.
+fn local_order(m: &TabModel, stmt: usize) -> Option<((usize, bool), u64)> {
+    let store = &m.results().get(stmt)?.store;
+    store.local_sort().map(|sort| (sort, store.rows()))
 }
 
 // A cell's identity, cheap to compare on every notify: the run, the staged edits' stamp, the
@@ -574,6 +589,22 @@ impl ValuePanel {
         };
         self.file_error = None;
         cx.notify();
+        let run = key.run;
+        // Named now, since the result may be gone by the time the save fails.
+        let m = model.read(cx);
+        let column = (m.results().get(at.stmt))
+            .and_then(|r| r.store.columns().get(at.col))
+            .map_or("", |c| c.name());
+        let saved = Saved {
+            target: Target {
+                model: model.entity_id(),
+                at,
+                run,
+                row_id,
+            },
+            order: local_order(m, at.stmt),
+            place: format!("{}, {}", display_key(column), row_title(at.row)),
+        };
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
         let reply = cx.prompt_for_new_path(&dir, Some(name));
         cx.spawn_in(window, async move |this, cx| {
@@ -583,19 +614,20 @@ impl ValuePanel {
                 Ok(Err(e)) => {
                     let why = format!("Could not save the file: {e}");
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.save_failed(this.generation, why, window, cx);
+                        this.save_failed(&saved, why, window, cx);
                     });
                     return;
                 }
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                let row = draft_row(m, at.row, row_id).filter(|_| m.run_id() == key.run)?;
+                let row = draft_row(m, at.row, row_id)
+                    .filter(|_| m.run_id() == run && local_order(m, at.stmt) == saved.order)?;
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.save_failed(this.generation, RESULT_CHANGED.to_owned(), window, cx);
+                    this.save_failed(&saved, RESULT_CHANGED.to_owned(), window, cx);
                 });
                 return;
             };
@@ -604,9 +636,8 @@ impl ValuePanel {
                 |f| f.to_string_lossy().into_owned(),
             );
             // The write outlives the tab and the panel's cell, but not the window.
-            let Ok((at, held)) = this.update_in(cx, |this, window, cx| {
-                let work = Work::ValueFile(file.clone());
-                (this.generation, open_work::hold(work, |_| true, window, cx))
+            let Ok(held) = this.update_in(cx, |_, window, cx| {
+                open_work::hold(Work::ValueFile(file.clone()), |_| true, window, cx)
             }) else {
                 return;
             };
@@ -629,7 +660,7 @@ impl ValuePanel {
                     };
                     ui::notice(window, cx, notice);
                 }
-                Err(why) => this.save_failed(at, why, window, cx),
+                Err(why) => this.save_failed(&saved, why, window, cx),
             });
         })
         .detach();
@@ -730,14 +761,49 @@ impl ValuePanel {
             && draft_row(m, d.at.row, d.row_id) == draft_row(m, target.at.row, target.row_id)
     }
 
-    // Says why a save begun on generation `at` failed: on the error line while the panel still
-    // shows that value, else in a notice.
-    fn save_failed(&mut self, at: u64, why: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && self.generation == at {
+    // Says why saving the cell `saved` failed: under the value while the panel still shows that
+    // cell of that result, or nothing since its row went; else in a notice naming it.
+    fn save_failed(
+        &mut self,
+        saved: &Saved,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open && self.still_on(saved, cx) {
             return self.file_failed(why, cx);
         }
-        let kind = ui::NoticeKind::Warning;
-        ui::notice(window, cx, ui::Notice { text: why, kind });
+        let notice = ui::Notice {
+            text: format!("{why} ({})", saved.place),
+            kind: ui::NoticeKind::Warning,
+        };
+        ui::notice(window, cx, notice);
+    }
+
+    // Whether the panel is where it was when `saved` was: on that very cell, found by id on an
+    // inserted row, or empty because that row is gone from the same result.
+    fn still_on(&self, saved: &Saved, cx: &App) -> bool {
+        let Target {
+            model: asked,
+            at: was,
+            run,
+            row_id,
+        } = saved.target;
+        let Some(model) = self.followed_model(cx) else {
+            return false;
+        };
+        let m = model.read(cx);
+        if model.entity_id() != asked
+            || m.run_id() != run
+            || local_order(m, was.stmt) != saved.order
+        {
+            return false;
+        }
+        let row = draft_row(m, was.row, row_id);
+        match self.showing {
+            None => row.is_none(),
+            Some(at) => row.is_some_and(|row| at == CursorCell { row, ..was }),
+        }
     }
 
     // Shows why a Save or Replace from file did nothing.

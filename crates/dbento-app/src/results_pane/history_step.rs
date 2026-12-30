@@ -8,6 +8,17 @@ use super::ResultsPane;
 use crate::grid::data_col;
 use crate::ui;
 
+/// What an open editor's text waits for.
+#[derive(Clone, Copy)]
+enum Holds {
+    /// Only for being staged.
+    Stages,
+    /// For a correction.
+    Wrong,
+    /// For its row, which is marked for deletion.
+    Deleted,
+}
+
 impl ResultsPane {
     /// Steps the staged edits back, or forward when `redo`. While a cell or field editor is
     /// open the step waits, as it could change the value being edited, and a notice says so
@@ -26,6 +37,32 @@ impl ResultsPane {
             .update(cx, |m, cx| if redo { m.redo(cx) } else { m.undo(cx) });
     }
 
+    /// Closes the cell editor, staging its text when `stage`; the keys go to the grid only when
+    /// they were in that editor.
+    pub(super) fn close_cell(&mut self, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = window.focused(cx);
+        let own = self.cell_editor.read(cx).focus_handle(cx);
+        self.finish_edit(stage, false, window, cx);
+        if let Some(keys) = keys.filter(|keys| *keys != own) {
+            keys.focus(window, cx);
+        }
+    }
+
+    /// Closes the cell editor and every form's open field unstaged and without a notice: the
+    /// user agreed to lose their text.
+    pub fn discard_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_cell(false, window, cx);
+        for form in self.forms().collect::<Vec<_>>() {
+            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+        }
+    }
+
+    // Tells the model whether new rows would take an open cell with them.
+    pub(super) fn note_cell(&self, open: bool, cx: &mut Context<Self>) {
+        let pane = cx.entity_id();
+        self.model.update(cx, |m, _| m.note_editor(pane, open));
+    }
+
     /// Why the next step waits: the open field's column, how many more are open, and what to do
     /// with them, which goes by the first one's text. None with no step to take or no field open.
     pub(super) fn step_held(&self, redo: bool, cx: &App) -> Option<String> {
@@ -36,10 +73,24 @@ impl ResultsPane {
         } else {
             Vec::new()
         };
-        let ((first, stages), rest) = open.split_first()?;
+        let ((first, holds), rest) = open.split_first()?;
+        let verb = if redo { "Redo" } else { "Undo" };
+        let stages = &match holds {
+            Holds::Deleted => {
+                let (more, them) = match rest.len() {
+                    0 => (String::new(), "it"),
+                    n => (format!(" {n} more fields are open."), "each"),
+                };
+                return Some(format!(
+                    "{verb} waits for the open field \"{first}\", whose row is marked for \
+                     deletion.{more} Press Escape in {them} or use Revert row first."
+                ));
+            }
+            Holds::Stages => true,
+            Holds::Wrong => false,
+        };
         // Enter types a line break in some fields, so no key is named.
         let act = if *stages { "Stage" } else { "Correct" };
-        let verb = if redo { "Redo" } else { "Undo" };
         Some(match rest.len() {
             0 => {
                 let it = if *stages { "it" } else { "its text" };
@@ -73,25 +124,29 @@ impl ResultsPane {
     }
 
     // The column of the open cell editor, then of each form's open field, as names to show, each
-    // with whether its text could be staged.
-    fn open_columns(&self, cx: &App) -> Vec<(String, bool)> {
+    // with what its text waits for.
+    fn open_columns(&self, cx: &App) -> Vec<(String, Holds)> {
         // The cell editor only ever opens on the browse result, which is result 0.
         let cell = self.editing.and_then(|(_, col)| data_col(col));
         // A cell takes any text.
-        let cell = cell.map(|col| (0, col, true));
+        let cell = cell.map(|col| (0, col, Holds::Stages));
         let fields = self.forms().filter_map(|form| {
             let form = form.read(cx);
-            form.editing()
-                .map(|col| (form.shown().0, col, form.stages(cx)))
+            let holds = match form.stages(cx) {
+                true => Holds::Stages,
+                false if form.held_by_deletion(cx) => Holds::Deleted,
+                false => Holds::Wrong,
+            };
+            form.editing().map(|col| (form.shown().0, col, holds))
         });
         let results = self.model.read(cx).results();
         (cell.into_iter().chain(fields))
-            .map(|(stmt, col, stages)| {
+            .map(|(stmt, col, holds)| {
                 let columns = results.get(stmt).map(|r| r.store.columns());
                 let name = columns.and_then(|c| c.get(col)).map(|c| c.name());
                 // A field whose column is gone still holds the step, so it goes by number.
                 let name = name.map_or_else(|| format!("column {}", col + 1), display_key);
-                (name, stages)
+                (name, holds)
             })
             .collect()
     }

@@ -162,14 +162,18 @@ fn an_inserted_row_count_change_drops_the_open_field_unstaged(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn a_rerun_drops_the_open_field_unstaged(cx: &mut TestAppContext) {
+fn a_rerun_asks_about_the_open_field_and_discard_drops_it(cx: &mut TestAppContext) {
     let o = record(cx, "t", T_SQL);
     click(cx, &o, ("record-value", 1usize));
     type_text(cx, &o, "q");
     let run_id = o.model(cx).read_with(cx, |m, _| m.run_id());
     o.run(cx, T_SQL);
+    let run = |cx: &mut TestAppContext| o.model(cx).read_with(cx, |m, _| m.run_id());
+    assert_eq!(run(cx), run_id, "it waits for the answer");
+    assert_eq!(staged(cx, &o, 0, 1), Some(EditValue::Text("q".into())));
+    click(cx, &o, "discard-edits");
     o.idle(cx);
-    assert_ne!(o.model(cx).read_with(cx, |m, _| m.run_id()), run_id);
+    assert_ne!(run(cx), run_id);
     assert_eq!(form(cx, &o).read_with(cx, |f, _| f.editing()), None);
     assert!(!present(cx, o.win, "record-editor"));
     assert_eq!(staged(cx, &o, 0, 1), None);

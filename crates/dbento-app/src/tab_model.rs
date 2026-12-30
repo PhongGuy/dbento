@@ -21,7 +21,7 @@ use dbento_core::{
     browse_sql, changes_session, keyset_fits, keyset_refusal, render_sql, render_sql_loaded,
     result_ranges, statement_count,
 };
-use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
+use gpui_kit::{App, Context, Entity, EntityId, EventEmitter, Pixels, Task};
 
 use crate::browse::{self, BrowseEvent, BrowseState, EditBlock};
 use crate::catalog::catalog_options;
@@ -52,12 +52,16 @@ use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
 mod late_write;
+mod quit_end;
 mod tab_close;
 mod tab_count;
 mod tab_filter;
+mod tab_question;
 mod tab_txn;
 
 use tab_filter::{Refusal, filtered, not_editable_reason};
+
+pub(crate) use tab_question::showing;
 
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
@@ -469,6 +473,10 @@ pub enum Discard {
     Close(usize),
     /// Showing this table, described while the edits were staged.
     Open(RelationRef),
+    /// Sorting the loaded rows of this statement by this column, as `sort_loaded` takes them.
+    SortLoaded(usize, usize, Option<bool>),
+    /// Running the last text again, with the next row limit when true.
+    Rerun(bool),
 }
 
 /// A run waiting on values for its placeholders.
@@ -487,8 +495,14 @@ pub struct ParamAsk {
 pub struct PendingDiscard {
     /// Distinguishes successive questions, so a view can tell a new one from the one it showed.
     pub id: u64,
-    /// The question, `staged::discard_title` of the staged count.
+    /// The question, naming the staged count, or the open fields with nothing staged.
     pub title: String,
+    /// The sentences below it.
+    pub detail: String,
+    /// How many open fields it names, whose text cannot be staged.
+    pub fields: usize,
+    /// False until the view has staged what the open editors hold; only then is it asked.
+    pub settled: bool,
     /// What Discard goes on to do.
     pub action: Discard,
 }
@@ -900,6 +914,10 @@ pub struct TabModel {
     finish_run: u64,
     discard: Option<PendingDiscard>,
     discards: u64,
+    /// The load on its way keeps the browse shown when its table cannot be described.
+    stays_if_unfound: bool,
+    /// The views with an open cell or field editor over this tab's rows.
+    editors: HashSet<EntityId>,
     /// The continuation the current run is, if any; a new run or a retired runner clears it.
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
@@ -1163,6 +1181,8 @@ impl TabModel {
             finish_run: 0,
             discard: None,
             discards: 0,
+            stays_if_unfound: false,
+            editors: HashSet::new(),
             append: None,
             kept_next: Vec::new(),
             rerun_due: false,
@@ -1722,6 +1742,13 @@ impl TabModel {
         self.closed = true;
         self.lost_settings = false;
         closing
+    }
+
+    /// Takes a `close` back, leaving the tab as `disconnect` does; nothing on an open model.
+    pub fn reopen(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.closed) {
+            drop(self.disconnect(cx));
+        }
     }
 
     /// Ends the runner as `close` does but keeps the model open: `link` reads Idle and the
@@ -3218,9 +3245,16 @@ impl TabModel {
         self.not_editable = None;
         self.target_pending = Some(rel);
         self.target_browse = browse;
+        self.stays_if_unfound = false;
         self.deferred_target = None;
         self.refusal = None;
         cx.notify();
+    }
+
+    /// Has the load just asked for leave the tab on the table it shows, with a notice, when the
+    /// connection fails or changes, or the table is gone. A later load is asked for afresh.
+    pub fn stay_if_unfound(&mut self) {
+        self.stays_if_unfound = true;
     }
 
     /// Holds `rel` and `browse` so the next run loads the target and browses instead of
@@ -3402,7 +3436,8 @@ impl TabModel {
     }
 
     /// Sorts statement `stmt`'s loaded rows by data column `col` (Some(descending)) or restores
-    /// loaded order (None). False for statement 0 of a browse result, out of range, or no change.
+    /// loaded order (None). False for statement 0 of a browse result, out of range, no change, or
+    /// when it asks.
     pub fn sort_loaded(
         &mut self,
         stmt: usize,
@@ -3420,6 +3455,12 @@ impl TabModel {
         if col >= store.columns().len() || store.local_sort() == sort.map(|d| (col, d)) {
             return false;
         }
+        if !self.ask_discard(Discard::SortLoaded(stmt, col, sort), cx) {
+            return false;
+        }
+        let Some(store) = self.results.get_mut(stmt).map(|r| &mut r.store) else {
+            return false;
+        };
         match sort {
             Some(descending) => store.sort_local(col, descending),
             None => store.clear_local_sort(),
@@ -3468,11 +3509,12 @@ impl TabModel {
         self.set_browse(next, cx);
     }
 
-    /// True when nothing is staged, so a guarded action may go ahead (a question left over from
-    /// edits since dropped goes with it, and the table it asked to show). Otherwise records the
-    /// question, unless one is already pending, and returns false.
+    /// True when nothing is staged and no editor is open over the rows, so a guarded action may go
+    /// ahead (a question left over from edits since dropped goes with it, and the table it asked
+    /// to show). Otherwise records the question, unless one is already pending, and returns false.
     fn ask_discard(&mut self, action: Discard, cx: &mut Context<Self>) -> bool {
-        if self.edits.is_empty() {
+        let typed = self.typed_over(&action);
+        if self.edits.is_empty() && !typed {
             if let Some(q) = self.discard.take() {
                 if matches!(q.action, Discard::Open(_)) {
                     self.stay(cx);
@@ -3486,6 +3528,9 @@ impl TabModel {
             self.discard = Some(PendingDiscard {
                 id: self.discards,
                 title: staged::discard_title(self.edits.len()),
+                detail: tab_question::UNSAVED.to_owned(),
+                fields: 0,
+                settled: !typed,
                 action,
             });
             cx.notify();
@@ -3609,8 +3654,8 @@ impl TabModel {
 
     /// Answers question `id`. Discard performs the action and, once it took effect, clears
     /// the edits, history and banner; Keep drops the question. Returns the action; None for
-    /// a stale id, or a Discard refused under the fence. A close needs no session, so the fence
-    /// lets it through.
+    /// a stale id, or a Discard refused under the fence. A close and a sort of loaded rows need no
+    /// session, so the fence lets them through.
     pub fn answer_discard(
         &mut self,
         id: u64,
@@ -3621,11 +3666,15 @@ impl TabModel {
             return None;
         }
         // Discard would drop the edits for an action the fence refuses, so the question waits.
-        let closes = (self.discard.as_ref()).is_some_and(|q| matches!(q.action, Discard::Close(_)));
-        if discard && self.fence.is_some() && !closes {
+        let local = (self.discard.as_ref())
+            .is_some_and(|q| matches!(q.action, Discard::Close(_) | Discard::SortLoaded(..)));
+        if discard && self.fence.is_some() && !local {
             return None;
         }
         let action = self.discard.take()?.action;
+        if discard && tab_question::replaces_rows(&action) {
+            self.editors.clear();
+        }
         let answered = self.settle_discard(action, discard, cx);
         // A table that landed meanwhile waited for this answer.
         self.flush_browse(cx);
@@ -3670,6 +3719,16 @@ impl TabModel {
             }
             Discard::Edit => self.clear_browse(cx),
             Discard::Close(ix) => self.close_discarding(*ix),
+            Discard::SortLoaded(stmt, col, sort) => {
+                self.sort_loaded(*stmt, *col, *sort, cx);
+            }
+            Discard::Rerun(raise) => {
+                if *raise {
+                    self.run_again(cx);
+                } else {
+                    self.rerun(cx);
+                }
+            }
             // The caller lands the table, now that nothing is staged.
             Discard::Open(_) => {
                 self.edits.clear();
@@ -4879,8 +4938,17 @@ impl TabModel {
                     })
             }),
         };
-        let edited = self.browse.is_some() && !self.edits.is_empty();
+        // An open field holds its table as staged edits do. A reload of the same table is the
+        // app's own, so only the edits hold that back.
+        let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
+        let edited = self.browse.is_some() && (!self.edits.is_empty() || typed);
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
+        let unfound = self.stays_if_unfound
+            && self.browse.is_some()
+            && matches!(
+                landed,
+                Err(NotLanded::Failed(_) | NotLanded::Cut(LOAD_FENCED))
+            );
         match state {
             // The rows and edits shown are the browse's, so the table waits for the answer.
             Ok(state) if edited => {
@@ -4901,9 +4969,11 @@ impl TabModel {
                 self.target_browse = browse;
                 self.target_landed = Some((rel, landed));
             }
-            // Staged edits keep their table as it was, and so does an unfiltered load the user
-            // stopped, whose rows shown are still the browse's.
-            Err(refusal) if edited || cut && !filtered(&browse) && self.browse.is_some() => {
+            // Staged edits keep their table as it was, and so do a hop whose table was not found
+            // and an unfiltered load the user stopped, whose rows shown are still the browse's.
+            Err(refusal)
+                if edited || unfound || cut && !filtered(&browse) && self.browse.is_some() =>
+            {
                 // Set last, since `stay` may drop a query's rows and their notice with them.
                 self.stay(cx);
                 self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
@@ -4949,6 +5019,8 @@ impl TabModel {
     // a disconnect, starts none for that.
     fn stay(&mut self, cx: &mut Context<Self>) {
         self.restore_browse(cx);
+        // The load cleared the chip for its own table.
+        self.not_editable = self.browse.as_ref().and_then(not_editable_reason);
         self.target_landed = None;
         self.target_browse = Browse::default();
         self.stale |= std::mem::take(&mut self.announce_fresh);
@@ -5553,11 +5625,14 @@ impl TabModel {
     }
 
     /// Re-runs the run text as it was, same row limit, from the editor offset it started at.
-    /// False unless `can_rerun`.
+    /// False unless `can_rerun`, and when it asks about an open field.
     pub fn rerun(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((_, text)) = self.run_text.clone().filter(|_| self.can_rerun()) else {
             return false;
         };
+        if !self.ask_discard(Discard::Rerun(false), cx) {
+            return false;
+        }
         let (start, params) = (self.run_start, self.run_params.clone());
         self.run_at(text, start, params, cx);
         true
@@ -5582,12 +5657,15 @@ impl TabModel {
     }
 
     /// Sets the limit to `run_again_target` and re-runs the run text with `run_at`
-    /// from the editor offset it started at. False unless `can_run_again`.
+    /// from the editor offset it started at. False unless `can_run_again`, and when it asks.
     pub fn run_again(&mut self, cx: &mut Context<Self>) -> bool {
         let ready = self.can_run_again() && self.fence.is_none() && !self.commit_holds_edits();
         let Some((_, text)) = self.run_text.clone().filter(|_| ready) else {
             return false;
         };
+        if !self.ask_discard(Discard::Rerun(true), cx) {
+            return false;
+        }
         self.max_rows = self.run_again_target();
         let start = self.run_start;
         let params = self.run_params.clone();
