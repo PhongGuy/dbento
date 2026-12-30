@@ -39,6 +39,7 @@ mod carriage_return;
 mod catalog;
 mod cell_editor_away;
 mod cell_filter;
+mod cell_ways;
 mod chrome;
 mod close_other_results;
 mod close_result;
