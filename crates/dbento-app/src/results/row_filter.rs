@@ -217,6 +217,17 @@ impl ResultStore {
         self.loaded.rows - self.searched()
     }
 
+    /// The waiting rows a filter has not tested, which placing them would not show; 0 without one.
+    pub fn untested(&self) -> u64 {
+        self.passed.as_ref().map_or(0, |_| self.unsearched())
+    }
+
+    /// The waiting rows that show once the local sort has placed them; 0 under a filter, which
+    /// has to test them first.
+    pub fn unplaced(&self) -> u64 {
+        self.unsearched() - self.untested()
+    }
+
     /// Whether a search is on its way that will put another filter in force.
     pub fn awaits_other_filter(&self) -> bool {
         let shown = self.passed.as_ref().map(|p| &p.tests);

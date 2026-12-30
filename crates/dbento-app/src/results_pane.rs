@@ -279,6 +279,12 @@ pub fn match_compact(shown: u64, searched: u64) -> String {
     )
 }
 
+/// The rows of a sorted result that wait for their place: "1,000 loaded rows are being sorted in".
+pub fn sorting_in_text(waiting: u64) -> String {
+    let be = if waiting == 1 { "is" } else { "are" };
+    format!("{} {be} being sorted in", loaded_rows(waiting))
+}
+
 /// The one phrase for rows past those loaded.
 pub const MORE_ROWS: &str = "More rows available";
 
@@ -2252,13 +2258,14 @@ impl ResultsPane {
         headers: bool,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        let mut placed = None;
         let text = match self.range(cx) {
             Some(_) => {
-                let (store, block) = self.selected_block(cx)?;
+                let (store, block) = self.selected_block(&mut placed, cx)?;
                 copy_block(store, &block, format, headers)
             }
             None => {
-                let (store, sel) = self.loaded_store(cx)?;
+                let (store, sel) = self.loaded_store(&mut placed, cx)?;
                 copy_as(store, sel, format, headers)?
             }
         };
@@ -2266,13 +2273,24 @@ impl ResultsPane {
         Some(text)
     }
 
-    /// The shown result's store and the selection on its loaded rows; inserted rows have none.
-    fn loaded_store<'a>(&self, cx: &'a App) -> Option<(&'a ResultStore, TableSelection)> {
+    /// The shown result's store and the selection on its loaded rows; inserted rows have none. A
+    /// column takes in the rows that wait for their place in a sort, on a copy kept in `placed`.
+    fn loaded_store<'a>(
+        &self,
+        placed: &'a mut Option<ResultStore>,
+        cx: &'a App,
+    ) -> Option<(&'a ResultStore, TableSelection)> {
         let stmt = self.table.read(cx).delegate().stmt;
         let m = self.model.read(cx);
         let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
         let store = &m.open_result(stmt)?.store;
-        Some((store, loaded_selection(self.selection(cx), inserted)?))
+        let sel = loaded_selection(self.selection(cx), inserted)?;
+        if matches!(sel, TableSelection::Column(_)) && store.unplaced() > 0 {
+            let copy = placed.insert(store.snapshot());
+            copy.place_waiting();
+            return Some((copy, sel));
+        }
+        Some((store, sel))
     }
 
     /// Copies the selection as INSERTs into its result's single table, each column under the
@@ -2381,7 +2399,8 @@ impl ResultsPane {
         };
         // The checks read the same cells the text does, and a value with no literal refuses
         // the whole copy rather than leave rows out of it.
-        let Some((store, block)) = self.selected_block(cx) else {
+        let mut placed = None;
+        let Some((store, block)) = self.selected_block(&mut placed, cx) else {
             return;
         };
         match insert_refusal(store, &block, &format) {
@@ -2404,10 +2423,14 @@ impl ResultsPane {
     }
 
     /// The shown result's store and the loaded cells the grid's range, or else the kit's
-    /// selection, covers.
-    fn selected_block<'a>(&self, cx: &'a App) -> Option<(&'a ResultStore, CopyBlock)> {
+    /// selection, covers; `placed` as for `loaded_store`.
+    fn selected_block<'a>(
+        &self,
+        placed: &'a mut Option<ResultStore>,
+        cx: &'a App,
+    ) -> Option<(&'a ResultStore, CopyBlock)> {
         let Some(range) = self.range(cx) else {
-            let (store, sel) = self.loaded_store(cx)?;
+            let (store, sel) = self.loaded_store(placed, cx)?;
             return Some((store, selection_block(store, sel)?));
         };
         let stmt = self.table.read(cx).delegate().stmt;
@@ -2430,7 +2453,8 @@ impl ResultsPane {
         let Some(loaded_rows) = m
             .open_result(stmt)
             .filter(|r| !r.store.columns().is_empty())
-            .map(|r| r.store.shown())
+            // Rows that still wait for their place in a sort are written too.
+            .map(|r| r.store.shown() + r.store.unplaced())
         else {
             return;
         };
@@ -2653,14 +2677,17 @@ impl ResultsPane {
         let left_out = store
             .is_filtered()
             .then(|| store.searched() - store.shown());
-        let unsearched = store.unsearched();
-        let store = store.snapshot();
+        let unsearched = store.untested();
+        let mut store = store.snapshot();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |_, cx| {
             let written = cx
-                .background_spawn(
-                    async move { export_rows(&store, &format, &path, escape_formulas) },
-                )
+                .background_spawn(async move {
+                    if store.unplaced() > 0 {
+                        store.place_waiting();
+                    }
+                    export_rows(&store, &format, &path, escape_formulas)
+                })
                 .await;
             drop(held);
             let notice = match written {
@@ -3923,7 +3950,7 @@ impl ResultsPane {
         let stmt = self.displayed(cx);
         let rows = stmt
             .and_then(|ix| self.model.read(cx).results().get(ix))
-            .is_some_and(|r| r.store.shown() > 0);
+            .is_some_and(|r| r.store.shown() + r.store.unplaced() > 0);
         icon_button("result-export", ui::Icons::Download, "Export", rows, cx)
             .when(narrow, |b| b.w(NARROW_BUTTON))
             .tooltip("Export")
@@ -4577,6 +4604,7 @@ impl Render for ResultsPane {
                 counts_rows || (failed && plan_shown.is_none() && self.view == ResultView::Record);
             let matching = (shows_rows && r.store.rows() > 0 && r.store.is_filtered())
                 .then(|| match_text(shown_rows, searched, rest));
+            let sorting_in = m.sorting_in(ix).filter(|_| shows_rows);
             // The footer's level holds while its shape does; a new shape measures from the top.
             let mut h = DefaultHasher::new();
             (
@@ -4608,6 +4636,7 @@ impl Render for ResultsPane {
                     (digits, filters, rest)
                 })
                 .hash(&mut h);
+            sorting_in.map(u64::checked_ilog10).hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
             (
                 self.view == ResultView::Record,
@@ -4879,6 +4908,24 @@ impl Render for ResultsPane {
                         .into_any_element(),
                 )
             });
+            let sorting_in = sorting_in.map(|waiting| {
+                let text = sorting_in_text(waiting);
+                if compact {
+                    return footer_glyph("sorting-in", ui::Icons::Rows3, text, dim);
+                }
+                div()
+                    .id("sorting-in")
+                    .role(Role::Label)
+                    .accessibility_id("sorting-in")
+                    .aria_value(text.clone())
+                    .aria_label(text.clone())
+                    .test_support()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(dim)
+                    .child(text)
+                    .into_any_element()
+            });
             // A compact footer moves the time and capacity to the row count's tooltip; without a
             // row count to carry them they stay until the last level.
             let off_line = last || (compact && counts_rows);
@@ -5036,6 +5083,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(count)
                                 .children(local_sort)
+                                .children(sorting_in)
                                 .children(matches)
                                 // At the last level the edit strip's own count has to do.
                                 .children(pending.filter(|_| !last).map(|text| {

@@ -60,12 +60,12 @@ mod tab_filter;
 mod tab_question;
 mod tab_txn;
 
-use loaded_filter::Resting;
+use loaded_filter::{Resting, SortingIn};
 use tab_filter::{Refusal, filtered, not_editable_reason};
 
 pub(crate) use tab_question::showing;
 
-pub use loaded_filter::{FILTER_DEBOUNCE, filter_hint};
+pub use loaded_filter::{FILTER_DEBOUNCE, SORTING_IN_DELAY, filter_hint};
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
     COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED, COUNT_NOTHING, COUNT_REFUSED, COUNT_RERUN,
@@ -861,6 +861,8 @@ pub struct TabModel {
     unstarted: Option<Unstarted>,
     /// Column texts typed over loaded rows that have not filtered them yet.
     resting: Option<Resting>,
+    /// The sorted results of which rows wait for their place.
+    sorting_in: Vec<SortingIn>,
     /// The relation asked of the runner whose description has not landed yet.
     target_pending: Option<RelationRef>,
     /// What the pending target's first browse carries.
@@ -1161,6 +1163,7 @@ impl TabModel {
             browse: None,
             unstarted: None,
             resting: None,
+            sorting_in: Vec::new(),
             target_pending: None,
             target_browse: Browse::default(),
             target_queued: false,
