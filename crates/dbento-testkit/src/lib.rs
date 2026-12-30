@@ -61,7 +61,10 @@ mod sshd_kbd;
 mod surreal;
 #[cfg(feature = "redis")]
 pub use self::redis::*;
-pub use canary::{CANARY, CanaryField, canary_fields, canary_toml, closed_port};
+pub use canary::{
+    CANARY, CANARY_SECRET, CANARY_SECRET_VARS, CanaryField, canary_fields, canary_toml,
+    closed_port, holds_canary, texts_under,
+};
 pub use connect_proxy::ConnectProxy;
 #[cfg(feature = "duckdb")]
 pub use duck::duckdb_file;

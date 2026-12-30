@@ -5,10 +5,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    ApprovalTarget, ConnectError, History, HistoryEntry, HistoryOutcome, SessionOptions, SshEnv,
-    SshHome, StatePaths, Workspace, connect, ssh_warnings,
+    ApprovalTarget, ConnectError, History, HistoryEntry, HistoryOutcome, Secret, SessionOptions,
+    SshEnv, SshHome, StatePaths, Workspace, connect, ssh_warnings,
 };
-use dbento_testkit::{CANARY, canary_fields, canary_toml, closed_port};
+use dbento_testkit::{CANARY_SECRET, canary_fields, canary_toml, closed_port, holds_canary};
 
 /// Temporary folders for the workspace and the state, neither the user's own.
 struct Canaries {
@@ -46,7 +46,7 @@ impl Canaries {
         let ws = self.workspace();
         let mut texts = ssh_warnings(&ws, &self.home());
         for field in canary_fields(self.port) {
-            let conn = ws.declared(field.name).unwrap();
+            let conn = ws.declared(&field.name).unwrap();
             texts.push(format!("{}: {}", field.name, conn.display_target()));
             let approval = ApprovalTarget::of(conn);
             texts.push(format!("{}: {approval:?}", field.name));
@@ -55,7 +55,8 @@ impl Canaries {
             }
             let mut opts = SessionOptions::default();
             opts.ssh_env = Some(self.env());
-            let opened = connect(&ws, conn, None, opts).await;
+            let secret = (field.body.contains("env = ")).then(|| Secret::new(CANARY_SECRET));
+            let opened = connect(&ws, conn, secret, opts).await;
             let e = opened.err().unwrap_or_else(|| panic!("{}", field.name));
             texts.push(format!("{}: {e}\n{e:?}\n{}", field.name, self.saved(&e)));
         }
@@ -83,19 +84,33 @@ impl Canaries {
 #[tokio::test]
 async fn no_field_leaks_its_canary() {
     let port = closed_port();
-    let c = Canaries::new(&canary_toml(port), port);
-    let texts = c.texts().await;
-    assert!(texts.len() > canary_fields(port).len(), "{texts:?}");
-    let leaks: Vec<&String> = texts.iter().filter(|t| t.contains(CANARY)).collect();
-    assert!(leaks.is_empty(), "{leaks:#?}");
-}
-
-#[tokio::test]
-async fn dbento_toml_keeps_its_bytes() {
-    let port = closed_port();
     let toml = canary_toml(port);
     let c = Canaries::new(&toml, port);
-    c.texts().await;
+    let texts = c.texts().await;
+    assert!(texts.len() > canary_fields(port).len(), "{texts:?}");
+    let leaks: Vec<&String> = texts.iter().filter(|t| holds_canary(t)).collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+    for name in ["region: ", "access-key-id: "] {
+        assert!(
+            (texts.iter()).any(|t| t.starts_with(name) && t.contains("could not connect")),
+            "{name}reached a dial: {texts:#?}"
+        );
+    }
     let now = std::fs::read(c.dir.path().join("dbento.toml")).unwrap();
     assert_eq!(now, toml.as_bytes());
+}
+
+#[test]
+fn every_judged_key_has_a_canary() {
+    let port = closed_port();
+    let ws = Canaries::new(&canary_toml(port), port).workspace();
+    let fields = canary_fields(port);
+    for field in &fields {
+        let flagged = ws.declared(&field.name).unwrap().login_fields();
+        let keys: Vec<&str> = flagged.iter().map(|f| f.key()).collect();
+        assert_eq!(keys, [field.key], "{}", field.name);
+    }
+    for key in dbento_workspace::login_field_keys() {
+        assert!(fields.iter().any(|f| f.key == key), "no canary in `{key}`");
+    }
 }

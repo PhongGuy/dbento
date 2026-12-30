@@ -183,9 +183,10 @@ impl ConnectError {
 
 /// The host of a TLS error, which on MongoDB is its whole `uri`, whose hosts may stay.
 fn host_shown(conn: &ConnectionConfig, host: &str) -> String {
-    let kind = match conn.engine() {
-        Engine::Mongodb => FieldKind::Uri,
-        _ => FieldKind::Host,
+    let kind = if conn.engine() == Engine::Mongodb {
+        FieldKind::Uri
+    } else {
+        FieldKind::Host
     };
     shown(kind, host).into_owned()
 }

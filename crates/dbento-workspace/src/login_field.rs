@@ -51,17 +51,20 @@ pub enum FieldKind {
 /// `text` as it may be shown: itself, or [`WITHHELD`] where it may hold a login. A `uri` keeps
 /// everything but its user.
 pub fn shown(kind: FieldKind, text: &str) -> Cow<'_, str> {
-    match kind {
-        FieldKind::Uri => match uri_login(text) {
+    if kind == FieldKind::Uri {
+        return match uri_login(text) {
             Some(login) => Cow::Owned(format!(
                 "{}{WITHHELD}{}",
                 &text[..login.start],
                 &text[login.end..]
             )),
             None => Cow::Borrowed(text),
-        },
-        _ if holds_login(kind, text) => Cow::Borrowed(WITHHELD),
-        _ => Cow::Borrowed(text),
+        };
+    }
+    if holds_login(kind, text) {
+        Cow::Borrowed(WITHHELD)
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -97,64 +100,90 @@ impl ProxyConfig {
     }
 }
 
+/// The texts of one key; several settings or jump hosts are one key.
+type Texts = fn(&ConnectionConfig) -> Vec<&str>;
+
+/// Every field that is judged: hosts first, then users, names, paths and the key id.
+const JUDGED: [(FieldKind, &str, Texts); 18] = [
+    (FieldKind::Host, "host", |c| c.host().into_iter().collect()),
+    (FieldKind::Host, "proxy.host", |c| {
+        c.proxy().map(|p| p.host.as_str()).into_iter().collect()
+    }),
+    (FieldKind::SshHost, "ssh.host", |c| {
+        c.ssh().map(|s| s.host()).into_iter().collect()
+    }),
+    (FieldKind::User, "user", |c| {
+        c.user().filter(|_| !from_uri(c)).into_iter().collect()
+    }),
+    (FieldKind::User, "read_only_user", |c| {
+        c.read_only_user().into_iter().collect()
+    }),
+    (FieldKind::User, "ai.user", |c| {
+        c.ai().and_then(|ai| ai.user()).into_iter().collect()
+    }),
+    (FieldKind::User, "ssh.user", |c| {
+        c.ssh().and_then(|s| s.user()).into_iter().collect()
+    }),
+    (FieldKind::User, "ssh.jump", |c| {
+        let hops = c.ssh().and_then(|s| s.jump()).into_iter().flatten();
+        hops.filter_map(|hop| hop.user()).collect()
+    }),
+    (FieldKind::Uri, "uri", |c| c.uri().into_iter().collect()),
+    (FieldKind::Name, "database", |c| {
+        c.database().filter(|_| !from_uri(c)).into_iter().collect()
+    }),
+    (FieldKind::Name, "namespace", |c| {
+        c.namespace().into_iter().collect()
+    }),
+    (FieldKind::Name, "settings", |c| {
+        c.settings().values().map(String::as_str).collect()
+    }),
+    (FieldKind::Name, "profile", |c| {
+        c.profile().into_iter().collect()
+    }),
+    (FieldKind::Name, "region", |c| {
+        c.region().into_iter().collect()
+    }),
+    (FieldKind::Name, "folder", |c| {
+        c.folder().map(|f| f.as_str()).into_iter().collect()
+    }),
+    (FieldKind::Path, "path", |c| {
+        c.written_path().into_iter().collect()
+    }),
+    (FieldKind::Path, "ssh.identity_file", |c| {
+        c.ssh()
+            .and_then(|s| s.identity_file())
+            .into_iter()
+            .collect()
+    }),
+    (FieldKind::Key, "access_key_id", |c| {
+        c.access_key_id().into_iter().collect()
+    }),
+];
+
+/// Whether the user and database are read out of `uri`, so that only that key is told.
+fn from_uri(conn: &ConnectionConfig) -> bool {
+    conn.engine() == Engine::Mongodb
+}
+
+/// The keys [`ConnectionConfig::login_fields`] judges, for a test that covers each of them.
+#[doc(hidden)]
+pub fn login_field_keys() -> impl Iterator<Item = &'static str> {
+    JUDGED.iter().map(|(_, key, _)| *key)
+}
+
 impl ConnectionConfig {
     /// The fields that may hold a login: hosts first, then users, names, paths and the key id.
     /// Computed from the loaded text each time; no value is kept.
     pub fn login_fields(&self) -> Vec<LoginField> {
-        use FieldKind::{Host, Key, Name, Path, SshHost, Uri, User};
-        let ssh = self.ssh();
-        // MongoDB's user and database are read out of `uri`, so only that key is told.
-        let own = |value| match self.engine() {
-            Engine::Mongodb => None,
-            _ => value,
-        };
-        let mut found: Vec<LoginField> = [
-            (Host, "host", self.host()),
-            (Host, "proxy.host", self.proxy().map(|p| p.host.as_str())),
-            (SshHost, "ssh.host", ssh.map(|s| s.host())),
-            (User, "user", own(self.user())),
-            (User, "read_only_user", self.read_only_user()),
-            (User, "ai.user", self.ai().and_then(|ai| ai.user())),
-            (User, "ssh.user", ssh.and_then(|s| s.user())),
-        ]
-        .into_iter()
-        .chain(
-            ssh.and_then(|s| s.jump())
-                .into_iter()
-                .flatten()
-                .map(|hop| (User, "ssh.jump", hop.user())),
-        )
-        .chain([
-            (Uri, "uri", self.uri()),
-            (Name, "database", own(self.database())),
-            (Name, "namespace", self.namespace()),
-        ])
-        .chain(
-            self.settings()
-                .values()
-                .map(|value| (Name, "settings", Some(value.as_str()))),
-        )
-        .chain([
-            (Name, "profile", self.profile()),
-            (Name, "region", self.region()),
-            (Name, "folder", self.folder().map(|f| f.as_str())),
-            (Path, "path", self.written_path()),
-            (
-                Path,
-                "ssh.identity_file",
-                ssh.and_then(|s| s.identity_file()),
-            ),
-            (Key, "access_key_id", self.access_key_id()),
-        ])
-        .filter(|(kind, _, value)| value.is_some_and(|v| holds_login(*kind, v)))
-        .map(|(kind, key, _)| LoginField {
-            key,
-            sure: !matches!(kind, User | Uri),
-        })
-        .collect();
-        // Several settings or jump hosts are one key.
-        found.dedup();
-        found
+        JUDGED
+            .iter()
+            .filter(|(kind, _, texts)| texts(self).into_iter().any(|t| holds_login(*kind, t)))
+            .map(|(kind, key, _)| LoginField {
+                key,
+                sure: !matches!(kind, FieldKind::User | FieldKind::Uri),
+            })
+            .collect()
     }
 }
 

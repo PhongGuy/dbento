@@ -8,7 +8,7 @@ use dbento_core::{
     ConnectError, Limits, Secret, Session, SessionOptions, SshChainCheck, SshEnv, SshHome,
     SshSecrets, StatePaths, Workspace, connect, probe_host_key, resolve_ssh, ssh_channel_check,
 };
-use dbento_testkit::pg_db;
+use dbento_testkit::{closed_port, pg_db};
 
 const CANARY: &str = "hunter2";
 
@@ -27,12 +27,6 @@ fn failed(opened: Result<Session, ConnectError>) -> ConnectError {
     let texts = format!("{e}\n{e:?}");
     assert!(!texts.contains(CANARY), "{texts}");
     e
-}
-
-/// A port that was just free, so nothing listens there.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 #[test]

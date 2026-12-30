@@ -451,6 +451,68 @@ fn require_ssh_home() -> anyhow::Result<dbento_core::SshHome> {
         .context("cannot find the home directory or user name for ~/.ssh; set $HOME and $USER")
 }
 
+/// What `secret set` stores for `conn` in `slot`, and the prompt it asks with. Refuses a
+/// connection that `slot` does not fit, so nobody types a secret for nothing.
+fn secret_prompt(
+    ws: &Workspace,
+    conn: &str,
+    slot: SecretSlot,
+    home: impl FnOnce() -> anyhow::Result<dbento_core::SshHome>,
+) -> anyhow::Result<(&'static str, String)> {
+    Ok(match slot {
+        SecretSlot::Password => {
+            secret::keychain_connection(ws, conn)?;
+            ("secret", format!("Secret for '{conn}': "))
+        }
+        SecretSlot::TlsKey => {
+            secret::key_connection(ws, conn)?;
+            ("key passphrase", format!("Key passphrase for '{conn}': "))
+        }
+        SecretSlot::SshPassword => {
+            let config = secret::ssh_connection(ws, conn)?;
+            let login = secret::ssh_login(ws, conn, &home()?)?;
+            (
+                "SSH password",
+                format!(
+                    "SSH password for '{conn}' ({}): ",
+                    login_shown(config, &login)
+                ),
+            )
+        }
+        SecretSlot::SshKeyPassphrase => {
+            secret::ssh_connection(ws, conn)?;
+            (
+                "SSH key passphrase",
+                format!("SSH key passphrase for '{conn}': "),
+            )
+        }
+        SecretSlot::ProxyPassword => {
+            let login = secret::proxy_connection(ws, conn)?
+                .0
+                .proxy()
+                .and_then(|p| p.shown_login())
+                .unwrap_or_default();
+            (
+                "proxy password",
+                format!("Proxy password for '{conn}' ({login}): "),
+            )
+        }
+        SecretSlot::AiPassword => {
+            let user = secret::ai_storable_connection(ws, conn)?
+                .ai()
+                .and_then(|ai| ai.user())
+                .unwrap_or_default();
+            (
+                "AI login password",
+                format!(
+                    "AI login password for '{conn}' ({}): ",
+                    shown_field(LoginFieldKind::User, user)
+                ),
+            )
+        }
+    })
+}
+
 #[derive(Serialize)]
 struct ConnectionRow {
     name: String,
@@ -678,58 +740,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         return Ok(Exit::Ok);
                     }
                     // Refuse before prompting, so a bad connection never asks for a secret.
-                    let (what, prompt) = match slot {
-                        SecretSlot::Password => {
-                            secret::keychain_connection(&ws, &conn)?;
-                            ("secret", format!("Secret for '{conn}': "))
-                        }
-                        SecretSlot::TlsKey => {
-                            secret::key_connection(&ws, &conn)?;
-                            ("key passphrase", format!("Key passphrase for '{conn}': "))
-                        }
-                        SecretSlot::SshPassword => {
-                            let config = secret::ssh_connection(&ws, &conn)?;
-                            let login = secret::ssh_login(&ws, &conn, &require_ssh_home()?)?;
-                            (
-                                "SSH password",
-                                format!(
-                                    "SSH password for '{conn}' ({}): ",
-                                    login_shown(config, &login)
-                                ),
-                            )
-                        }
-                        SecretSlot::SshKeyPassphrase => {
-                            secret::ssh_connection(&ws, &conn)?;
-                            (
-                                "SSH key passphrase",
-                                format!("SSH key passphrase for '{conn}': "),
-                            )
-                        }
-                        SecretSlot::ProxyPassword => {
-                            let login = secret::proxy_connection(&ws, &conn)?
-                                .0
-                                .proxy()
-                                .and_then(|p| p.shown_login())
-                                .unwrap_or_default();
-                            (
-                                "proxy password",
-                                format!("Proxy password for '{conn}' ({login}): "),
-                            )
-                        }
-                        SecretSlot::AiPassword => {
-                            let user = secret::ai_storable_connection(&ws, &conn)?
-                                .ai()
-                                .and_then(|ai| ai.user())
-                                .unwrap_or_default();
-                            (
-                                "AI login password",
-                                format!(
-                                    "AI login password for '{conn}' ({}): ",
-                                    shown_field(LoginFieldKind::User, user)
-                                ),
-                            )
-                        }
-                    };
+                    let (what, prompt) = secret_prompt(&ws, &conn, slot, require_ssh_home)?;
                     let secret = if std::io::stdin().is_terminal() {
                         let typed = rpassword::prompt_password(prompt)?;
                         secret::read_secret(&mut typed.as_bytes())?
@@ -979,6 +990,30 @@ mod tests {
             Ok(_) => panic!("{args:?} parsed as another subcommand"),
             Err(e) => panic!("{args:?} did not parse: {e}"),
         }
+    }
+
+    #[test]
+    fn no_secret_prompt_shows_a_password() {
+        let text = "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nai = { user = \"bot:hunter2\" }\nssh = { host = \"b\", user = \"ops:hunter2\" }\n[connections.p]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nproxy = { type = \"http\", host = \"x\", port = 1, user = \"me%3Ahunter2\" }\n";
+        let ws = Workspace::from_text("/w".into(), std::path::Path::new("/w/dbento.toml"), text);
+        let (ws, dir) = (ws.unwrap(), tempfile::tempdir().unwrap());
+        let prompt = |conn, slot| {
+            let home = || Ok(dbento_core::SshHome::new(dir.path(), "tester"));
+            secret_prompt(&ws, conn, slot, home).unwrap().1
+        };
+        assert_eq!(
+            prompt("c", SecretSlot::SshPassword),
+            "SSH password for 'c' ((withheld)@b:22): "
+        );
+        assert_eq!(
+            prompt("c", SecretSlot::AiPassword),
+            "AI login password for 'c' ((withheld)): "
+        );
+        let proxy = prompt("p", SecretSlot::ProxyPassword);
+        assert!(
+            proxy.contains("(withheld)@x:1") && !proxy.contains("hunter2"),
+            "{proxy}"
+        );
     }
 
     #[test]

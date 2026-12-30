@@ -4,14 +4,24 @@ use std::path::Path;
 
 use crate::common::{TestServer, text};
 use dbento_core::{SshEnv, SshHome, StatePaths};
-use dbento_testkit::{CANARY, PlantedSsh, canary_fields, canary_toml, closed_port};
+use dbento_testkit::{
+    CANARY, CANARY_SECRET, CANARY_SECRET_VARS, PlantedSsh, canary_fields, canary_toml, closed_port,
+    holds_canary, texts_under,
+};
 use serde_json::json;
 
 /// A server over `toml` whose SSH home and known_hosts are in `home`.
 async fn serve(toml: &str, home: &Path) -> TestServer {
     let known = StatePaths::in_dir(home).ssh_known_hosts;
     let env = SshEnv::new(SshHome::new(home, "tester"), known);
-    TestServer::start_with(toml, move |o| o.ssh_env(env).env_lookup(|_| None)).await
+    TestServer::start_with(toml, move |o| {
+        o.ssh_env(env).env_lookup(|v| {
+            CANARY_SECRET_VARS
+                .contains(&v)
+                .then(|| CANARY_SECRET.to_owned())
+        })
+    })
+    .await
 }
 
 /// What the server wrote to its history; empty before its first entry.
@@ -23,31 +33,14 @@ fn history(server: &TestServer) -> String {
 async fn texts(server: &TestServer, port: u16) -> Vec<String> {
     let mut texts = vec![text(&server.call("list_connections", json!({})).await)];
     for field in canary_fields(port).iter().filter(|f| f.opens) {
-        for (tool, sql) in [("query", "SELECT 1"), ("execute", "DELETE FROM t")] {
+        for (tool, sql) in [("query", field.read), ("execute", "DELETE FROM t")] {
             let args = json!({"connection": field.name, "sql": sql});
             let answer = text(&server.call(tool, args).await);
             texts.push(format!("{} {tool}: {answer}", field.name));
         }
     }
     texts.push(history(server));
-    texts.extend(files_under(&server.approvals_dir()));
-    texts
-}
-
-/// The text of every file below `dir`; none while the server has not made the folder.
-fn files_under(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut texts = Vec::new();
-    for entry in entries {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            texts.extend(files_under(&path));
-        } else {
-            texts.push(String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned());
-        }
-    }
+    texts.extend(texts_under(&server.approvals_dir()));
     texts
 }
 
@@ -55,14 +48,21 @@ fn files_under(dir: &Path) -> Vec<String> {
 async fn no_field_leaks_its_canary() {
     let port = closed_port();
     let home = tempfile::tempdir().unwrap();
-    let server = serve(&canary_toml(port), home.path()).await;
+    let toml = canary_toml(port);
+    let server = serve(&toml, home.path()).await;
     let texts = texts(&server, port).await;
     assert!(
         texts[0].contains("access-key-id"),
         "the canaries are listed: {texts:#?}"
     );
-    let leaks: Vec<&String> = texts.iter().filter(|t| t.contains(CANARY)).collect();
+    assert!(
+        (texts.iter()).any(|t| t.starts_with("region query") && t.contains("could not connect")),
+        "the made-up secret reached a dial: {texts:#?}"
+    );
+    let leaks: Vec<&String> = texts.iter().filter(|t| holds_canary(t)).collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
+    let now = std::fs::read(server.root().join("dbento.toml")).unwrap();
+    assert_eq!(now, toml.as_bytes());
 }
 
 /// A path that reads as a URL can be a real file, so this flagged connection opens and its write
@@ -84,13 +84,13 @@ async fn a_filed_approval_holds_no_canary() {
     let args = json!({"connection": "lite", "sql": "DELETE FROM t WHERE a = 1"});
     let answer = text(&server.call("execute", args).await);
     assert!(answer.contains("approval_required"), "{answer}");
-    let filed = files_under(&server.approvals_dir());
+    let filed = texts_under(&server.approvals_dir());
     assert!(
         filed.iter().any(|t| t.contains("lite")),
         "the request names its connection: {filed:#?}"
     );
     for text in filed.iter().chain([&answer, &history(&server)]) {
-        assert!(!text.contains(CANARY), "{text}");
+        assert!(!holds_canary(text), "{text}");
     }
 }
 
@@ -113,19 +113,8 @@ async fn an_ssh_servers_question_never_reaches_the_ai() {
     );
     for text in [&answer, &history(&server)] {
         assert!(
-            !text.contains("planted-question") && !text.contains(CANARY),
+            !text.contains("planted-question") && !holds_canary(text),
             "{text}"
         );
     }
-}
-
-#[tokio::test]
-async fn dbento_toml_keeps_its_bytes() {
-    let port = closed_port();
-    let toml = canary_toml(port);
-    let home = tempfile::tempdir().unwrap();
-    let server = serve(&toml, home.path()).await;
-    texts(&server, port).await;
-    let now = std::fs::read(server.root().join("dbento.toml")).unwrap();
-    assert_eq!(now, toml.as_bytes());
 }

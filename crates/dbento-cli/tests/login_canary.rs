@@ -1,7 +1,10 @@
 //! Nothing `dbento` prints holds a password that sits in a plain field, nor what an SSH server
 //! asked, and no command rewrites `dbento.toml`.
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{CANARY, PlantedSsh, canary_fields, canary_toml, closed_port};
+use dbento_testkit::{
+    CANARY, CANARY_SECRET, CANARY_SECRET_VARS, PlantedSsh, canary_fields, canary_toml, closed_port,
+    holds_canary, texts_under,
+};
 use tempfile::TempDir;
 
 const QUESTION: &str = "Is planted-question your code?";
@@ -40,6 +43,7 @@ impl Cli {
                 self.home.path().join(".aws/credentials"),
             )
             .env("AWS_EC2_METADATA_DISABLED", "true")
+            .envs(CANARY_SECRET_VARS.map(|v| (v, CANARY_SECRET)))
             .env_remove("SSH_AUTH_SOCK")
             .envs(extra.iter().copied())
             .args(args)
@@ -53,16 +57,16 @@ impl Cli {
         )
     }
 
-    /// What every command about every connection prints.
+    /// What every command about every connection prints, then the state folder.
     fn everything(&self, port: u16) -> Vec<String> {
         let mut said = vec![
             self.says(&["connections"], "", &[]),
             self.says(&["connections", "--format", "json"], "", &[]),
         ];
         for field in canary_fields(port) {
-            let name = field.name;
+            let name = field.name.as_str();
             if field.opens {
-                said.push(self.says(&["query", name, "SELECT 1"], "", &[]));
+                said.push(self.says(&["query", name, field.read], "", &[]));
             }
             for slot in [
                 &[][..],
@@ -85,6 +89,7 @@ impl Cli {
                 said.push(self.says(&["ssh", "forget", name], "", &[]));
             }
         }
+        said.extend(texts_under(self.state.path()));
         said
     }
 }
@@ -100,7 +105,7 @@ fn tunnelled(ssh: &PlantedSsh, user: &str, rest: &str) -> String {
 fn assert_quiet(said: &[String]) {
     let leaks: Vec<&String> = said
         .iter()
-        .filter(|t| t.contains(CANARY) || t.contains("planted-question"))
+        .filter(|t| holds_canary(t) || t.contains("planted-question"))
         .collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
@@ -108,10 +113,23 @@ fn assert_quiet(said: &[String]) {
 #[test]
 fn no_field_leaks_its_canary() {
     let port = closed_port();
-    let c = Cli::new(&canary_toml(port));
+    let toml = canary_toml(port);
+    let c = Cli::new(&toml);
     let said = c.everything(port);
     assert!(said[0].contains("(withheld)"), "{}", said[0]);
+    assert!(
+        (said.iter())
+            .any(|t| t.starts_with("[\"query\", \"region\"") && t.contains("could not connect")),
+        "the made-up secret reached a dial: {said:#?}"
+    );
+    let state = c.state.path().display().to_string();
+    assert!(
+        said.iter().any(|t| t.starts_with(&state)),
+        "the pins were read: {said:#?}"
+    );
     assert_quiet(&said);
+    let now = std::fs::read(c.ws.path().join("dbento.toml")).unwrap();
+    assert_eq!(now, toml.as_bytes());
 }
 
 // The commands run as blocking children, so the SSH servers need threads of their own.
@@ -157,14 +175,4 @@ async fn trusting_a_key_behind_a_flagged_jump_host_names_no_login() {
         "{stored}"
     );
     assert_quiet(&[said]);
-}
-
-#[test]
-fn dbento_toml_keeps_its_bytes() {
-    let port = closed_port();
-    let toml = canary_toml(port);
-    let c = Cli::new(&toml);
-    c.everything(port);
-    let now = std::fs::read(c.ws.path().join("dbento.toml")).unwrap();
-    assert_eq!(now, toml.as_bytes());
 }
