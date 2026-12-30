@@ -103,8 +103,18 @@ pub(crate) fn git_fed(
     input: File,
     opts: &GitOptions,
 ) -> Result<Output, GitError> {
-    let out = spawn(&argv(args)?, cwd, opts.timeout, Some(input), opts)?;
+    let out = git_reading(args, cwd, input, opts)?;
     succeeded(args, out)
+}
+
+/// [`git`] on the repository alone, with `input` as its stdin.
+pub(crate) fn git_reading(
+    args: &[&str],
+    cwd: &Path,
+    input: File,
+    opts: &GitOptions,
+) -> Result<Output, GitError> {
+    spawn(&argv(args)?, cwd, opts.timeout, Some(input), opts)
 }
 
 /// Like [`git`], with a non-zero exit turned into `Failed`.

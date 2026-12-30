@@ -9366,6 +9366,7 @@ impl Render for Shell {
                 self.team()
                     .and_then(|t| team_view::conflict_banners(&cx.entity(), t, cx)),
             )
+            .children(self.team().and_then(|t| team_view::left_out_rows(t, cx)))
             .children(update_banner::banner(&cx.entity(), window, cx))
             .child(
                 div().flex_1().min_h_0().flex().children(rail).child(

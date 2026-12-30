@@ -66,6 +66,12 @@ pub(super) fn settle_steps(
     };
     let store = ConflictStore::at(paths, folder, lock.git_dir()).map_err(io_error)?;
     let saved = pick(&store, rel, how.copy.as_deref())?;
+    // As a file, the commit id would only be sent to the team as one.
+    if let Resolution::KeepMine | Resolution::KeepBoth = how.choice
+        && let Some(moved) = store.submodule(&saved, opts).map_err(git)?
+    {
+        return Err(TeamResolveError::Submodule(moved));
+    }
     let settling = Settling {
         store: &store,
         folder,
