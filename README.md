@@ -49,9 +49,9 @@ SQL highlighting, formatting, and completion of schemas, tables, columns and key
 
 ### An explorer down to the indexes
 
-The schema tree shows tables, views, materialized views and foreign tables, and under each one its columns, keys, indexes, checks and triggers, plus types and routines on Postgres and SQL Server and routines on MySQL. Open an object to read its definition, where the engine gives one, copy it, or open it in a query tab.
+The schema tree shows tables, views, materialized views and foreign tables, and under each one its columns, keys, indexes, checks and triggers, plus types and routines on Postgres and SQL Server and routines on MySQL. Open an object to read its definition, where the engine gives one, copy it, or open it in a query tab. Rows in a colored folder or connection have a faint background in that color, so a table on a red production connection looks different from the same table elsewhere; turn it off with "Folder and connection backgrounds" in Settings under Appearance.
 
-On Postgres and SQLite, New index... in a table's menu, on its Indexes folder or in the command palette opens a form that writes the `CREATE INDEX` statement. You see the whole statement, then run it in a query tab, with that tab's usual prompts, or only open it there. After a tab runs `CREATE`, `ALTER` or `DROP` on Postgres, SQLite, MySQL or MariaDB, the explorer refreshes itself. Shift+F10 opens the menu of the selected row.
+On Postgres and SQLite, New index... in a table's menu, on its Indexes folder or in the command palette opens a form that writes the `CREATE INDEX` statement. You see the whole statement, then run it in a query tab, with that tab's usual prompts, or only open it there. After a tab runs `CREATE`, `ALTER` or `DROP` on Postgres, SQLite, libSQL, MySQL, MariaDB, SQL Server or DuckDB, the explorer refreshes itself. Shift+F10 opens the menu of the selected row.
 
 ![The orders table expanded in the explorer, with its index's CREATE INDEX statement in the definition dock](assets/screenshots/explorer.png)
 
