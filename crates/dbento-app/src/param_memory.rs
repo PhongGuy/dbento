@@ -6,11 +6,17 @@ use std::path::PathBuf;
 use dbento_core::ParamValues;
 use gpui_kit::Global;
 
-/// What a set of values is remembered under: a saved file's path, or an unsaved tab's id.
+/// What a set of values is remembered under: a file in one workspace, or an unsaved tab's id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MemoryKey {
-    /// The file a tab is bound to.
-    File(PathBuf),
+    /// The file a tab is bound to, in the workspace it was opened in: another workspace may hold
+    /// the same path, or open the same outside script, against another database.
+    File {
+        /// The workspace folder.
+        workspace: PathBuf,
+        /// The saved query's path in it, or an outside script's own.
+        path: PathBuf,
+    },
     /// An unbound tab, by its entity id.
     Tab(u64),
 }
@@ -58,6 +64,12 @@ mod tests {
         p.set(ParamName::Named(name.into()), ParamValue::Text(v.into()));
         p
     }
+    fn file() -> MemoryKey {
+        MemoryKey::File {
+            workspace: "/w".into(),
+            path: "queries/lite/q.sql".into(),
+        }
+    }
     #[test]
     fn values_come_back_per_key_and_merge() {
         let mut m = ParamMemory::default();
@@ -79,7 +91,7 @@ mod tests {
     #[test]
     fn a_move_carries_the_values_to_the_new_key() {
         let mut m = ParamMemory::default();
-        let file = MemoryKey::File("queries/lite/q.sql".into());
+        let file = file();
         m.remember(file.clone(), &one(":a", "old"));
         m.remember(MemoryKey::Tab(1), &one(":a", "1"));
         m.moved(&MemoryKey::Tab(1), file.clone());
@@ -89,7 +101,7 @@ mod tests {
     #[test]
     fn a_move_onto_the_same_key_keeps_the_values() {
         let mut m = ParamMemory::default();
-        let file = MemoryKey::File("queries/lite/q.sql".into());
+        let file = file();
         m.remember(file.clone(), &one(":a", "1"));
         m.moved(&file, file.clone());
         assert_eq!(

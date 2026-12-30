@@ -1897,12 +1897,14 @@ impl QueryTab {
 }
 
 impl QueryTab {
-    /// What this tab's parameter values are remembered under: its file, else the tab itself.
+    /// What this tab's parameter values are remembered under: its file in its workspace, else the
+    /// tab itself.
     pub(crate) fn param_key(&self, cx: &Context<Self>) -> MemoryKey {
         match &self.file {
-            Some(FileBinding::Saved(path) | FileBinding::Outside(path)) => {
-                MemoryKey::File(path.clone())
-            }
+            Some(FileBinding::Saved(path) | FileBinding::Outside(path)) => MemoryKey::File {
+                workspace: self.model.read(cx).spec().workspace.dir().to_path_buf(),
+                path: path.clone(),
+            },
             None => MemoryKey::Tab(cx.entity_id().as_u64()),
         }
     }
