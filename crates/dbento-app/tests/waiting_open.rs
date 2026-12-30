@@ -354,7 +354,7 @@ fn a_switch_waits_for_the_tabs_own_question(cx: &mut TestAppContext) {
         let running = asked(cx, o.win);
         assert_eq!(
             running.as_deref(),
-            Some("Running drops text in an open field that cannot be staged.")
+            Some("Running drops text in the open field \"pic\" that cannot be staged.")
         );
         switch(cx, &o, &other);
         assert_eq!(asked(cx, o.win), running, "no second question");
@@ -365,7 +365,9 @@ fn a_switch_waits_for_the_tabs_own_question(cx: &mut TestAppContext) {
             click_id(cx, o.win, "discard-keep");
             assert_eq!(
                 asked(cx, o.win).as_deref(),
-                Some("Switching workspaces drops text in an open field that cannot be staged.")
+                Some(
+                    "Switching workspaces drops text in the open field \"pic\" that cannot be staged."
+                )
             );
         }
         assert!(!present(cx, o.win, "discard-edits"), "the first is gone");

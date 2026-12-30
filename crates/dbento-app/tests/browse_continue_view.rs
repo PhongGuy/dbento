@@ -18,7 +18,7 @@ const BIG: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT, b BLOB); \
     INSERT INTO big SELECT x, 'v', x'00' FROM r;";
 
 /// `big` opened as the explorer does, parked at the default 1,000-row cap, then expired.
-fn expired_big(cx: &mut TestAppContext, sort: Option<&str>) -> Opened {
+pub(crate) fn expired_big(cx: &mut TestAppContext, sort: Option<&str>) -> Opened {
     expired_big_by(cx, sort, ParkEnd::Idle)
 }
 

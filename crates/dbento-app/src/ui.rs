@@ -262,6 +262,14 @@ impl IntoElement for MenuButton {
 
 impl DropdownMenu for MenuButton {}
 
+/// `text` cut to its first `max` characters and "…" when it is longer.
+pub fn clip_name(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}\u{2026}", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// A 22 px label chip on the raised fill with a hairline edge, named by its label for
 /// tests and assistive tech. Callers add icons with `.child`. The observed wrapper is the
 /// plain `Stateful<Div>` outside test builds.
@@ -1017,6 +1025,13 @@ pub fn notice(window: &mut Window, cx: &mut App, notice: Notice) {
     // The toast layer does not exist until the window's first view is built. Deferred calls run
     // in the order they were made, so several notices keep theirs.
     window.defer(cx, move |window, cx| push_notice(window, cx, notice));
+}
+
+/// Takes the notice with `text` down, if it is still up; deferred as [`notice`] is.
+pub fn end_notice(text: String, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        window.remove_notification1::<Notice>(SharedString::from(text), cx);
+    });
 }
 
 // Shows `notice` at once, on a window whose toast layer exists.

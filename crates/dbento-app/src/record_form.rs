@@ -72,6 +72,8 @@ pub struct OpenField {
     view: EntityId,
     /// The statement, table row and result column.
     at: (usize, usize, usize),
+    /// Its column's name as shown.
+    pub(crate) name: String,
     text: SharedString,
 }
 
@@ -85,8 +87,18 @@ pub(crate) fn say_dropped(name: &str, why: &str, window: &mut Window, cx: &mut A
 }
 
 impl OpenField {
-    pub(crate) fn new(view: EntityId, at: (usize, usize, usize), text: SharedString) -> Self {
-        Self { view, at, text }
+    pub(crate) fn new(
+        view: EntityId,
+        at: (usize, usize, usize),
+        name: String,
+        text: SharedString,
+    ) -> Self {
+        Self {
+            view,
+            at,
+            name,
+            text,
+        }
     }
 }
 
@@ -298,9 +310,10 @@ impl RecordForm {
         if self.finish_edit(true, window, cx) {
             return None;
         }
-        let at = (self.stmt, self.row, self.editing()?);
+        let open = self.editing.as_ref()?;
+        let at = (self.stmt, self.row, open.col);
         let text = self.editor.read(cx).value();
-        Some(OpenField::new(cx.entity_id(), at, text))
+        Some(OpenField::new(cx.entity_id(), at, open.name.clone(), text))
     }
 
     /// The result column being edited.
@@ -349,6 +362,12 @@ impl RecordForm {
             return true;
         };
         self.typed_value(&field, cx).is_ok()
+    }
+
+    /// The name of the open field when its text could not be staged as it stands.
+    pub(crate) fn held_name(&self, cx: &App) -> Option<&str> {
+        let open = self.editing.as_ref()?;
+        (!self.stages(cx)).then_some(open.name.as_str())
     }
 
     /// Whether a field is open on a row marked for deletion with text that is valid, so correcting
@@ -453,7 +472,11 @@ impl RecordForm {
     // Tells the model whether new rows would take an open field with them.
     fn note_open(&self, open: bool, cx: &mut Context<Self>) {
         let form = cx.entity_id();
-        self.model.update(cx, |m, _| m.note_editor(form, open));
+        self.model.update(cx, |m, cx| {
+            m.note_editor(form, open);
+            // The pane may say that a filter waits for this field.
+            cx.notify();
+        });
     }
 
     /// The dim "was" line under a staged field, with Revert and, for a capped original,

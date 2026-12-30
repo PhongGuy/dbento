@@ -2,11 +2,11 @@
 //! open field that holds them back is called.
 
 use dbento_core::display_key;
-use gpui_kit::{App, Context, Focusable as _, Window};
+use gpui_kit::{App, Context, Entity, Focusable as _, Window};
 
 use super::ResultsPane;
 use crate::grid::data_col;
-use crate::record_form::OpenField;
+use crate::record_form::{OpenField, RecordForm};
 use crate::staged::GridRow;
 use crate::ui;
 
@@ -55,9 +55,16 @@ impl ResultsPane {
         let (row, col) = self.editing?;
         let data = data_col(col)?;
         let text = self.cell_editor.read(cx).value();
+        let name = self.cell_opened.0.clone();
         let m = self.model.read(cx);
         (text != self.cell_opened.1 && m.cell_text_at(m.grid_row(row), data).is_none())
-            .then(|| OpenField::new(cx.entity_id(), (0, row, data), text))
+            .then(|| OpenField::new(cx.entity_id(), (0, row, data), name, text))
+    }
+
+    /// The column of the first open cell or field whose text cannot be staged, as shown.
+    pub(super) fn held_column(&self, cx: &Context<Self>) -> Option<String> {
+        let form = |form: Entity<RecordForm>| form.read(cx).held_name(cx).map(str::to_owned);
+        (self.held_cell(cx).map(|open| open.name)).or_else(|| self.forms().find_map(form))
     }
 
     /// Closes the cell editor and every form's open field unstaged and without a notice: the

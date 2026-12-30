@@ -43,11 +43,12 @@ impl Shell {
             return HopRoom::Fenced;
         }
         let before = model.read(cx).edits().len();
-        let fields = settle(tab, window, cx).len();
+        let fields = settle(tab, window, cx);
         if model.read(cx).edits().len() != before {
             return HopRoom::Staged;
         }
-        let Some(detail) = field_detail(&showing(rel), fields) else {
+        let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
+        let Some(detail) = field_detail(&showing(rel), &names) else {
             return HopRoom::Free;
         };
         let answers = Answers {
@@ -55,7 +56,7 @@ impl Shell {
             go: "Discard",
         };
         let pane = tab.read(cx).results_pane().clone();
-        let title = discard_fields_title(fields);
+        let title = discard_fields_title(names.len());
         self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
             pane.update(cx, |p, cx| p.discard_editors(w, cx));
             again(s, w, cx);

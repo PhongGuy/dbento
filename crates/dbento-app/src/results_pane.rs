@@ -1711,6 +1711,13 @@ impl ResultsPane {
         true
     }
 
+    fn held_notice(&self) -> String {
+        let name = &self.cell_opened.0;
+        format!(
+            "The text typed in \"{name}\" cannot be staged now. Press Escape in the grid to drop it."
+        )
+    }
+
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
     /// Changed text that cannot be staged keeps it open with a notice. Returns whether it closed.
     pub fn finish_edit(
@@ -1724,16 +1731,15 @@ impl ResultsPane {
             return true;
         };
         if stage && self.held_cell(cx).is_some() {
-            let name = &self.cell_opened.0;
-            let text = format!(
-                "The text typed in \"{name}\" cannot be staged now. Press Escape in it to drop it."
-            );
+            let text = self.held_notice();
             let kind = ui::NoticeKind::Warning;
             ui::notice(window, cx, ui::Notice { text, kind });
             return false;
         }
         // Cleared first, so the selection events below no longer see an open editor.
         self.set_editing(None, cx);
+        // What it asks for is done.
+        ui::end_notice(self.held_notice(), window, cx);
         if stage && let Some(data) = data_col(col) {
             let text = self.cell_editor.read(cx).value().to_string();
             self.model.update(cx, |m, cx| {
@@ -4260,7 +4266,7 @@ impl Render for ResultsPane {
         let strip_level = self.strip.level_for(strip_contents);
         let strip_narrow = strip_level >= STRIP_LEVELS;
         let (edit_strip, banner) = (self.edit_strip(strip_level, cx), self.edit_banner(cx));
-        let field_error = self.field_error_line(cx);
+        let field_error = (self.field_error_line(cx)).or_else(|| self.filter_waits_line(cx));
         let kept = self.kept_band(cx);
         let export = self.export_button(strip_narrow, cx);
         let value_panel = self.value_panel_button(strip_narrow, cx);
@@ -5149,11 +5155,18 @@ impl Render for ResultsPane {
             .flex_col()
             .min_h_0()
             .key_context("ResultsPane")
-            // Esc hides the note; capture sees it before the DataTable's own Cancel handler.
+            // Esc hides the note; capture sees it before the DataTable's own Cancel handler. With
+            // the keys in the grid it then drops the text a click on another cell left open, and
+            // only the next one clears the selection.
             .capture_action(
-                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
                     if this.readonly.take().is_some() {
                         cx.notify();
+                    } else if this.table.read(cx).focus_handle(cx).is_focused(window)
+                        && this.held_cell(cx).is_some()
+                    {
+                        this.finish_edit(false, false, window, cx);
+                        cx.stop_propagation();
                     }
                 }),
             )
