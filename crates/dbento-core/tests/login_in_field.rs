@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use crate::support::{pg_fixture, run};
 use dbento_core::{
-    ConnectError, Limits, Secret, Session, SessionOptions, SshChainCheck, SshEnv, SshHome,
-    SshSecrets, StatePaths, Workspace, connect, probe_host_key, resolve_ssh, ssh_channel_check,
+    ConnectError, HintAudience, Limits, MemoryEnvTargets, MemoryStore, Secret, Session,
+    SessionOptions, SshChainCheck, SshEnv, SshHome, SshSecrets, StatePaths, Workspace, connect,
+    probe_host_key, proxy_secret_for, release_secret, resolve_ssh, secret_hint_for,
+    ssh_channel_check,
 };
 use dbento_testkit::{closed_port, pg_db};
 
@@ -68,6 +70,78 @@ fn a_flagged_host_opens_no_socket() {
     }
 }
 
+/// Corrects each refused host and expects the environment's password to go to the corrected one.
+#[tokio::test]
+async fn a_refused_host_leaves_no_trace_once_corrected() {
+    let direct = |host: &str| format!("host = \"{host}\"");
+    let proxied = |host: &str| {
+        format!(
+            "host = \"db\"\nproxy = {{ type = \"http\", host = \"{host}\", port = 1, user = \"p\" }}"
+        )
+    };
+    let tunnelled = |host: &str| format!("host = \"db\"\nssh = {{ host = \"{host}\" }}");
+    type Way<'a> = &'a dyn Fn(&str) -> String;
+    let ways: [(&str, Way); 3] = [
+        ("host", &direct),
+        ("proxy.host", &proxied),
+        ("ssh.host", &tunnelled),
+    ];
+    let env = |v: &str| v.starts_with("DBENTO_").then(|| "typed".to_owned());
+    for (field, way) in ways {
+        let at = |host| {
+            workspace(&format!(
+                "engine = \"postgres\"\nuser = \"me\"\ndatabase = \"shop\"\n{}",
+                way(host)
+            ))
+        };
+        let (store, targets) = (MemoryStore::new(), MemoryEnvTargets::new());
+        let secrets = |ws: &Workspace| {
+            let conn = ws.declared("c").unwrap();
+            release_secret(ws, conn, &store, &env, &targets).map(drop)?;
+            proxy_secret_for(ws, conn, &store, &env, &targets).map(drop)
+        };
+        let flagged = at("me:hunter2@db");
+        secrets(&flagged).unwrap();
+        if field != "ssh.host" {
+            let e = failed(open(&flagged, SessionOptions::default()).await);
+            assert!(
+                matches!(e, ConnectError::LoginInField { field: f } if f == field),
+                "{e:?}"
+            );
+        }
+        let conn = flagged.declared("c").unwrap();
+        for audience in [HintAudience::Cli, HintAudience::App, HintAudience::Ai] {
+            // A password stored now would be bound to the host that is about to change.
+            let hint = secret_hint_for(&flagged, conn, &store, audience);
+            assert_eq!(hint, None, "{field}");
+        }
+        secrets(&at("db2")).unwrap_or_else(|e| panic!("{field}: {e}"));
+        assert!(
+            secrets(&at("db3")).is_err(),
+            "{field}: the corrected host is recorded"
+        );
+        // Once a real host is known, the refusal still names the field and not the variable.
+        if field != "ssh.host" {
+            secrets(&flagged).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_flagged_host_behind_ssh_or_a_proxy_hints_at_no_password() {
+    for way in [
+        "ssh = { host = \"b\" }",
+        "proxy = { type = \"http\", host = \"p\", port = 1 }",
+    ] {
+        let ws = workspace(&format!(
+            "engine = \"postgres\"\nhost = \"me:hunter2@db\"\nuser = \"me\"\ndatabase = \"shop\"\n{way}"
+        ));
+        let conn = ws.declared("c").unwrap();
+        let hint = secret_hint_for(&ws, conn, &MemoryStore::new(), HintAudience::Cli);
+        assert_eq!(hint, None, "{way}");
+    }
+}
+
 #[tokio::test]
 async fn a_flagged_host_behind_ssh_is_not_refused() {
     let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -86,7 +160,7 @@ async fn a_flagged_host_behind_ssh_is_not_refused() {
     assert_eq!(
         e.to_string(),
         format!(
-            "cannot reach the SSH server 127.0.0.1:{port}: could not connect. Its message is withheld, because `host` looks like it holds a login."
+            "cannot reach the SSH server 127.0.0.1:{port}: could not connect. The error message is withheld, because `host` looks like it holds a login. Correct that field to see it."
         )
     );
     let proxied = workspace(&format!(
@@ -146,7 +220,7 @@ async fn a_70_byte_user_cut_by_postgres_does_not_leak() {
     );
     assert_eq!(
         failed(opened.await).to_string(),
-        "cannot open the database: could not connect. Its message is withheld, because `user` may hold a password."
+        "cannot open the database: could not connect. The error message is withheld, because `user` may hold a password."
     );
 }
 
@@ -237,6 +311,6 @@ async fn unreadable_ssh_settings_are_named() {
     );
     assert_eq!(
         failed(open(&ws, opts).await).to_string(),
-        "cannot reach the SSH server b: the SSH settings could not be read. Its message is withheld, because `user` may hold a password."
+        "cannot reach the SSH server b: the SSH settings could not be read. The error message is withheld, because `user` may hold a password."
     );
 }

@@ -234,9 +234,19 @@ fn has_credentials(text: &str) -> bool {
         .is_some_and(|(login, _)| login.contains(':'))
 }
 
-fn names_password(text: &str) -> bool {
+/// Whether `text` sets a password by name, as in `pwd = x`. A `pass` counts only as a word of its
+/// own, since `compass=1` sets none.
+#[doc(hidden)]
+pub fn names_password(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("password=") || text.contains("pwd=")
+    text.match_indices('=').any(|(at, _)| {
+        let name = text[..at].trim_end();
+        let own_word = |before: &str| !before.ends_with(char::is_alphanumeric);
+        ["password", "passwd", "pwd"]
+            .iter()
+            .any(|word| name.ends_with(word))
+            || name.strip_suffix("pass").is_some_and(own_word)
+    })
 }
 
 /// A path with one leading `/`, such as a socket's. Two start a URL without its scheme.

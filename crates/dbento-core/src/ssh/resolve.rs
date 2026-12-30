@@ -806,7 +806,7 @@ mod withheld_tests {
             let shown = e.withheld(&conn("app:hunter2"));
             assert_eq!(
                 shown.to_string(),
-                "the SSH settings could not be read. Its message is withheld, because `user` may hold a password."
+                "the SSH settings could not be read. The error message is withheld, because `user` may hold a password."
             );
             assert!(!format!("{shown:?}").contains("hunter2"), "{shown:?}");
         }

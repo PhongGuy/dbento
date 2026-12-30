@@ -271,7 +271,7 @@ fn an_unflagged_error_reads_as_before() {
 
 #[test]
 fn each_withheld_text_reads_as_planned() {
-    const W: &str = "Its message is withheld, because `user` may hold a password.";
+    const W: &str = "The error message is withheld, because `user` may hold a password.";
     let conn = unsure();
     let c = || CANARY.to_owned();
     let cases = [
@@ -300,7 +300,7 @@ fn each_withheld_text_reads_as_planned() {
                 path: "/w/ca.pem".into(),
                 reason: c(),
             },
-            "TLS with h failed: tls_ca file /w/ca.pem: could not connect. W",
+            "TLS with h failed: tls_ca file /w/ca.pem: the file could not be used. W",
         ),
         (
             ConnectError::SshConnect {
@@ -368,12 +368,12 @@ fn each_withheld_text_reads_as_planned() {
     assert_eq!(
         tls.withheld(&mongo("mongodb://u%3Ahunter2@h/d"))
             .to_string(),
-        "TLS with mongodb://(withheld)@h/d failed: could not connect. Its message is withheld, because `uri` may hold a password."
+        "TLS with mongodb://(withheld)@h/d failed: could not connect. The error message is withheld, because `uri` may hold a password."
     );
     let sure = conn_with_database();
     assert_eq!(
         ConnectError::open(c()).withheld(&sure).to_string(),
-        "cannot open the database: could not connect. Its message is withheld, because `database` looks like it holds a login."
+        "cannot open the database: could not connect. The error message is withheld, because `database` looks like it holds a login. Correct that field to see it."
     );
     assert_eq!(
         ConnectError::LoginInField { field: "host" }.to_string(),
@@ -387,22 +387,27 @@ fn conn_with_database() -> ConnectionConfig {
 
 #[test]
 fn a_withheld_sign_in_names_the_jump_host_and_the_secret() {
-    const W: &str = "Its message is withheld, because `user` may hold a password.";
     let conn = unsure();
     let hop = auth(Some((1, 2)), vec!["--ssh-password"]).withheld(&conn);
     assert_eq!(
         hop.to_string(),
-        format!(
-            "SSH login failed: the SSH sign-in failed (jump host 1 of 2). {W} Set it with `dbento secret set --ssh-password --jump 1 pg`"
-        )
+        "SSH login failed: on jump host 1 of 2, the error message is withheld, because `user` may hold a password. To store the SSH password, run `dbento secret set --ssh-password --jump 1 pg`"
     );
     let server = auth(None, vec!["--ssh-password", "--ssh-key-passphrase"]).withheld(&conn);
     assert_eq!(
         server.to_string(),
-        format!(
-            "SSH login failed: the SSH sign-in failed. {W} Set it with `dbento secret set pg --ssh-password`. Set it with `dbento secret set pg --ssh-key-passphrase`"
-        )
+        "SSH login failed: the error message is withheld, because `user` may hold a password. To store the SSH password, run `dbento secret set pg --ssh-password`. To store the SSH key passphrase, run `dbento secret set pg --ssh-key-passphrase`"
     );
+}
+
+#[test]
+fn a_folder_withholds_no_error() {
+    let conn = conn("host = \"h\"\ndatabase = \"d\"\nuser = \"app\"\nfolder = \"Clients: a@b\"");
+    assert_eq!(conn.login_fields().len(), 1);
+    for e in every_variant() {
+        let before = format!("{e:?}");
+        assert_eq!(format!("{:?}", e.withheld(&conn)), before);
+    }
 }
 
 #[test]
@@ -415,6 +420,8 @@ fn a_reason_is_as_sure_as_its_field() {
     for field in fields {
         let sure = because(field.key()).contains("looks like it holds a login");
         assert_eq!(sure, field.is_sure(), "{field:?}");
+        let fix = because(field.key()).ends_with("Correct that field to see it.");
+        assert_eq!(fix, field.is_sure(), "{field:?}");
     }
     let [field] = mongo("mongodb://a%3Ab@h/d").login_fields()[..] else {
         panic!("one field");
@@ -459,7 +466,7 @@ fn an_error_without_a_cause_is_other() {
 
 #[test]
 fn each_cause_has_its_sentence() {
-    const W: &str = "Its message is withheld, because `user` may hold a password.";
+    const W: &str = "The error message is withheld, because `user` may hold a password.";
     const HEADS: [&str; 4] = [
         "cannot open the database: ",
         "cannot reach the SSH server b:22: ",

@@ -139,6 +139,12 @@ impl HostKey {
     }
 }
 
+/// What to do about line `line` of the known_hosts `file`, where no command can name its host.
+#[doc(hidden)]
+pub fn known_hosts_line_fix(file: &Path, line: usize) -> String {
+    format!("fix or delete line {line} of {}", file.display())
+}
+
 /// Why a presented host key is refused although known_hosts names its host.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

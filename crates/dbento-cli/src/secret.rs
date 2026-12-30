@@ -7,9 +7,10 @@ use anyhow::{Context, bail};
 use dbento_core::{
     Adopted, CaPem, ConnectError, ConnectionConfig, Engine, EnvTarget, EnvTargets, EnvUse,
     FileEnvTargets, HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource,
-    SecretStore, SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
-    env_target_fix, is_env_secret_name, jump_password_env_var, login_shown, pin_env_target,
-    pinned_env_uses, proxy_password_env_var, resolve_ssh, ssh_password_env_var,
+    SecretStore, SshHome, SshResolveError, StatePaths, TimedStore, Workspace, ai_password_env_var,
+    database_env_var, env_target_fix, is_env_secret_name, jump_password_env_var, login_shown,
+    pin_env_target, pinned_env_uses, proxy_password_env_var, refuse_login_host, resolve_ssh,
+    ssh_password_env_var,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -81,6 +82,27 @@ pub(crate) fn store() -> TimedStore<LazyKeychain> {
 /// Where this machine's environment secrets were sent before, under the state folder.
 pub(crate) fn env_targets() -> FileEnvTargets {
     FileEnvTargets::from_state(StatePaths::from_env().as_ref())
+}
+
+/// Refuses a connection whose host holds a login, as a connect does: a secret stored or a variable
+/// pinned now would stay bound to that host. An unknown name is left to the caller's own check.
+pub(crate) fn refuse_bad_host(
+    ws: &Workspace,
+    name: &str,
+    home: Option<&SshHome>,
+) -> anyhow::Result<()> {
+    let Some(conn) = ws.connection(name) else {
+        return Ok(());
+    };
+    refuse_login_host(&conn)?;
+    let ssh_host = conn.login_fields().iter().any(|f| f.key() == "ssh.host");
+    // Only a resolve tells whether `ssh` would refuse the host; its other failures are not ours.
+    if let (true, Some(home)) = (ssh_host, home)
+        && let Err(e @ SshResolveError::LoginInField { .. }) = resolve_ssh(&conn, ws.dir(), home)
+    {
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// The connection `name` when it keeps its secret in the keychain; otherwise an error that

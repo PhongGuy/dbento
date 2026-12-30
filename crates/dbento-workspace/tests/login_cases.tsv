@@ -19,6 +19,9 @@ host	::1	clean	passes
 host	[::1]	clean	passes	
 host	fe80::1%eth0	clean	passes	
 host	fe80::1%40	clean	refused	stricter: the zone is also an escaped @
+host	db password = hunter2	login	refused	
+host	db passwd=hunter2	login	refused	
+host	db pass=hunter2	login	refused	
 ssh_host	u:hunter2@bastion	login	refused	
 ssh_host	u%3Ahunter2%40bastion	login	refused	
 ssh_host	u:hunter2%40bastion	login	refused	
@@ -47,6 +50,15 @@ name	a:b	clean	passes
 name	C:\me@x\a.db	clean	passes	
 name	C:/me@x/a.db	clean	passes	
 name	/srv/a:b@c	clean	passes	
+name	password = hunter2	login	refused	
+name	passwd=hunter2	login	refused	
+name	db_pass =hunter2	login	refused	
+name	pass%20%3D%20hunter2	login	refused	
+name	shop?user=me&pass=hunter2	login	refused	
+name	pass	clean	passes	
+name	password	clean	passes	
+name	compass=1	clean	passes	
+name	bypass = 1	clean	passes	
 path	postgres://u:hunter2@h/d	login	refused	
 path	postgres://u:hun/hunter2@h/d	login	refused	
 path	postgres%3A//u:hunter2@h	login	refused	
@@ -58,6 +70,8 @@ path	C:\me@x\a.db	clean	passes
 path	/srv/a:b@c.db	clean	passes	
 path	data/shop.db	clean	passes	
 path	~/.ssh/id_ed25519	clean	passes	
+path	postgres://h/d?user=u&pass=hunter2	login	refused	
+path	data/compass=1.db	clean	passes	
 uri	mongodb://app%3Ahunter2@h/d	login	-	
 uri	mongodb://app%3Ahunter2%40h/d	login	-	
 uri	mongodb://app@h:27017/d	clean	-	

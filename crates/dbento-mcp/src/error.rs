@@ -891,8 +891,8 @@ mod tests {
     #[test]
     fn a_withheld_jump_host_failure_still_names_its_place() {
         let hop = ToolError::from_connect(&ConnectError::SshAuth {
-            message: "the SSH sign-in failed (jump host 1 of 2). Its message is withheld, because \
-                      `ssh.jump` may hold a password."
+            message: "on jump host 1 of 2, the error message is withheld, because `ssh.jump` may \
+                      hold a password."
                 .into(),
             hop: Some((1, 2)),
             missing: vec!["--ssh-password"],

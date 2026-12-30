@@ -1020,11 +1020,29 @@ fn missing_secrets(
     .collect()
 }
 
-/// How to store the secret `flag` names for a sign-in of `owner`: a jump host's has its own slot.
-pub(crate) fn set_with(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+/// How to store the secret `flag` names for a sign-in of `owner`, after a text that named it.
+fn set_with(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+    format!("Set it with {}", set_command(owner, hop, flag))
+}
+
+/// [`set_with`] for a text that did not name the secret.
+pub(crate) fn how_to_store(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
+    let secret = if flag == "--ssh-password" {
+        "SSH password"
+    } else {
+        "SSH key passphrase"
+    };
+    format!(
+        "To store the {secret}, run {}",
+        set_command(owner, hop, flag)
+    )
+}
+
+/// A jump host's secret has a slot of its own.
+fn set_command(owner: &str, hop: Option<(usize, usize)>, flag: &str) -> String {
     match hop {
-        Some((n, _)) => format!("Set it with `dbento secret set {flag} --jump {n} {owner}`"),
-        None => format!("Set it with `dbento secret set {owner} {flag}`"),
+        Some((n, _)) => format!("`dbento secret set {flag} --jump {n} {owner}`"),
+        None => format!("`dbento secret set {owner} {flag}`"),
     }
 }
 
