@@ -60,12 +60,12 @@ mod tab_filter;
 mod tab_question;
 mod tab_txn;
 
-use loaded_filter::Resting;
+use loaded_filter::{Resting, SortingIn};
 use tab_filter::{Refusal, filtered, not_editable_reason};
 
 pub(crate) use tab_question::showing;
 
-pub use loaded_filter::{FILTER_DEBOUNCE, filter_hint};
+pub use loaded_filter::{FILTER_DEBOUNCE, SORTING_IN_DELAY, filter_hint};
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
     COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED, COUNT_NOTHING, COUNT_REFUSED, COUNT_RERUN,
@@ -861,6 +861,8 @@ pub struct TabModel {
     unstarted: Option<Unstarted>,
     /// Column texts typed over loaded rows that have not filtered them yet.
     resting: Option<Resting>,
+    /// The sorted results of which rows wait for their place.
+    sorting_in: Vec<SortingIn>,
     /// The relation asked of the runner whose description has not landed yet.
     target_pending: Option<RelationRef>,
     /// What the pending target's first browse carries.
@@ -1161,6 +1163,7 @@ impl TabModel {
             browse: None,
             unstarted: None,
             resting: None,
+            sorting_in: Vec::new(),
             target_pending: None,
             target_browse: Browse::default(),
             target_queued: false,
@@ -3141,6 +3144,7 @@ impl TabModel {
             let _ = this.update(cx, |m, cx| {
                 m.message_task = None;
                 m.browse_landed(answer, want, first, sent, cx);
+                m.search_new(cx);
                 m.flush_follow(cx);
                 cx.notify();
             });
@@ -3484,6 +3488,7 @@ impl TabModel {
             Some(descending) => store.sort_local(col, descending),
             None => store.clear_local_sort(),
         }
+        self.search_new(cx);
         cx.notify();
         true
     }
@@ -3830,8 +3835,8 @@ impl TabModel {
     }
 
     /// A browse state, exactly one result, the last run's text is the browse SQL (trimmed),
-    /// that statement did not end Failed or Skipped, and no filter over its loaded rows is in
-    /// force or on its way. Read-only and identity do not matter.
+    /// that statement did not end Failed or Skipped, and its loaded rows are not sorted, nor is a
+    /// filter over them in force or on its way. Read-only and identity do not matter.
     pub fn browse_result(&self) -> bool {
         let Some(state) = &self.browse else {
             return false;
@@ -3843,7 +3848,8 @@ impl TabModel {
             && !self.results[0].closed
             && !self.results[0].store.released()
             && !self.results[0].store.end().is_some_and(failed_or_skipped)
-            // Edits name rows by position, which a filter over the loaded rows changes.
+            // Edits name rows by position, which a sort or filter over the loaded rows changes.
+            && self.results[0].store.local_sort().is_none()
             && !self.first_holds_filter()
     }
 

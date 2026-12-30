@@ -1,5 +1,6 @@
 //! Fixtures shared by the app's integration tests.
 #![allow(dead_code)]
+pub mod arrange;
 pub mod filter;
 pub mod loaded_filter;
 pub mod rail;
@@ -216,7 +217,18 @@ pub fn batches(
     Arc<[dbento_core::ColumnInfo]>,
     Vec<dbento_core::ResultBatch>,
 ) {
-    let fx = fixture("", "");
+    batches_of("", sql)
+}
+
+/// [`batches`] on a fixture that `init` filled.
+pub fn batches_of(
+    init: &str,
+    sql: &str,
+) -> (
+    Arc<[dbento_core::ColumnInfo]>,
+    Vec<dbento_core::ResultBatch>,
+) {
+    let fx = fixture(init, "");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

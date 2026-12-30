@@ -133,9 +133,10 @@ struct Saved {
 }
 
 // A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
-// (it decides which row is at a position), the staged edits' stamp, the position and the shown
-// slice's address and length, so a re-staged or reloaded value reads as a new cell. Stamps
-// only ever compare for equality: undo brings an older one back.
+// (it decides which row is at a position), the staged edits' stamp, the cell by its loaded row, which
+// stays when others land above it, and the shown slice's address and length, so a re-staged or
+// reloaded value reads as a new cell. Stamps only ever compare for equality: undo brings an older one
+// back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
@@ -154,11 +155,15 @@ impl CellKey {
             Some(CellRef::Bytes(b)) => (3, b.as_ptr() as usize, b.len()),
             Some(_) => (4, 0, 0),
         };
+        let (filter, _, loaded) = standing(m, &at);
         Self {
             run: m.run_id(),
-            filter: filter_mark(m, at.stmt),
+            filter,
             stamp: m.edits().stamp(),
-            at,
+            at: CursorCell {
+                row: loaded.map_or(at.row, GridRow::Loaded),
+                ..at
+            },
             cell,
         }
     }
@@ -935,6 +940,10 @@ impl ValuePanel {
         });
         // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key && matches!(unparked, Unparked::Nothing) {
+            // Only its place changed, so what the panel holds of the cell stays, its scroll included.
+            if std::mem::replace(&mut self.showing, at) != at {
+                cx.notify();
+            }
             return self.notify_if_outside_changed(cx);
         }
         self.key = key;

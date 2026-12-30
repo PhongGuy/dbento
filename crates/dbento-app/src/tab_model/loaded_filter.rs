@@ -7,10 +7,21 @@ use dbento_core::{CellTest, ColumnInfo, Engine, FilterTimes};
 use gpui_kit::{AppContext as _, Context, Task};
 
 use super::{Discard, StatementResult, TabModel};
-use crate::results::FilterScan;
+use crate::results::Arrange;
 
 /// How long typing rests before it filters the loaded rows.
 pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long rows wait for their place in a local sort before the footer says so.
+pub const SORTING_IN_DELAY: Duration = Duration::from_millis(300);
+
+/// A sorted result of which rows have waited for their place without a break.
+pub(super) struct SortingIn {
+    stmt: usize,
+    /// They have for [`SORTING_IN_DELAY`].
+    long: bool,
+    _timer: Task<()>,
+}
 
 /// Typed text of one result that waits for its rest to end, and then for a table on its way;
 /// dropping it calls that off.
@@ -162,9 +173,11 @@ impl TabModel {
         if !self.takes_loaded(stmt) {
             return;
         }
-        if let Some(scan) = self.results[stmt].store.filter_scan() {
-            self.scan_loaded(scan, cx);
+        if let Some(job) = self.results[stmt].store.filter_scan() {
+            self.arrange_loaded(job, cx);
         }
+        // A filter taken away calls off a job that may have been placing rows too.
+        self.search_new(cx);
         cx.notify();
     }
 
@@ -214,6 +227,7 @@ impl TabModel {
         self.end_rest(stmt);
         if let Some(result) = self.results.get_mut(stmt) {
             result.store.clear_column_filters();
+            self.search_new(cx);
             cx.notify();
         }
     }
@@ -229,29 +243,70 @@ impl TabModel {
         self.resting.take_if(|r| r.stmt == stmt);
     }
 
-    /// Searches the rows that arrived under a filter and were not tested yet, each result one
-    /// scan at a time; call it wherever rows may have arrived or a scan has landed.
+    /// Places and searches the rows that arrived on a sorted or filtered result, each result one
+    /// job at a time; call it wherever rows may have arrived, a job has landed or one was called off.
     pub fn search_new(&mut self, cx: &mut Context<Self>) {
-        let scans: Vec<_> = (self.results.iter_mut())
-            .filter_map(|r| r.store.catch_up())
+        let jobs: Vec<_> = (self.results.iter_mut())
+            .filter_map(|r| r.store.arrange())
             .collect();
-        for scan in scans {
-            self.scan_loaded(scan, cx);
+        for job in jobs {
+            self.arrange_loaded(job, cx);
         }
+        self.time_waiting(cx);
     }
 
-    // Tests the rows off the main thread and lands the answer on the store that waits for it,
+    /// Times how long rows of sorted results wait for their place; [`Self::search_new`] calls it,
+    /// so a landing that leaves none waiting ends the wait.
+    pub fn time_waiting(&mut self, cx: &mut Context<Self>) {
+        let waits =
+            |m: &Self, stmt: usize| (m.results.get(stmt)).is_some_and(|r| r.store.unplaced() > 0);
+        let mut known = std::mem::take(&mut self.sorting_in);
+        // A new run starts with no row waiting, so what an earlier one left ends here as well.
+        known.retain(|w| waits(self, w.stmt));
+        for stmt in 0..self.results.len() {
+            if !waits(self, stmt) || known.iter().any(|w| w.stmt == stmt) {
+                continue;
+            }
+            let timer = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SORTING_IN_DELAY).await;
+                // Dropping the wait drops this timer, so the one it finds is its own.
+                let _ = this.update(cx, |m, cx| {
+                    if let Some(wait) = m.sorting_in.iter_mut().find(|w| w.stmt == stmt) {
+                        wait.long = true;
+                        cx.notify();
+                    }
+                });
+            });
+            known.push(SortingIn {
+                stmt,
+                long: false,
+                _timer: timer,
+            });
+        }
+        self.sorting_in = known;
+    }
+
+    /// How many rows of result `stmt` wait for their place in its local sort, once some have for
+    /// [`SORTING_IN_DELAY`] without a break; None before, so that quick jobs show nothing.
+    pub fn sorting_in(&self, stmt: usize) -> Option<u64> {
+        let mut waits = self.sorting_in.iter();
+        let long = waits.any(|w| w.long && w.stmt == stmt);
+        let waiting = self.results.get(stmt)?.store.unplaced();
+        (long && waiting > 0).then_some(waiting)
+    }
+
+    // Runs the job off the main thread and lands its answer on the store that waits for it,
     // wherever that is by then; without one it is dropped.
-    fn scan_loaded(&mut self, scan: FilterScan, cx: &mut Context<Self>) {
-        let answer = cx.background_spawn(async move { scan.run() });
+    fn arrange_loaded(&mut self, job: Arrange, cx: &mut Context<Self>) {
+        let answer = cx.background_spawn(async move { job.run() });
         cx.spawn(async move |this, cx| {
-            let Some(scan) = answer.await else { return };
+            let Some(found) = answer.await else { return };
             let _ = this.update(cx, |m, cx| {
                 let mut stores = m.results.iter_mut().map(|r| &mut r.store);
-                let Some(store) = stores.find(|s| s.awaits(&scan)) else {
+                let Some(store) = stores.find(|s| s.awaits(found.id())) else {
                     return;
                 };
-                store.land_filter(scan);
+                store.land(found);
                 m.search_new(cx);
                 cx.notify();
             });
