@@ -1,4 +1,4 @@
-//! The export dialog: which rows (the loaded ones or the whole result) and in which format,
+//! The export dialog: which rows (the loaded ones shown or the whole result) and in which format,
 //! asked before the file.
 
 use std::cell::Cell;
@@ -26,8 +26,10 @@ pub struct ExportAsk {
     pub insert: bool,
     /// The format chosen when the dialog opens.
     pub initial: ExportFormatKind,
-    /// The loaded rows, for the "Loaded rows (N)" scope.
+    /// The rows shown, for the "Loaded rows (N)" or "Filtered rows (N)" scope.
     pub loaded_rows: u64,
+    /// Whether column filters hide loaded rows, which every text then says.
+    pub filtered: bool,
     /// The whole result when it can be exported by running it again; None hides that scope.
     pub whole: Option<WholeExport>,
 }
@@ -50,11 +52,14 @@ fn escapable(kind: ExportFormatKind) -> bool {
 }
 
 /// What the Whole result scope warns about once picked: the timeout always, and the parked
-/// result that stops fetching.
-fn whole_note(whole: &WholeExport) -> String {
+/// result that stops fetching and the filters it leaves aside.
+fn whole_note(whole: &WholeExport, filtered: bool) -> String {
     let mut note = "The statement timeout covers the whole export.".to_owned();
     if whole.parked {
         note.push_str(" The loaded result stops fetching.");
+    }
+    if filtered {
+        note.push_str(" The column filters do not apply.");
     }
     note
 }
@@ -98,12 +103,13 @@ pub fn ask_export(
     let whole = Rc::new(Cell::new(false));
     let escape = Rc::new(Cell::new(false));
     let insert = spec.insert;
-    let loaded_label = format!("Loaded rows ({})", group_digits(spec.loaded_rows));
-    let note = spec.whole.as_ref().map(whole_note);
-    let title = if note.is_some() {
-        "Export rows"
-    } else {
-        "Export loaded rows"
+    let which = if spec.filtered { "Filtered" } else { "Loaded" };
+    let loaded_label = format!("{which} rows ({})", group_digits(spec.loaded_rows));
+    let note = spec.whole.as_ref().map(|w| whole_note(w, spec.filtered));
+    let loaded_title = match &note {
+        _ if spec.filtered => "Export filtered rows",
+        Some(_) => "Export rows",
+        None => "Export loaded rows",
     };
     // Export takes the first focus once the first frame is drawn, so the ring sits on what
     // Enter presses: picking a format is harmless, and the save dialog still follows.
@@ -114,6 +120,11 @@ pub fn ask_export(
                 let handle = save_focus.clone();
                 window.defer(cx, move |window, cx| handle.focus(window, cx));
             }
+            let title = if whole.get() {
+                "Export the whole result"
+            } else {
+                loaded_title
+            };
             // The choices are the dialog's own state, painted as the selected rows; a click only
             // moves one, and Export sends whatever they hold then.
             let scope_row = |id: &'static str, label: String, is_whole: bool| {

@@ -21,10 +21,19 @@ port = 1
 database = \"u:hunter2@d\"
 user = \"u\"
 ";
-const SURE: [&str; 2] = [
-    "warning: connection `prod`: `host` looks like it holds a login. Keep only the address there; a password belongs in the keychain (`dbento secret set prod`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
-    "warning: connection `shop`: `database` looks like it holds a login. Take the login out of it; a password belongs in the keychain (`dbento secret set shop`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
-];
+const SURE: &str = "\
+warning: connection `prod`: `host` looks like it holds a login. Keep only the address there.
+warning: connection `shop`: `database` looks like it holds a login. Take the login out of it.
+A password belongs in the keychain (`dbento secret set <name>`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.
+";
+/// What `connections` says: the fields that may hold a login too, each with its connection's.
+const ALL: &str = "\
+warning: connection `prod`: `host` looks like it holds a login. Keep only the address there.
+warning: connection `prod`: `user` may hold a password, because of the `:` in it. If it does, take it out. If the `:` belongs there, nothing needs to change.
+warning: connection `prod`: `folder` may hold a password. If it does, take it out. If it holds none, nothing needs to change.
+warning: connection `shop`: `database` looks like it holds a login. Take the login out of it.
+A password belongs in the keychain (`dbento secret set <name>`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.
+";
 
 /// A workspace whose `lite` opens, followed by `more`, and a home of its own.
 struct Ws {
@@ -64,29 +73,27 @@ impl Ws {
             .unwrap()
     }
 
-    /// The lines of `dbento <args>`'s stderr that warn.
-    fn warned(&self, args: &[&str]) -> Vec<String> {
+    /// What `dbento <args>` says on stderr.
+    fn stderr(&self, args: &[&str]) -> String {
         let err = String::from_utf8(self.run(args).stderr).unwrap();
         assert!(!err.contains("hunter2"), "{args:?}: {err}");
-        let lines = err.lines().filter(|l| l.starts_with("warning: "));
-        lines.map(str::to_owned).collect()
+        err
     }
 }
 
 #[test]
-fn every_command_tells_a_sure_field_on_stderr() {
+fn every_command_tells_the_sure_fields_and_the_advice_once() {
     let ws = Ws::new(FLAGGED);
     for args in [
-        &["connections"][..],
-        &["connections", "--format", "json"],
-        &["query", "lite", "SELECT 1"],
+        &["query", "lite", "SELECT 1"][..],
         &["secret", "delete", "lite"],
         &["mcp"],
     ] {
-        let warned = ws.warned(args);
-        for line in SURE {
-            let times = warned.iter().filter(|w| *w == line).count();
-            assert_eq!(times, 1, "{args:?}: {line}\n{warned:#?}");
+        let err = ws.stderr(args);
+        assert_eq!(err.matches(SURE).count(), 1, "{args:?}: {err}");
+        for said in ["warning: ", "A password belongs"] {
+            let times = SURE.matches(said).count();
+            assert_eq!(err.matches(said).count(), times, "{args:?}: {err}");
         }
     }
 }
@@ -94,28 +101,23 @@ fn every_command_tells_a_sure_field_on_stderr() {
 #[test]
 fn a_colon_in_a_user_is_told_by_connections_only() {
     let ws = Ws::new(FLAGGED);
-    assert_eq!(ws.warned(&["query", "lite", "SELECT 1"]), SURE);
-    assert_eq!(ws.warned(&["mcp"]), SURE);
     for args in [&["connections"][..], &["connections", "--format", "json"]] {
-        let warned = ws.warned(args);
-        let [host, database, user, folder] = &warned[..] else {
-            panic!("four lines: {warned:#?}");
-        };
-        assert_eq!([host, database], SURE);
-        assert!(
-            user.starts_with("warning: connection `prod`: `user` may hold a password, because"),
-            "{user}"
-        );
-        assert!(
-            folder.starts_with("warning: connection `prod`: `folder` may hold a password. "),
-            "{folder}"
-        );
+        assert_eq!(ws.stderr(args), ALL, "{args:?}");
     }
     let legal = Ws::new(
         "[connections.nas]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"admin:target\"\n",
     );
-    assert!(legal.warned(&["query", "lite", "SELECT 1"]).is_empty());
-    assert_eq!(legal.warned(&["connections"]).len(), 1);
+    let quiet = legal.stderr(&["query", "lite", "SELECT 1"]);
+    assert!(
+        !quiet.contains("nas") && !quiet.contains("password"),
+        "{quiet}"
+    );
+    let told = legal.stderr(&["connections"]);
+    assert!(
+        told.starts_with("warning: connection `nas`: `user` may hold"),
+        "{told}"
+    );
+    assert!(told.contains("(`dbento secret set nas`)"), "{told}");
 }
 
 #[test]

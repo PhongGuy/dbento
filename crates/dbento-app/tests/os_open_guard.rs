@@ -138,7 +138,7 @@ fn a_second_request_during_its_question_replaces_the_first(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_request_during_another_question_is_dropped(cx: &mut TestAppContext) {
+fn a_request_during_another_question_waits_for_its_answer(cx: &mut TestAppContext) {
     let o = staged(cx);
     let other_ws = support::fixture("", "");
     let other = other_ws.dir.path().to_path_buf();
@@ -155,6 +155,12 @@ fn a_request_during_another_question_is_dropped(cx: &mut TestAppContext) {
         label_of(cx, o.win, "confirm-detail").as_deref(),
         Some("Switching workspaces drops it."),
         "the switch's question stays"
+    );
+    click_id(cx, o.win, "discard-keep");
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Opening a file drops it."),
+        "then it asks its own"
     );
     click_id(cx, o.win, "discard-keep");
     assert_eq!(open_file(cx, &o.shell), None);

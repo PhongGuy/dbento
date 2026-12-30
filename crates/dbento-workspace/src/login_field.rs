@@ -21,6 +21,7 @@ pub const MASK_VERSION: u32 = 1;
 pub struct LoginField {
     key: &'static str,
     sure: bool,
+    encoded: bool,
 }
 
 impl LoginField {
@@ -33,6 +34,11 @@ impl LoginField {
     /// name anything at all, so neither is sure.
     pub fn is_sure(self) -> bool {
         self.sure
+    }
+
+    /// Whether the `:` that flags a user stands in the file only as `%3A`.
+    pub fn is_encoded(self) -> bool {
+        self.encoded
     }
 }
 
@@ -186,9 +192,13 @@ impl ConnectionConfig {
         JUDGED
             .iter()
             .filter(|(kind, _, texts)| texts(self).into_iter().any(|t| holds_login(*kind, t)))
-            .map(|(kind, key, _)| LoginField {
+            .map(|(kind, key, texts)| LoginField {
                 key,
                 sure: *key != "folder" && !matches!(kind, FieldKind::User | FieldKind::Uri),
+                // The parser refuses a plain `:` in a URI's user.
+                encoded: *kind == FieldKind::Uri
+                    || *kind == FieldKind::User
+                        && !texts(self).into_iter().any(|t| t.contains(':')),
             })
             .collect()
     }

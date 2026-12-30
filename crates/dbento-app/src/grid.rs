@@ -23,6 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
+use crate::ai_settings::clip_error;
 use crate::away_editor::AwayEditor;
 use crate::grid_menu::GridTarget;
 use crate::results::ResultStore;
@@ -705,7 +706,7 @@ impl TableDelegate for ResultsDelegate {
             0 => self.model.read(cx).edits().inserted(),
             _ => 0,
         };
-        self.store(cx).map_or(0, |s| s.rows() as usize + inserted)
+        self.store(cx).map_or(0, |s| s.shown() as usize + inserted)
     }
 
     fn column(&self, col_ix: usize, cx: &App) -> Column {
@@ -1082,19 +1083,43 @@ fn filter_keys(field: Stateful<Div>) -> Stateful<Div> {
         .on_action(|_: &SelectNextColumn, _, _| {})
 }
 
-/// What a filter field is read out as; `pending` is a typed text that is not applied.
-fn field_label(name: &str, text: &str, error: Option<FilterTextError>, pending: bool) -> String {
+/// What a filter field is read out as; `pending` is a typed text that is not applied, `applied`
+/// the filter an error leaves in force. A field over `loaded` rows says that it searches no more.
+fn field_label(
+    name: &str,
+    loaded: bool,
+    text: &str,
+    error: Option<FilterTextError>,
+    pending: bool,
+    applied: Option<&str>,
+) -> String {
     let mut label = format!("Filter {name}");
+    if loaded {
+        label.push_str(" in loaded rows");
+    }
     if !text.trim().is_empty() {
         _ = write!(label, ": {text}");
     }
     if let Some(e) = error {
-        _ = write!(label, ", {e}");
+        _ = write!(label, ", {}", field_mistake(e, applied));
     }
     if pending {
         label.push_str(", not applied yet");
     }
     label
+}
+
+/// "type a value, still filtered by <=2".
+fn field_mistake(error: FilterTextError, applied: Option<&str>) -> String {
+    match applied {
+        Some(applied) => format!("{error}{}", still_filtered(applied)),
+        None => error.to_string(),
+    }
+}
+
+/// ", still filtered by <=2", after why a text was refused.
+pub(crate) fn still_filtered(applied: &str) -> String {
+    format!(", still filtered by {}", clip_error(applied))
 }
 
 impl ResultsDelegate {
@@ -1119,11 +1144,19 @@ impl ResultsDelegate {
         let filter = self.filter.as_ref().filter(|f| !f.drawn)?;
         let data = filter.open.filter(|&data| self.is_live(data, window, cx))?;
         let m = self.model.read(cx);
-        let name = m.browse_column(self.stmt, data)?;
         let (text, error) = m.field_at(self.stmt, data)?;
+        let name = m
+            .results()
+            .get(self.stmt)?
+            .store
+            .columns()
+            .get(data)?
+            .name();
+        let applied = m.loaded_applied(self.stmt, data);
+        let loaded = !m.asks_database(self.stmt);
         let field = filter_keys(div().id(("column-filter-away", data)))
             .role(Role::Group)
-            .aria_label(field_label(name, text, error, false))
+            .aria_label(field_label(name, loaded, text, error, false, applied))
             .test_support()
             .absolute()
             .size_0()
@@ -1165,18 +1198,20 @@ impl ResultsDelegate {
                 .child(ui::icon(ui::Icons::Search, px(12.), dim))
                 .into_any_element();
         };
-        let field = self.model.read(cx).field_at(self.stmt, data);
+        let m = self.model.read(cx);
+        let field = m.field_at(self.stmt, data);
         let (Some(filter), Some(info), Some((text, error))) =
             (&self.filter, self.info(col_ix, cx), field)
         else {
             return base.child(layer).into_any_element();
         };
         let blank = text.trim().is_empty();
-        // The open field is still being typed in; a mistake has words of its own.
-        let pending = error.is_none()
-            && filter.open != Some(data)
-            && self.model.read(cx).field_pending(self.stmt, data);
-        let label = field_label(info.name(), text, error, pending);
+        let live = self.is_live(data, window, cx);
+        // The focused field is still being typed in; a mistake has words of its own.
+        let pending = error.is_none() && !live && m.field_pending(self.stmt, data);
+        let applied = m.loaded_applied(self.stmt, data);
+        let loaded = !m.asks_database(self.stmt);
+        let label = field_label(info.name(), loaded, text, error, pending, applied);
         let theme = cx.theme();
         // A text still being typed is no mistake yet.
         let color = match error {
@@ -1186,7 +1221,6 @@ impl ResultsDelegate {
             Some(_) => theme.danger,
         };
         let numeric = numeric_column(info);
-        let live = self.is_live(data, window, cx);
         let opener = Rc::clone(&filter.opener);
         let menu_opener = Rc::clone(&filter.opener);
         let menu_target = Rc::clone(&self.menu_target);
@@ -1211,7 +1245,9 @@ impl ResultsDelegate {
                 }
             })
             .when(pending, |d| {
-                let how = if blank {
+                let how = if loaded {
+                    "Press Enter to filter the loaded rows"
+                } else if blank {
                     "Press Enter to clear"
                 } else {
                     "Press Enter to filter"
@@ -1219,7 +1255,16 @@ impl ResultsDelegate {
                 d.tooltip(move |window, cx| theme::tooltip(how, window, cx))
             })
             .when_some(error, |d, e| {
-                d.tooltip(move |window, cx| theme::tooltip(e.to_string(), window, cx))
+                let mistake = SharedString::from(field_mistake(e, applied));
+                d.tooltip(move |window, cx| theme::tooltip(mistake.clone(), window, cx))
+            })
+            .when(error.is_none() && loaded && !pending, |d| {
+                let model = self.model.clone();
+                let stmt = self.stmt;
+                d.tooltip(move |window, cx| {
+                    let hint = model.read(cx).loaded_hint(stmt, data);
+                    theme::tooltip(hint.unwrap_or_default(), window, cx)
+                })
             });
         let content = if live {
             Input::new(&filter.input)

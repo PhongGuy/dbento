@@ -2,8 +2,9 @@
 //! every answer starts over with what was agreed, so work begun meanwhile is asked about too.
 
 use super::at_stake::{TabRisk, cancels, covered};
-use super::replace::{field_detail, settle};
+use super::replace::settle;
 use super::*;
+use crate::staged::field_detail;
 
 /// The tabs one close ends, by identity, and the tab active afterwards.
 pub(super) struct TabClose {

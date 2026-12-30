@@ -146,6 +146,7 @@ use crate::workspace_reload::{
 mod at_stake;
 mod end_tabs;
 mod focus;
+mod hop_ask;
 mod import_commit;
 mod left_tabs;
 mod quit;
@@ -153,7 +154,8 @@ mod replace;
 use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
-use replace::{Exit, OPENING, script_text};
+use hop_ask::HopRoom;
+use replace::{Exit, OPENING, Open, openable, script_text};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -815,12 +817,17 @@ pub struct Shell {
     txn_quit_rollback: bool,
     // The next close request skips the transaction question; closing rolls back instead.
     txn_waived: bool,
-    // The transaction question is about the file in `os_open_pending`.
-    txn_os_open: bool,
-    // The file the operating system asked to open, waiting on a question that says `os_open` or
-    // on the transaction question; a later request while either is up replaces the path.
-    os_open_pending: Option<PathBuf>,
+    // The transaction question is about opening a file, so a newer file shares its answer.
+    txn_about_file: bool,
+    // The newest request to open something that came while a question was up.
+    waiting: Option<Open>,
+    // Errors on screen that a waiting request must not open over.
+    telling: usize,
     close_confirmed: bool,
+    // Counts the closes that began to wait for the sessions and those taken back, so a wait knows
+    // whether its close still stands; and every tab's text as the last one began.
+    closes: u64,
+    closing_texts: Vec<(EntityId, String, String)>,
     // A close waits for imports whose Commit was sent, so a second request does nothing.
     commit_waiting: bool,
     // The entries of imports whose Commit never answered, which no close waits for again.
@@ -1138,9 +1145,12 @@ impl Shell {
             txn_asking: false,
             txn_quit_rollback: false,
             txn_waived: false,
-            txn_os_open: false,
-            os_open_pending: None,
+            txn_about_file: false,
+            waiting: None,
+            telling: 0,
             close_confirmed: false,
+            closes: 0,
+            closing_texts: Vec::new(),
             commit_waiting: false,
             commits_waived: HashSet::new(),
             close_agreed: None,
@@ -1215,13 +1225,13 @@ impl Shell {
     /// Commit was sent is waited for next, answering false. The first
     /// request with tabs, a catalog session or a running download closes them all, shows
     /// "closing sessions" when there is a tab, answers false, and removes the window once every
-    /// closing resolves or `QUIT_CAP` passes. With neither, or on a second request, it answers true. Another
+    /// closing resolves or `QUIT_CAP` passes. With neither, or on a second request, it
+    /// answers true, unless text typed meanwhile cannot be written: that asks too. Another
     /// discard question on screen is withdrawn as if answered Keep; while its own question is
     /// on screen it answers false and asks nothing.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
-            self.flush_late(cx);
-            return true;
+            return !self.late_text_stays(window, cx);
         }
         if self.commit_waiting {
             return false;
@@ -1231,7 +1241,12 @@ impl Shell {
                 self.asking = Some(q);
                 return false;
             }
-            Some(q) => q.dialog.dialog.close(window, cx),
+            Some(q) => {
+                if q.about_file {
+                    self.decline_file();
+                }
+                q.dialog.dialog.close(window, cx);
+            }
             None => {}
         }
         let agreed = self.close_agreed.take();
@@ -1278,7 +1293,7 @@ impl Shell {
         {
             return true;
         }
-        self.closing = true;
+        let close = self.begin_closing(cx);
         // The tabs stay on screen so the status bar can say what the window waits for.
         let tabs: Vec<Closing> = self
             .tabs
@@ -1308,8 +1323,12 @@ impl Shell {
                     QUIT_CAP.as_secs()
                 );
             }
-            let _ = this.update(cx, |shell, cx| shell.flush_late(cx));
-            let _ = cx.update(|window, _| window.remove_window());
+            let stays = this.update_in(cx, |shell, window, cx| {
+                shell.closes != close || shell.late_text_stays(window, cx)
+            });
+            if !matches!(stays, Ok(true)) {
+                let _ = cx.update(|window, _| window.remove_window());
+            }
         })
         .detach();
         cx.notify();
@@ -1361,21 +1380,24 @@ impl Shell {
         self.asking = Some(Question {
             serial,
             window_close: false,
-            os_open: false,
+            about_file: false,
+            late: false,
             dialog,
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = reply.recv().await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell.asking.as_ref().map(|q| q.serial) != Some(serial) {
+                let Some(q) = shell.asking.take_if(|q| q.serial == serial) else {
                     return;
-                }
-                shell.asking = None;
+                };
                 match answer {
                     Ok(1) => close(shell, false, window, cx),
                     Ok(2) => close(shell, true, window, cx),
+                    _ if q.about_file => shell.decline_file(),
+                    _ if q.late => shell.stay_open(window, cx),
                     _ => {}
                 }
+                shell.open_waiting(window, cx);
             });
         })
         .detach();
@@ -1409,6 +1431,7 @@ impl Shell {
     /// The title bar's close button: `request_close`, removing the window when it answers true.
     pub fn title_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request_close(window, cx) {
+            self.waiting = None;
             window.remove_window();
         }
     }
@@ -1489,12 +1512,6 @@ impl Shell {
     pub fn clean_state(&mut self, cx: &mut Context<Self>) {
         self.state_file.drop_bad_first();
         self.update_saved(|_| {}, cx);
-    }
-
-    // Writes any state change no writer has reached yet, now and on this thread, for a window
-    // about to close, which may end the process before a background write lands.
-    fn flush_saved(&mut self) {
-        save_state(&self.state_file);
     }
 
     // Records the open tabs as this workspace's session, so the next start reopens them.
@@ -2379,6 +2396,7 @@ impl Shell {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
                 this.download_object(&name, key.clone(), window, cx);
             }
+            QueryTabEvent::DiscardSettled => this.open_waiting(window, cx),
         });
         // A filter, a sort or leaving the browse changes what the session restores.
         let weak = tab.downgrade();
@@ -2510,8 +2528,8 @@ impl Shell {
     /// tab's preview: the active tab when it is a preview, else the preview opened from it,
     /// else a new preview after the other tabs. A preview on another connection, or whose SQL
     /// the user edited, is pinned and a new one opens. The preview is activated, selects a
-    /// single landed row and records the hop for Back. False, with a notice, when no connection
-    /// has that name.
+    /// single landed row and records the hop for Back, unless its filter is refused there. False,
+    /// with a notice, when no connection has that name or the preview needs Reconnect.
     pub fn open_filtered(
         &mut self,
         connection: &str,
@@ -2543,13 +2561,43 @@ impl Shell {
             }
             t => t,
         };
+        // Text staged here keeps its tab, as an edit staged before the click does.
+        let target = match target {
+            Some(t) => {
+                let tab = self.tabs[t].clone();
+                let (link, on) = (rel.clone(), connection.to_owned());
+                let again = {
+                    let filter = filter.clone();
+                    move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                        s.open_filtered(&on, &link, filter, w, cx);
+                    }
+                };
+                match self.free_for_hop(&tab, rel, window, cx, again) {
+                    HopRoom::Free => Some(t),
+                    HopRoom::Staged => {
+                        self.pin_tab(t, cx);
+                        None
+                    }
+                    HopRoom::Asked => return true,
+                    HopRoom::Fenced => {
+                        // Reconnect is in that tab's toolbar.
+                        self.activate(t, window, cx);
+                        return false;
+                    }
+                }
+            }
+            None => None,
+        };
         let hop = Hop::new(rel.clone(), filter.clone());
         // The first follow also records where it started, so Back returns to that row.
         let start = origin.as_ref().and_then(|o| start_hop(o, cx));
         let tab = match target {
             Some(t) => {
                 self.activate(t, window, cx);
-                self.load_hop(t, hop.clone(), window, cx);
+                if !self.load_hop(t, hop.clone(), window, cx) {
+                    cx.notify();
+                    return true;
+                }
                 self.tabs[t].clone()
             }
             None => {
@@ -2585,10 +2633,17 @@ impl Shell {
 
     // Shows `hop` in tab `t`, selecting its row or else a single landed row. Within the relation
     // already browsed it only swaps the filters, so staged edits get the discard question; column
-    // filters that no longer fit load the table anew, which holds the tab and says why.
-    fn load_hop(&mut self, t: usize, hop: Hop, window: &mut Window, cx: &mut Context<Self>) {
+    // filters that no longer fit load the table anew, which holds the tab and says why. False when
+    // nothing loads, as the filter was refused or a question asks first; the hop is then no step.
+    fn load_hop(
+        &mut self,
+        t: usize,
+        hop: Hop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(tab) = self.tabs.get(t).cloned() else {
-            return;
+            return false;
         };
         let model = tab.read(cx).model().clone();
         let m = model.read(cx);
@@ -2603,13 +2658,17 @@ impl Shell {
             row,
         } = hop;
         if swaps {
-            model.update(cx, |m, cx| m.replace_filters(&filter, columns, cx));
+            if !model.update(cx, |m, cx| m.replace_filters(&filter, columns, cx)) {
+                return false;
+            }
         } else {
             let browse = Browse::new(Some(filter), None).with_columns(columns);
             self.load_relation(t, &relation, true, browse, window, cx);
+            model.update(cx, |m, _| m.stay_if_unfound());
         }
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| p.select_landed(row, cx));
+        true
     }
 
     /// Steps the active tab back to its previous hop and loads it; false when there is
@@ -2636,10 +2695,24 @@ impl Shell {
         if tab.read(cx).edited(cx) {
             return false;
         }
-        let Some(hop) = tab.update(cx, |t, _| step(t.nav_mut())) else {
+        // The step is tried on a copy, so a declined question leaves none.
+        let Some(hop) = step(&mut tab.read(cx).nav().clone()) else {
             return false;
         };
-        self.load_hop(t, hop, window, cx);
+        let again = move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            s.nav_step(step, w, cx);
+        };
+        match self.free_for_hop(&tab, &hop.relation, window, cx, again) {
+            HopRoom::Free => {}
+            // The edit clears the steps, so there is none left to take.
+            HopRoom::Staged | HopRoom::Fenced => return false,
+            HopRoom::Asked => return true,
+        }
+        let before = tab.read(cx).nav().clone();
+        tab.update(cx, |t, _| step(t.nav_mut()));
+        if !self.load_hop(t, hop, window, cx) {
+            tab.update(cx, |t, _| *t.nav_mut() = before);
+        }
         cx.notify();
         true
     }
@@ -2656,8 +2729,10 @@ impl Shell {
         let hop = t.nav().current();
         // A quick second link within the table gives up the first one's table and shows itself.
         if m.browse()
-            .is_some_and(|b| hop.is_some_and(|hop| !shows(m, b, hop)))
+            .is_some_and(|b| !hop.is_some_and(|hop| shows(m, b, hop)))
         {
+            let pane = t.results_pane().clone();
+            pane.update(cx, |p, _| p.forget_landed());
             tab.update(cx, |t, _| t.nav_mut().give_up());
         }
         let picked = (self.sidebar.as_ref())
@@ -3879,6 +3954,20 @@ impl Shell {
         });
     }
 
+    // Starts the team sync of the workspace in `dir`, when that folder is bound to a server.
+    fn start_team(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.team = team::session_for(dir, cx).map(|session| {
+            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
+            // Settling a conflict writes the winning side; the sync made that change, so
+            // only the tabs reread it.
+            let settled =
+                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
+                    this.reread_workspace_files(window, cx);
+                });
+            (session, [redraw, settled])
+        });
+    }
+
     // Stops the team sync off the UI thread, keeping its flush for a window close to wait on.
     fn stop_team(&mut self, cx: &mut Context<Self>) {
         if let Some((team, _)) = self.team.take()
@@ -3946,8 +4035,8 @@ impl Shell {
 
     /// `open_workspace(dir)` once every tab's draft is written, so the tabs come back when
     /// this workspace reopens; first asking, in one question, when a draft cannot be written,
-    /// edits are staged or a statement runs. Does nothing while the window is closing, so the
-    /// saved session stays as it was.
+    /// edits are staged or a statement runs. Under another question, or while the window closes,
+    /// it waits; a window that closes only leaves `dir` in the recent list.
     pub fn switch_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_to(Some(dir), window, cx);
     }
@@ -3964,28 +4053,35 @@ impl Shell {
     // to the welcome view, both behind the same keep or discard question.
     fn switch_to(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
-            return;
+            return self.wait_to_open(target.map_or(Open::Welcome, Open::Workspace), cx);
         }
         // From an open workspace, the same folder (by any path) is a no-op and one that cannot
         // open is refused before anything closes; the welcome view shows its own error instead.
-        if let (Some(dir), Some(ws)) = (&target, &self.workspace) {
-            if std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir()) {
-                return;
-            }
-            if self.cannot_open(dir, window, cx) {
-                return;
-            }
+        if let (Some(dir), Some(ws)) = (&target, &self.workspace)
+            && std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir())
+        {
+            // Already there, so what an older request asked for is off.
+            self.waiting = None;
+            return;
         }
-        let verb = match target {
-            Some(_) => "Switching workspaces",
-            None => "Closing the workspace",
+        let into = target.map_or(Open::Welcome, Open::Workspace);
+        if self.cannot_open(&into, window, cx) {
+            return;
+        }
+        if self.question_up(cx) {
+            return self.wait_to_open(into, cx);
+        }
+        let verb = if matches!(into, Open::Welcome) {
+            "Closing the workspace"
+        } else {
+            "Switching workspaces"
         };
+        // The newest request replaces one that still waits.
+        self.waiting = None;
         let exit = Exit {
             verb,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
-            into: target.clone(),
-            os_open: false,
-            then: Box::new(move |shell, window, cx| shell.enter(target, window, cx)),
+            into,
         };
         self.leave_workspace_for(exit, None, window, cx);
     }
@@ -3993,20 +4089,15 @@ impl Shell {
     /// Opens `path`, handed over by the operating system, without dropping work silently:
     /// a file that cannot open is refused before anything closes, the file already open only
     /// stays, and anything else goes behind the keep-or-discard question a workspace switch
-    /// asks. A request while its own question is up replaces the target.
+    /// asks. A request while its own question is up replaces the target; one under any other
+    /// question waits for that answer.
     pub fn open_requested(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
-            return;
+            return self.wait_to_open(Open::File(path), cx);
         }
         // With a workspace open a bad file is refused in a dialog; the welcome view instead
         // goes the `open_file` way, which shows its own error.
-        let resolved = resolve_file(&path).and_then(|(canonical, kind)| {
-            if kind == FileKind::Script {
-                script_text(&canonical)?;
-            }
-            Ok(canonical)
-        });
-        let canonical = match resolved {
+        let canonical = match openable(&path) {
             Ok(canonical) => canonical,
             Err(e) if self.workspace.is_some() => {
                 return show_error("Cannot open file", e, window, cx);
@@ -4015,43 +4106,19 @@ impl Shell {
         };
         let open = self.file.as_ref().map(|f| &f.path);
         if open.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == canonical)) {
+            self.waiting = None;
             return;
         }
-        // Only a question this method asked takes a newer path; any other question on screen
-        // keeps the user's attention and the request is dropped.
-        let asking = self.asking.as_ref().map(|q| q.os_open);
-        if let Some(ours) = asking.or(self.txn_asking.then_some(self.txn_os_open)) {
-            if ours {
-                self.os_open_pending = Some(canonical);
-            } else {
-                eprintln!(
-                    "dbento: skipped opening {}: another question is open",
-                    canonical.display()
-                );
-            }
-            return;
+        if self.question_up(cx) {
+            return self.wait_to_open(Open::File(canonical), cx);
         }
-        // No question is up, so whatever an earlier one left behind (its Keep) is stale.
-        self.os_open_pending = Some(canonical);
+        self.waiting = None;
         let exit = Exit {
             verb: OPENING,
             dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
-            into: None,
-            os_open: true,
-            then: Box::new(|shell, window, cx| {
-                if let Some(path) = shell.os_open_pending.take() {
-                    shell.open_file(path, window, cx);
-                }
-            }),
+            into: Open::File(canonical),
         };
         self.leave_workspace_for(exit, None, window, cx);
-    }
-
-    fn enter(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        match target {
-            Some(dir) => self.open_workspace(dir, window, cx),
-            None => self.leave_workspace(window, cx),
-        }
     }
 
     // Closes the workspace's tabs and catalog sessions, keeping their drafts and saved
@@ -4298,7 +4365,7 @@ impl Shell {
             };
             let _ = this.update_in(cx, |shell, window, cx| match target {
                 Some(target) => {
-                    shell.open_script_target(target, script, text, agreed, window, cx);
+                    shell.open_script_target(target, script, text, Some(agreed), window, cx);
                 }
                 None if announce_cancel && shell.workspace.is_none() => {
                     shell.error = Some(crate::labels::sentence(&not_opened(&name)));
@@ -4589,16 +4656,7 @@ impl Shell {
         };
         self.start_watch(&real, window, cx);
         self.load_snippets(cx);
-        self.team = team::session_for(&real, cx).map(|session| {
-            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
-            // Settling a conflict writes the winning side; the sync made that change, so
-            // only the tabs reread it.
-            let settled =
-                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
-                    this.reread_workspace_files(window, cx);
-                });
-            (session, [redraw, settled])
-        });
+        self.start_team(&real, window, cx);
         // Forgetting the folder next time is a small loss, so it never blocks opening.
         self.update_saved(
             move |s| {
@@ -4742,7 +4800,7 @@ impl Shell {
             cx,
         );
         self.txn_asking = true;
-        self.txn_os_open = false;
+        self.txn_about_file = false;
         for tab in &tabs {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.hold_txn(true, cx));
@@ -4815,15 +4873,22 @@ impl Shell {
                 shell.txn_asking = false;
                 shell.txn_quit_rollback = false;
                 // A second close request already closed the window without this answer.
-                if commit.is_none() || shell.closing {
+                if shell.closing {
                     return;
+                }
+                if commit.is_none() {
+                    if shell.txn_about_file {
+                        shell.decline_file();
+                    }
+                    return shell.open_waiting(window, cx);
                 }
                 // A quit's Roll back closes past a failed or slow end, never past a Commit
                 // already under way, whose outcome the user has not seen.
                 let ended = failed.is_empty() && slow.is_empty() && crossed.is_empty();
                 if ended || (quit && commit == Some(false) && crossed.is_empty()) {
                     shell.txn_waived = !ended;
-                    return then(shell, window, cx);
+                    then(shell, window, cx);
+                    return shell.open_waiting(window, cx);
                 }
                 let mut parts = vec![format!("{action} did not go ahead.")];
                 if !failed.is_empty() {
@@ -4852,7 +4917,7 @@ impl Shell {
                         .push("Close again to quit; that Commit's outcome will be unknown.".into());
                     shell.txn_waived = true;
                 }
-                show_error("Transaction not ended", parts.join(" "), window, cx);
+                shell.tell_error("Transaction not ended", parts.join(" "), window, cx);
             });
         })
         .detach();
@@ -6832,6 +6897,8 @@ impl Shell {
                 TeamDialogEvent::Joined(folder) => {
                     let folder = folder.clone();
                     this.close_team_dialog(window, cx);
+                    // Found again in the recent list, whatever becomes of the switch.
+                    this.remember_folder(&folder, cx);
                     this.switch_workspace(folder, window, cx);
                 }
             },
@@ -9903,8 +9970,10 @@ fn draft_detail(verb: &str, n: usize) -> Option<String> {
 struct Question {
     serial: u64,
     window_close: bool,
-    // The file in `os_open_pending` waits on it.
-    os_open: bool,
+    // It is about opening a file, so a newer file shares its answer.
+    about_file: bool,
+    // It names text typed while the window closed, so Keep takes the close back.
+    late: bool,
     dialog: confirm::Asked,
 }
 
@@ -10084,12 +10153,22 @@ fn open_problem(e: OpenError) -> String {
 
 // A one-button error dialog, `save-error-ok`, for a saved query that cannot be read or written.
 fn show_error(title: &'static str, detail: String, window: &mut Window, cx: &mut gpui_kit::App) {
+    let _ = ask_error(title, detail, window, cx);
+}
+
+// `show_error`, whose receiver yields once it was read.
+fn ask_error(
+    title: &'static str,
+    detail: String,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> async_channel::Receiver<usize> {
     let ok = Choice {
         id: "save-error-ok",
         label: "OK".into(),
         danger: false,
     };
-    let _ = ask(
+    ask(
         Ask {
             title: title.into(),
             detail: Some(detail.into()),
@@ -10101,7 +10180,7 @@ fn show_error(title: &'static str, detail: String, window: &mut Window, cx: &mut
         },
         window,
         cx,
-    );
+    )
 }
 
 // A tab handle being dragged: its strip index and title.

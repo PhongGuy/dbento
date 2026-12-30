@@ -32,7 +32,10 @@ impl ColumnModel {
                 match slots.entry(name) {
                     Entry::Occupied(slot) => {
                         let kind = &mut fields[*slot.get()].1;
-                        if *kind != seen {
+                        // A null fits every type, so it only names a column of nothing else.
+                        if *kind == "null" {
+                            *kind = seen;
+                        } else if *kind != seen && seen != "null" {
                             *kind = "mixed";
                         }
                     }

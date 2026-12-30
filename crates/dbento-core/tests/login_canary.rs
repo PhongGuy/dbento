@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     ApprovalTarget, ConnectError, History, HistoryEntry, HistoryOutcome, Secret, SessionOptions,
-    SshEnv, SshHome, StatePaths, Workspace, connect, login_warnings, ssh_warnings,
+    SshEnv, SshHome, StatePaths, Workspace, connect, login_advice, login_warnings, ssh_warnings,
 };
 use dbento_testkit::{CANARY_SECRET, canary_fields, canary_toml, closed_port, holds_canary};
 
@@ -47,6 +47,7 @@ impl Canaries {
         let mut texts = ssh_warnings(&ws, &self.home());
         let told = login_warnings(&ws, true);
         texts.extend(told.iter().map(|w| format!("{w}\n{w:?}")));
+        texts.extend(login_advice(&told));
         for field in canary_fields(self.port) {
             let conn = ws.declared(&field.name).unwrap();
             texts.push(format!("{}: {}", field.name, conn.display_target()));

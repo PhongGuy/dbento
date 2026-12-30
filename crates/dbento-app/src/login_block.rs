@@ -74,9 +74,9 @@ impl LoginBlock {
         self.flagged.iter().flat_map(of).collect()
     }
 
-    /// Element `login-block`: for each of the first connections `login-text`, `login-edit`
-    /// and `login-by-hand`, keyed by its name with `part_id`, then `login-more`, `login-advice` and `login-hide`. None
-    /// while hidden or with nothing to tell.
+    /// Element `login-block`: for each of the first connections `login-text`, `login-edit` and
+    /// `login-by-hand`, keyed by its name with `part_id`, then `login-more`, `login-advice` and
+    /// `login-hide`. None while hidden or with nothing to tell.
     pub(crate) fn view(&self, cx: &Context<Sidebar>) -> Option<AnyElement> {
         if self.flagged.is_empty() || self.hidden.is_some() {
             return None;

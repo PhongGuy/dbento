@@ -807,3 +807,20 @@ fn a_text_that_is_not_applied_says_so_once_its_field_is_left(cx: &mut TestAppCon
         Some("Filter n: abc, this column holds numbers")
     );
 }
+
+/// A text left behind without Tab or Enter, by a click elsewhere, is as little applied.
+#[gpui_kit::test]
+fn a_text_whose_field_lost_the_focus_is_not_applied_yet(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let name = |cx: &mut TestAppContext| label_of(cx, o.win, (FIELD, 1usize)).unwrap();
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "ann");
+    assert_eq!(name(cx), "Filter name: ann", "still being typed");
+    click_id(cx, o.win, "cell-0-0");
+    cx.run_until_parked();
+    assert!(grid_focused(cx, &o));
+    assert_eq!(name(cx), "Filter name: ann, not applied yet");
+    // The focus back in the field means that it is typed in again.
+    click_id(cx, o.win, (FIELD, 1usize));
+    assert_eq!(name(cx), "Filter name: ann");
+}

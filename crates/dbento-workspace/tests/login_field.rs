@@ -157,6 +157,39 @@ fn a_shown_proxy_login_masks_only_its_flagged_part() {
 }
 
 #[test]
+fn a_user_flagged_only_by_an_encoded_colon_says_so() {
+    let ssh = |jump: &str| {
+        format!(
+            "{PG}host = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nssh = {{ host = \"b\", user = \"me\", jump = [{jump}] }}\n"
+        )
+    };
+    for (body, encoded) in [
+        (
+            format!("{PG}host = \"h\"\ndatabase = \"d\"\nuser = \"me%3Apw\"\n"),
+            true,
+        ),
+        (
+            format!("{PG}host = \"h\"\ndatabase = \"d\"\nuser = \"me:p%3Aw\"\n"),
+            false,
+        ),
+        (ssh("\"a@i:22\", \"me%3apw@j:22\""), true),
+        (ssh("\"me%3Apw@j:22\", \"me:pw@k:22\""), false),
+        (
+            "engine = \"mongodb\"\nuri = \"mongodb://me%3Apw@h:27017/d\"\n".to_owned(),
+            true,
+        ),
+        (
+            format!("{PG}host = \"u:pw@h\"\ndatabase = \"d\"\nuser = \"u\"\n"),
+            false,
+        ),
+    ] {
+        let fields = conn(&body).login_fields();
+        let seen: Vec<bool> = fields.iter().map(|f| f.is_encoded()).collect();
+        assert_eq!(seen, [encoded], "{body}");
+    }
+}
+
+#[test]
 fn a_login_field_never_holds_its_value() {
     let c = conn(&format!(
         "{PG}host = \"app:hunter2@db\"\ndatabase = \"d\"\nuser = \"a:hunter2\"\n"
