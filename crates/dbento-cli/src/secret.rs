@@ -8,8 +8,8 @@ use dbento_core::{
     Adopted, CaPem, ConnectError, ConnectionConfig, Engine, EnvTarget, EnvTargets, EnvUse,
     FileEnvTargets, HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource,
     SecretStore, SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
-    env_target_fix, is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
-    proxy_password_env_var, resolve_ssh, ssh_password_env_var,
+    env_target_fix, is_env_secret_name, jump_password_env_var, login_shown, pin_env_target,
+    pinned_env_uses, proxy_password_env_var, resolve_ssh, ssh_password_env_var,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -362,6 +362,8 @@ pub(crate) struct PickedHop {
     pub(crate) n: usize,
     pub(crate) of: usize,
     pub(crate) login: String,
+    /// The login as it may be printed.
+    pub(crate) shown: String,
 }
 
 /// What a jump secret delete found, carrying the login acted on.
@@ -400,7 +402,8 @@ pub(crate) fn pick_hop(
     home: &SshHome,
     selector: &str,
 ) -> anyhow::Result<PickedHop> {
-    let jumps = resolve_ssh(ssh_connection(ws, name)?, ws.dir(), home)?.jumps;
+    let conn = ssh_connection(ws, name)?;
+    let jumps = resolve_ssh(conn, ws.dir(), home)?.jumps;
     if jumps.is_empty() {
         bail!("connection {name:?} has no jump host");
     }
@@ -422,12 +425,13 @@ pub(crate) fn pick_hop(
                 .filter(|&i| jumps[i].alias == selector)
                 .collect()
         };
-    let listed = listed(&jumps);
+    let listed = listed(conn, &jumps);
     match matches.as_slice() {
         [i] => Ok(PickedHop {
             n: i + 1,
             of: jumps.len(),
             login: jumps[*i].login(),
+            shown: login_shown(conn, &jumps[*i].login()).into_owned(),
         }),
         [] => bail!(
             "the --jump value names no jump host of {name:?}; pick one by place, alias or user@host:port: {listed}"
@@ -439,11 +443,11 @@ pub(crate) fn pick_hop(
 }
 
 /// The hops of a route as "1 user@host:port, 2 ...", the way refusals list them.
-fn listed(jumps: &[dbento_core::SshHop]) -> String {
+fn listed(conn: &ConnectionConfig, jumps: &[dbento_core::SshHop]) -> String {
     jumps
         .iter()
         .enumerate()
-        .map(|(i, hop)| format!("{} {}", i + 1, hop.login()))
+        .map(|(i, hop)| format!("{} {}", i + 1, login_shown(conn, &hop.login())))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -455,7 +459,7 @@ pub(crate) fn jump_prompt(which: JumpSecret, conn: &str, hop: &PickedHop) -> Str
         which.noun(),
         hop.n,
         hop.of,
-        hop.login
+        hop.shown
     )
 }
 
@@ -526,25 +530,35 @@ pub(crate) fn jump_deleted_report(
     deleted: &JumpDeleted,
 ) -> String {
     let noun = which.noun();
+    let conn = ssh_connection(ws, name).ok();
+    let shown = |login: &str| match conn {
+        Some(conn) => login_shown(conn, login).into_owned(),
+        None => login.to_owned(),
+    };
     let login = match deleted {
         JumpDeleted::Deleted(login) => {
-            return format!("deleted the SSH {noun} for jump host {login} of '{name}'");
+            return format!(
+                "deleted the SSH {noun} for jump host {} of '{name}'",
+                shown(login)
+            );
         }
         JumpDeleted::Absent(login) => login,
     };
-    let jumps = ssh_connection(ws, name)
-        .ok()
+    let jumps = conn
         .and_then(|conn| resolve_ssh(conn, ws.dir(), home).ok())
         .map(|resolved| resolved.jumps)
         .unwrap_or_default();
     if jumps.iter().any(|hop| hop.login() == *login) {
-        return format!("no SSH {noun} stored for jump host {login} of '{name}'; nothing deleted");
+        return format!(
+            "no SSH {noun} stored for jump host {} of '{name}'; nothing deleted",
+            shown(login)
+        );
     }
     let mut report =
         format!("no SSH {noun} stored for that jump host login of '{name}'; nothing deleted");
-    if !jumps.is_empty() {
+    if let Some(conn) = conn.filter(|_| !jumps.is_empty()) {
         report.push_str("; its jump hosts are ");
-        report.push_str(&listed(&jumps));
+        report.push_str(&listed(conn, &jumps));
     }
     report
 }
@@ -1507,6 +1521,7 @@ mod tests {
             n,
             of: 3,
             login: login.to_owned(),
+            shown: login.to_owned(),
         }
     }
 
@@ -1610,6 +1625,7 @@ mod tests {
             n: 1,
             of: 2,
             login: "ops@bastion:22".to_owned(),
+            shown: "ops@bastion:22".to_owned(),
         };
         assert_eq!(
             jump_prompt(JumpSecret::Password, "db", &hop),
@@ -1619,6 +1635,29 @@ mod tests {
             jump_prompt(JumpSecret::KeyPassphrase, "db", &hop),
             "SSH key passphrase for jump host 1 of 2 of 'db' (ops@bastion:22): "
         );
+    }
+
+    #[test]
+    fn a_flagged_jump_host_keeps_its_login_and_prints_none() {
+        let text = "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nssh = { host = \"t\", jump = [\"ops:hunter2@bastion\"] }\n";
+        let ws = Workspace::from_text("/w".into(), std::path::Path::new("/w/dbento.toml"), text);
+        let (ws, home) = (ws.unwrap(), tempfile::tempdir().unwrap());
+        let home = SshHome::new(home.path(), "tester");
+        let hop = pick_hop(&ws, "c", &home, "1").unwrap();
+        assert_eq!(hop.login, "ops:hunter2@bastion:22", "the key stays real");
+        assert_eq!(
+            jump_prompt(JumpSecret::Password, "c", &hop),
+            "SSH password for jump host 1 of 1 of 'c' ((withheld)@bastion:22): "
+        );
+        for deleted in [
+            JumpDeleted::Deleted(hop.login.clone()),
+            JumpDeleted::Absent(hop.login.clone()),
+            JumpDeleted::Absent("x@y:1".to_owned()),
+        ] {
+            let said = jump_deleted_report(&ws, "c", &home, JumpSecret::Password, &deleted);
+            assert!(said.contains("(withheld)@bastion:22"), "{said}");
+            assert!(!said.contains("hunter2"), "{said}");
+        }
     }
 
     #[test]

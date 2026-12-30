@@ -66,3 +66,4 @@ mod cli_torture;
 mod cli_update;
 mod cli_workspace;
 mod common;
+mod login_canary;

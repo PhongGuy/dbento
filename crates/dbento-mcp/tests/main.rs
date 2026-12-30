@@ -30,6 +30,7 @@ mod introspect;
 mod libsql;
 mod libsql_execute;
 mod list_connections;
+mod login_canary;
 mod login_in_field;
 mod mongo;
 mod mssql;

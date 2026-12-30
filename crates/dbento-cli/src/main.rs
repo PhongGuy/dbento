@@ -39,7 +39,9 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
-use dbento_core::{Color, ConnectionConfig, Databases, Workspace};
+use dbento_core::{
+    Color, ConnectionConfig, Databases, LoginFieldKind, Workspace, login_shown, shown_field,
+};
 use serde::Serialize;
 
 /// How a run ended; the highest code wins when several things went wrong.
@@ -421,7 +423,7 @@ fn set_jump_secret(
         "stored the SSH {} for jump host {} of '{conn}' ({})",
         which.noun(),
         hop.n,
-        hop.login
+        hop.shown
     );
     Ok(())
 }
@@ -486,7 +488,9 @@ fn connections(ws: &Workspace, format: ListFormat) -> anyhow::Result<()> {
         target: c.display_target(),
         read_only: c.read_only(),
         color: c.effective_color().map(color_name),
-        folder: c.folder().map(ToString::to_string),
+        folder: c
+            .folder()
+            .map(|f| shown_field(LoginFieldKind::Name, f.as_str()).into_owned()),
     };
     // Each listed child follows its parent; an `all` parent's children are unknown until
     // the server is asked, so only the parent is listed.
@@ -684,11 +688,14 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                             ("key passphrase", format!("Key passphrase for '{conn}': "))
                         }
                         SecretSlot::SshPassword => {
-                            secret::ssh_connection(&ws, &conn)?;
+                            let config = secret::ssh_connection(&ws, &conn)?;
                             let login = secret::ssh_login(&ws, &conn, &require_ssh_home()?)?;
                             (
                                 "SSH password",
-                                format!("SSH password for '{conn}' ({login}): "),
+                                format!(
+                                    "SSH password for '{conn}' ({}): ",
+                                    login_shown(config, &login)
+                                ),
                             )
                         }
                         SecretSlot::SshKeyPassphrase => {
@@ -699,7 +706,11 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                             )
                         }
                         SecretSlot::ProxyPassword => {
-                            let (_, login) = secret::proxy_connection(&ws, &conn)?;
+                            let login = secret::proxy_connection(&ws, &conn)?
+                                .0
+                                .proxy()
+                                .and_then(|p| p.shown_login())
+                                .unwrap_or_default();
                             (
                                 "proxy password",
                                 format!("Proxy password for '{conn}' ({login}): "),
@@ -712,7 +723,10 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                                 .unwrap_or_default();
                             (
                                 "AI login password",
-                                format!("AI login password for '{conn}' ({user}): "),
+                                format!(
+                                    "AI login password for '{conn}' ({}): ",
+                                    shown_field(LoginFieldKind::User, user)
+                                ),
                             )
                         }
                     };
