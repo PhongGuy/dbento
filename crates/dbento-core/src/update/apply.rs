@@ -100,10 +100,28 @@ fn unpack_app(bundle: &Path, mut staged: Staged) -> Result<Staged, InstallError>
 /// A staged file younger than this may still be between its creation and its lock.
 const SWEEP_GRACE: Duration = Duration::from_secs(60);
 
+/// Removes what earlier updates of the install `kind` left behind, best effort: staged files
+/// as [`sweep_staged`] does, and for a `.app` the folders of a cut-off install beside it. True
+/// when something was kept only because it is in use or too young, so sweeping again later
+/// may remove it.
+pub fn sweep(kind: &InstallKind) -> bool {
+    let Ok(dir) = staging_dir(kind) else {
+        return false;
+    };
+    let files = sweep_staged(&dir);
+    #[cfg(unix)]
+    if let InstallKind::MacApp(bundle) = kind {
+        return super::sweep::sweep_beside(bundle) || files;
+    }
+    files
+}
+
 /// Removes the leftovers in `dir` whose names start with `dbento-update-`, best effort: links
 /// always, a regular file only when it is older than a minute and no running copy holds it.
-/// Directories and every other name are left alone.
-pub fn sweep_staged(dir: &Path) {
+/// Directories and every other name are left alone. True when a file was kept because a copy
+/// holds it or it is too young.
+pub fn sweep_staged(dir: &Path) -> bool {
+    let mut waits = false;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let ours = entry
             .file_name()
@@ -118,30 +136,37 @@ pub fn sweep_staged(dir: &Path) {
         };
         if meta.is_symlink() {
             let _ = std::fs::remove_file(entry.path());
-        } else if meta.is_file() && old_enough(&meta) {
-            remove_unheld(&entry.path());
+        } else if meta.is_file() {
+            waits |= match age(&meta) {
+                Some(age) if age >= SWEEP_GRACE => remove_unheld(&entry.path()),
+                Some(_) => true,
+                None => false,
+            };
         }
     }
+    waits
 }
 
 // An unreadable or future mtime is not trusted, so such a file is kept.
-fn old_enough(meta: &std::fs::Metadata) -> bool {
-    meta.modified()
-        .ok()
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age >= SWEEP_GRACE)
+fn age(meta: &std::fs::Metadata) -> Option<Duration> {
+    let modified = meta.modified().ok()?;
+    SystemTime::now().duration_since(modified).ok()
 }
 
 // Only a file whose lock we can take is a crash leftover; the lock is held across the removal
 // so no other copy can claim it in between. A filesystem without locks keeps everything.
-fn remove_unheld(path: &Path) {
+// True when another copy holds it.
+fn remove_unheld(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
-        return;
+        return false;
     };
-    if file.try_lock().is_ok() {
-        let _ = std::fs::remove_file(path);
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = std::fs::remove_file(path);
+            false
+        }
+        Err(e) => matches!(e, std::fs::TryLockError::WouldBlock),
     }
-    drop(file);
 }
 
 /// Swaps `staged` over `target`. Only a regular file beside the target is accepted, which

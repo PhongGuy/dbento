@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use super::folder;
+
 /// The folder in the work folder where the old app stands if the disk needs two renames.
+#[cfg(unix)]
 pub(super) const PREVIOUS: &str = "previous";
 
 /// `<version>-<pid>-<nanos hex>-<sequence>`, so two running copies never share a name.
@@ -70,42 +74,37 @@ impl WorkDir {
         self.spent = true;
     }
 
-    /// Whether the old app was moved in here and no new one took its place. A folder that
-    /// cannot be read counts as holding it.
-    fn holds_the_app(&self) -> bool {
-        !self.spent
-            && match std::fs::read_dir(self.path.join(PREVIOUS)) {
-                Ok(mut entries) => entries.next().is_some(),
-                Err(e) => e.kind() != io::ErrorKind::NotFound,
-            }
-    }
-
-    /// Whether the path still names the folder made here, not a link or another folder.
+    /// Removes the folder unless it holds the only copy of the app or its path names
+    /// something else.
     #[cfg(unix)]
-    fn in_place(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let same = |held: std::fs::Metadata, now: std::fs::Metadata| {
-            now.is_dir() && (held.dev(), held.ino()) == (now.dev(), now.ino())
+    fn clear(&self) {
+        let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+            return;
         };
-        self.hold
-            .metadata()
-            .and_then(|held| Ok(same(held, std::fs::symlink_metadata(&self.path)?)))
-            .unwrap_or(false)
+        // A folder that cannot be read counts as holding the app.
+        let holds_the_app = !self.spent
+            && match folder::open(&self.hold, PREVIOUS).and_then(|f| folder::names(&f)) {
+                Ok(names) => !names.is_empty(),
+                Err(e) => e != rustix::io::Errno::NOENT,
+            };
+        if !holds_the_app && let Ok(at) = File::open(parent) {
+            let _ = folder::remove(&at, Path::new(name), &self.hold);
+        }
     }
 
+    /// No system but macOS swaps apps, so nothing here can be the only copy.
     #[cfg(not(unix))]
-    fn in_place(&self) -> bool {
-        std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir())
+    fn clear(&self) {
+        if !self.spent {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
-/// Opens the folder at `path`, never through a link, and locks it. The handle closes in a
-/// program this one starts, so that program cannot keep the lock.
+/// Opens and locks the folder at `path`.
 #[cfg(unix)]
 fn hold(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let folder = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    let folder = folder::open(rustix::fs::CWD, path)?;
     match folder.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
         // A disk without locks goes on unlocked, and a sweep keeps what it cannot lock.
@@ -115,44 +114,12 @@ fn hold(path: &Path) -> io::Result<File> {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        if self.in_place() && !self.holds_the_app() {
-            remove_tree(&self.path);
-        }
+        self.clear();
+        // By hand, since a program being started at this moment has a copy of the handle until
+        // it runs, and a kept folder would look in use.
+        #[cfg(unix)]
+        let _ = self.hold.unlock();
     }
-}
-
-/// Best-effort removal of `path` without following a link at it.
-fn remove_tree(path: &Path) {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {
-            allow_owner_write(path, &m);
-            drop(std::fs::remove_dir_all(path));
-        }
-        Ok(_) => drop(std::fs::remove_file(path)),
-        Err(_) => {}
-    }
-}
-
-/// Gives every real directory under `dir` owner write, so an update carrying a read-only
-/// directory can still be emptied. Links are never followed; `meta` is `dir`'s own lstat.
-fn allow_owner_write(dir: &Path, meta: &std::fs::Metadata) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
-        }
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if let Ok(m) = std::fs::symlink_metadata(entry.path())
-                && m.is_dir()
-            {
-                allow_owner_write(&entry.path(), &m);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (dir, meta);
 }
 
 // Two attributes, not `all(test, unix)`: clippy's allow-unwrap-in-tests matches only `cfg(test)`.
@@ -185,20 +152,30 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    // The lock is what tells a sweep that the folder is in use; a program Dbento started
-    // must not keep it after the folder is done with.
+    // The lock is what tells a sweep that the folder is in use.
     #[test]
-    fn the_folder_is_locked_until_dropped_and_a_child_does_not_keep_it() {
+    fn the_folder_is_locked_until_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let work = WorkDir::create(dir.path(), V).unwrap();
         let other = File::open(work.path()).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(work);
+        assert!(other.try_lock().is_ok());
+    }
+
+    // Closing the handle is not enough while another process has a copy.
+    #[test]
+    fn a_program_started_meanwhile_does_not_get_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = super::hold(dir.path()).unwrap();
+        let other = File::open(dir.path()).unwrap();
         assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
         let mut child = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        drop(work);
+        drop(held);
         // Another test's child holds every descriptor for the moment before it runs its program.
         let start = Instant::now();
         while other.try_lock().is_err() && start.elapsed() < Duration::from_secs(10) {

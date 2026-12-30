@@ -5,12 +5,16 @@ mod apply;
 mod bundle;
 mod error;
 mod fetch;
+#[cfg(unix)]
+mod folder;
 mod install;
 mod manifest;
 mod notes;
 mod sign;
 #[cfg(unix)]
 mod swap;
+#[cfg(unix)]
+mod sweep;
 mod work;
 
 use std::borrow::Cow;
@@ -20,7 +24,7 @@ use std::time::Duration;
 
 use url::{Host, Url};
 
-pub use apply::{check_replaceable, install, staging_dir, sweep_staged, unpack};
+pub use apply::{check_replaceable, install, staging_dir, sweep, sweep_staged, unpack};
 pub use error::{CheckError, DownloadError, InstallError, NotesError};
 pub use fetch::{check, download};
 pub use install::{InstallKind, RELEASE_BUILD, Reason, install_kind};
