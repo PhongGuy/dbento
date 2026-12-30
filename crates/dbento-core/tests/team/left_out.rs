@@ -1126,6 +1126,10 @@ fn a_rule_that_goes_ends_the_note_and_the_file_is_asked_about_by_itself() {
     });
     assert!(end.left_out.is_empty(), "{end:?}");
     assert_eq!(end.held_back.unwrap().paths(), [NEW]);
+    for status in l.seen.since(from) {
+        let both = status.held_back.is_some() && !status.left_out.is_empty();
+        assert!(!both, "told twice: {status:?}");
+    }
     assert_eq!(l.origin_show(NEW), None);
     drop(watching);
 }

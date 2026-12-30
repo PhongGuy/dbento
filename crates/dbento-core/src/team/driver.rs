@@ -360,13 +360,18 @@ impl Report {
             SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
         );
         let held_back = self.held_back.clone().filter(|_| !asks);
+        // Found at different moments, the two could tell of the same file. A reason that does is out
+        // of date, and the look that is due finds what is left of it.
+        let asked = held_back.as_ref().map(HeldBack::paths).unwrap_or_default();
+        let mut left_out = self.left_out.clone();
+        left_out.retain(|left| !left.paths.iter().any(|path| asked.contains(path)));
         let status = SyncStatus {
             state,
             unpushed: self.unpushed,
             last_synced: self.last_synced,
             note: self.note.clone(),
             conflicts,
-            left_out: self.left_out.clone(),
+            left_out,
             held_back,
             kept_here: self.kept_here.clone(),
             failed: self.told.shown(well).cloned(),

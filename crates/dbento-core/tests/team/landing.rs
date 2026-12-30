@@ -123,9 +123,9 @@ fn an_unsaved_edit_of_a_file_the_team_changed_is_named_and_kept() {
                 "README.md is staged or flagged in git, and the team changed it too. Commit it, \
                  or undo that in git, then sync again."
             } else {
-                "You and the team both changed README.md, which Dbento does not sync. Move or \
-                 rename yours, then sync again to get the team's. Your saved queries are sent \
-                 after that."
+                "You and the team both changed README.md, which Dbento does not sync. Move \
+                 yours out of the workspace, then sync again to get the team's. Your saved queries \
+                 are sent after that."
             };
             assert_eq!(got.to_string(), why);
             assert_eq!(sb.git(&w, &["status", "--porcelain", "README.md"]), before);
