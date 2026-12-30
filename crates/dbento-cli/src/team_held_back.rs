@@ -101,7 +101,8 @@ pub(crate) fn after_sync(paths: &StatePaths, dir: &Path, commands: &Commands, do
     }
 }
 
-/// For the status: what is on its way to the team, the question unless `another` stands, and what the user has kept.
+/// For the status: what is on its way to the team, the question unless `another` stands, and what the
+/// user has kept.
 pub(crate) fn in_status(paths: &StatePaths, dir: &Path, commands: &Commands, another: bool) {
     let git = GitOptions::new();
     unsent(paths, dir, &git, commands);

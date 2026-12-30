@@ -1384,7 +1384,7 @@ mod tests {
     fn the_question_names_two_files_and_its_code_stands_for_all() {
         let held = |paths: &[&str]| HeldBack {
             files: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
-            kept: false,
+            stand: Stand::Asked,
         };
         let one = held(&["queries/private/a.sql"]);
         assert_eq!(
