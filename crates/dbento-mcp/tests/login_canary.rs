@@ -1,9 +1,9 @@
 //! No answer an AI gets holds a password that sits in a plain field, nor what an SSH server asked,
 //! and neither reaches the files the server keeps.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::{TestServer, text};
-use dbento_core::{SshEnv, SshHome, StatePaths};
+use dbento_core::{SshEnv, SshHome, StatePaths, Workspace, login_warnings};
 use dbento_testkit::{
     CANARY, CANARY_SECRET, CANARY_SECRET_VARS, PlantedSsh, canary_fields, canary_toml, closed_port,
     holds_canary, texts_under,
@@ -116,5 +116,34 @@ async fn an_ssh_servers_question_never_reaches_the_ai() {
             !text.contains("planted-question") && !holds_canary(text),
             "{text}"
         );
+    }
+}
+
+/// The warnings are for the person at the terminal; an answer says only what it needs to.
+#[tokio::test]
+async fn tool_answers_carry_no_login_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"u:{CANARY}@127.0.0.1\"\nuser = \"u:{CANARY}\"\ndatabase = \"d\"\nsecret = \"none\"\nfolder = \"u:{CANARY}@f\"\n"
+    );
+    let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &toml).unwrap();
+    let warnings = login_warnings(&ws, true);
+    assert_eq!(warnings.len(), 3);
+    let server = serve(&toml, home.path()).await;
+    let list = text(&server.call("list_connections", json!({})).await);
+    let args = json!({"connection": "c", "sql": "SELECT 1"});
+    let refused = text(&server.call("query", args).await);
+    assert!(list.contains("(withheld)"), "{list}");
+    assert!(
+        refused.contains("`host` looks like it holds a login"),
+        "{refused}"
+    );
+    for answer in [&list, &refused] {
+        for warning in &warnings {
+            assert!(!answer.contains(&warning.to_string()), "{answer}");
+        }
+        for words in ["was ever shared", "may hold a password", "warning: "] {
+            assert!(!answer.contains(words), "{words}: {answer}");
+        }
     }
 }

@@ -26,6 +26,7 @@ mod cli_import_mysql_e2e;
 mod cli_import_secrets;
 mod cli_interrupt;
 mod cli_libsql;
+mod cli_login_warnings;
 mod cli_mcp;
 mod cli_mcp_wait;
 mod cli_mongo;
