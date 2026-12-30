@@ -11,6 +11,7 @@ use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
 use dbento_app::tab_model::Fence;
 use dbento_core::{RelationKind, RelationRef, Sort};
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, TestAppContext, Window};
 
@@ -516,7 +517,7 @@ fn a_cell_that_can_be_staged_no_more_is_asked_about(cx: &mut TestAppContext) {
 }
 
 const STUCK: &str =
-    "The text typed in \"name\" cannot be staged now. Press Escape in it to drop it.";
+    "The text typed in \"name\" cannot be staged now. Press Escape in the grid to drop it.";
 
 // Every way out of the cell but Escape keeps its text.
 #[gpui_kit::test]
@@ -549,6 +550,31 @@ fn a_cell_that_can_be_staged_no_more_stays_open_until_escape(cx: &mut TestAppCon
         cx.run_until_parked();
         assert_eq!((cell_text(cx, &o), notice(cx, &o)), (None, None), "{key}");
     }
+}
+
+// The grid keeps the keys, so the cell clicked can be copied. The open one is marked, and Escape
+// drops its text before the selection.
+#[gpui_kit::test]
+fn escape_in_the_grid_drops_the_text_a_click_left_behind(cx: &mut TestAppContext) {
+    let o = stuck_cell(cx, Some("typed"));
+    click_id(cx, o.win, "cell-1-0");
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
+    assert!(present(cx, o.win, "cell-editor-ring"), "it looks open");
+    cx.simulate_keystrokes(o.win, "secondary-c");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("2"), "the cell clicked");
+    let chosen = |cx: &mut TestAppContext| {
+        pane(cx, &o).read_with(cx, |p, cx| p.table().read(cx).selection())
+    };
+    let clicked = chosen(cx);
+    cx.simulate_keystrokes(o.win, "escape");
+    cx.run_until_parked();
+    assert_eq!(cell_text(cx, &o), None);
+    assert!(!present(cx, o.win, "cell-editor-ring"));
+    assert_eq!(chosen(cx), clicked, "the selection stays");
+    cx.simulate_keystrokes(o.win, "escape");
+    cx.run_until_parked();
+    assert_eq!(chosen(cx), TableSelection::None, "the next one clears it");
 }
 
 #[gpui_kit::test]

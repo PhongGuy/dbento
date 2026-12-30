@@ -1024,7 +1024,15 @@ impl TableDelegate for ResultsDelegate {
                         .px_0()
                         .when(numeric, |i| i.text_right()),
                 );
-            return layered(target, under, editor, overlay, edge).into_any_element();
+            // A click elsewhere takes the keys and the selection, while text that cannot be staged
+            // stays here, so the open cell has a mark of its own.
+            let ring = cell_layer()
+                .id("cell-editor-ring")
+                .test_support()
+                .border_1()
+                .border_color(cx.theme().ring)
+                .into_any_element();
+            return layered(target, under, editor, overlay, Some(ring)).into_any_element();
         }
         let (text, is_dim) = self.display(row_ix, col_ix, cx).unwrap_or_default();
         let value = cell

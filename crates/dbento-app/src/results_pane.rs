@@ -1726,7 +1726,7 @@ impl ResultsPane {
         if stage && self.held_cell(cx).is_some() {
             let name = &self.cell_opened.0;
             let text = format!(
-                "The text typed in \"{name}\" cannot be staged now. Press Escape in it to drop it."
+                "The text typed in \"{name}\" cannot be staged now. Press Escape in the grid to drop it."
             );
             let kind = ui::NoticeKind::Warning;
             ui::notice(window, cx, ui::Notice { text, kind });
@@ -5149,11 +5149,18 @@ impl Render for ResultsPane {
             .flex_col()
             .min_h_0()
             .key_context("ResultsPane")
-            // Esc hides the note; capture sees it before the DataTable's own Cancel handler.
+            // Esc hides the note; capture sees it before the DataTable's own Cancel handler. With
+            // the keys in the grid it then drops the text a click on another cell left open, and
+            // only the next one clears the selection.
             .capture_action(
-                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
                     if this.readonly.take().is_some() {
                         cx.notify();
+                    } else if this.table.read(cx).focus_handle(cx).is_focused(window)
+                        && this.held_cell(cx).is_some()
+                    {
+                        this.finish_edit(false, false, window, cx);
+                        cx.stop_propagation();
                     }
                 }),
             )
