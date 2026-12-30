@@ -578,7 +578,7 @@ impl ValuePanel {
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file. A
-    /// changed draft is saved as it is shown when asked. Any other value is read from the model
+    /// draft, changed or not, is saved as it is shown when asked. Any other value is read from the model
     /// once the dialog closes, if the same row still shows there under the same run, filter and
     /// sort.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -601,8 +601,12 @@ impl ValuePanel {
             (None, GridRow::Loaded(_)) => None,
         };
         // The panel shows this text and not the cell's, whichever row stands there by now.
-        let typed = (self.draft.as_ref().filter(|d| d.dirty))
-            .map(|d| CellCopy::Text(d.editor.read(cx).value().to_string()));
+        // Without a change it is the text the cell held as the draft opened, to the byte.
+        let changed = self.draft.as_ref().is_some_and(|d| d.dirty);
+        let typed = self.draft.as_ref().map(|d| match d.dirty {
+            true => CellCopy::Text(d.editor.read(cx).value().to_string()),
+            false => CellCopy::Text(d.opening.clone()),
+        });
         self.file_error = None;
         cx.notify();
         let run = key.run;
@@ -636,8 +640,10 @@ impl ValuePanel {
                 }
             };
             // The shown value may be a staged edit, which only the model's thread can read.
-            let copy = typed.or_else(|| {
-                model.read_with(cx, |m, _| {
+            // A draft without a change goes with its row or its result, as any stored value does.
+            let copy = model.read_with(cx, |m, _| {
+                let stands = m.run_id() == run && draft_row(m, at.row, row_id).is_some();
+                typed.filter(|_| changed || stands).or_else(|| {
                     let row = draft_row(m, at.row, row_id).filter(|_| {
                         m.run_id() == run
                             && filter_mark(m, at.stmt) == key.filter
@@ -1089,16 +1095,10 @@ impl ValuePanel {
             DraftCheck::Fine
         };
         d.hidden = has_hidden(&value);
-        let clean = !d.dirty;
         self.action_error = None;
         self.format_error = None;
         self.file_error = None;
         cx.notify();
-        // Only a changed draft holds the panel on its cell. Rows or the cursor may have moved
-        // meanwhile, and what is shown is what Save to file reads.
-        if clean {
-            self.refresh(cx);
-        }
     }
 
     // The draft's error and warning, then Format on a JSON draft, Set NULL where the cell takes

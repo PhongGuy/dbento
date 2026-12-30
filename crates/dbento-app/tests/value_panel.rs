@@ -786,10 +786,7 @@ fn editable_values() -> String {
 }
 /// The browse of `v` with the panel open; `extra` goes into the connection's table.
 pub(crate) fn browsing_v(cx: &mut TestAppContext, extra: &str) -> Opened {
-    browsing_values(cx, &editable_values(), extra)
-}
-fn browsing_values(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
-    let o = launched(cx, setup, extra);
+    let o = launched(cx, &editable_values(), extra);
     o.open_relation(cx, "v", RelationKind::Table);
     o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
     o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
@@ -2031,29 +2028,41 @@ fn a_changed_text_is_saved_as_shown_whatever_moved_its_row(cx: &mut TestAppConte
     assert_eq!(wrote, shown);
 }
 
-/// A text back at what the cell held no longer keeps the panel there, so the panel shows the cell
-/// the cursor is on by now, and the file gets that one.
+/// Types a letter after the draft's text, or takes the last one back.
+fn at_the_end(cx: &mut TestAppContext, o: &Opened, letter: Option<&str>) {
+    let editor = draft(cx, o).expect("a draft editor");
+    cx.update_window(o.win, |_, w, cx| {
+        editor.read(cx).focus_handle(cx).focus(w, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(o.win, "secondary-end");
+    match letter {
+        Some(letter) => cx.simulate_input(o.win, letter),
+        None => cx.simulate_keystrokes(o.win, "backspace"),
+    }
+    cx.run_until_parked();
+}
+
+/// Taking a change back is a step while typing, so the panel stays on its cell, saves that cell's
+/// text and takes the next letter.
 #[gpui_kit::test]
-fn a_text_taken_back_after_its_row_moved_is_saved_as_shown(cx: &mut TestAppContext) {
+fn a_text_taken_back_after_its_row_moved_stays_and_is_saved(cx: &mut TestAppContext) {
+    let first = CursorCell { col: 3, ..AT_J0 };
     for sorts in [true, false] {
         for undo in [false, true] {
             let what = format!("sorts: {sorts}, undo: {undo}");
-            let other = " INSERT INTO v(id, note) VALUES (5, 'other');";
-            let o = browsing_values(cx, &(editable_values() + other), "");
+            let o = browsing_v(cx, "");
             let m = o.model(cx);
             select(cx, &o, 0, 3);
-            let stored = draft_text(cx, &o).unwrap();
             type_draft(cx, &o, "typed");
             assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
             cx.run_until_parked();
             if sorts {
                 assert!(m.update(cx, |m, cx| m.sort_loaded(0, 0, Some(true), cx)));
-                select(cx, &o, 0, 3);
             } else {
-                narrow(cx, &m, 0, 0, "=5");
-                select(cx, &o, 0, 3);
+                narrow(cx, &m, 0, 0, "=3");
             }
-            assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"), "{what}");
+            select(cx, &o, 0, 3);
             if undo {
                 let editor = draft(cx, &o).unwrap();
                 cx.update_window(o.win, |_, w, cx| {
@@ -2068,17 +2077,66 @@ fn a_text_taken_back_after_its_row_moved_is_saved_as_shown(cx: &mut TestAppConte
                     }
                 }
             } else {
-                type_draft(cx, &o, &stored);
+                type_draft(cx, &o, "plain");
             }
             assert_eq!(pinned(cx, &o), None, "{what}: as it was");
-            settle(cx, &o);
-            let draft = draft_text(cx, &o);
-            let shown = draft.or_else(|| shown_text(cx, &o)).expect("a text");
-            assert_eq!(shown, "other", "{what}: the row now under the cursor");
+            assert_eq!(draft_text(cx, &o).as_deref(), Some("plain"), "{what}");
+            at_the_end(cx, &o, Some("X"));
+            assert_eq!(draft_text(cx, &o).as_deref(), Some("plainX"), "{what}");
+            assert_eq!(pinned(cx, &o), Some(first), "{what}: the same cell");
+            at_the_end(cx, &o, None);
+            assert_eq!(pinned(cx, &o), None, "{what}: as it was again");
             let to = o.files.path().join("value.txt");
             assert_eq!(save_value(cx, &o, &to), None, "{what}");
-            assert_eq!(std::fs::read_to_string(&to).unwrap(), shown, "{what}");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "plain", "{what}");
         }
+    }
+}
+
+#[gpui_kit::test]
+fn a_change_taken_back_while_the_cursor_is_elsewhere_loses_no_letter(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 3);
+    type_draft(cx, &o, "plainX");
+    select(cx, &o, 2, 3);
+    at_the_end(cx, &o, None);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("plain"));
+    at_the_end(cx, &o, Some("Y"));
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("plainY"));
+    assert!(panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    let typed = Some(EditValue::Text("plainY".into()));
+    assert_eq!(staged(cx, &o, 0, 3), typed, "on its own row");
+    assert_eq!(staged(cx, &o, 2, 3), None);
+}
+
+/// Line endings and hidden characters reach the file as the cell stores them.
+#[gpui_kit::test]
+fn a_draft_without_a_change_is_saved_byte_for_byte(cx: &mut TestAppContext) {
+    let stored = "a\r\nb\u{202e}";
+    for sorts in [false, true] {
+        let o = browsing_v(cx, "");
+        let m = o.model(cx);
+        select(cx, &o, 2, 3);
+        let to = o.files.path().join("value.txt");
+        assert!(draft(cx, &o).is_some(), "it is edited as text");
+        assert_eq!(save_value(cx, &o, &to), None);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), stored, "untouched");
+        at_the_end(cx, &o, Some("X"));
+        if sorts {
+            assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
+            cx.run_until_parked();
+            assert!(m.update(cx, |m, cx| m.sort_loaded(0, 0, Some(true), cx)));
+            cx.run_until_parked();
+        }
+        at_the_end(cx, &o, None);
+        assert_eq!(pinned(cx, &o), None, "sorts: {sorts}");
+        let to = o.files.path().join("again.txt");
+        press(cx, &o, "value-panel-save-file");
+        let target = to.clone();
+        cx.simulate_new_path_selection(move |_| Some(target));
+        wait_real(cx, "the file", |_| to.exists());
+        let wrote = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(wrote, stored, "sorts: {sorts}: typed and taken back");
     }
 }
 
