@@ -137,7 +137,7 @@ impl OldRules {
         if files.is_empty() {
             return Ok(HashSet::new());
         }
-        let scratch = tempfile::tempdir()?;
+        let scratch = private_folder()?;
         let tree = scratch.path().join("tree");
         plant(&tree, files, |path| {
             Ok(match self.lost.iter().find(|lost| lost.path == path) {
@@ -156,6 +156,14 @@ impl OldRules {
         let out = local(&list, dir, aside)?;
         Ok(paths(&out).map(<[u8]>::to_vec).collect())
     }
+}
+
+/// A new folder for rules and the names of files, which nobody but the user may read.
+pub(super) fn private_folder() -> io::Result<tempfile::TempDir> {
+    let mut folder = tempfile::Builder::new();
+    #[cfg(unix)]
+    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    folder.tempdir()
 }
 
 /// Makes an empty file in the folder `tree` for each of `files`, and on the way to them each

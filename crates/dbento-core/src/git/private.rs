@@ -15,7 +15,8 @@ use super::commit::{
 };
 use super::land::undo_landing;
 use super::left_out::{
-    by_name, has_own_rules, hidden, is_no_other, is_our_name, named_folder, our_name, own_rules,
+    by_name, has_own_rules, hidden, is_no_other, is_our_name, named_folder, ordinary, our_name,
+    own_rules,
 };
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
@@ -158,6 +159,11 @@ fn folded(path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The folder of the connection that the query `path` belongs to.
+fn connection_folder(path: &[u8]) -> &[u8] {
+    folders_of(path).nth(1).map_or(path, |(_, folder)| folder)
+}
+
 impl Note {
     /// What the longest entry that fits says of `path`: each covers its own path and all below it.
     pub(super) fn answer(&self, path: &[u8]) -> Option<Answer> {
@@ -220,21 +226,37 @@ impl Note {
         let is_due = |to: &[u8], moved: &Moved| team.contains(&moved.from) && !held.contains(to);
         let due = came.into_iter().filter(|(to, moved)| is_due(to, moved));
         let due: Vec<(&[u8], &[u8])> = due.map(|(to, m)| (&to[..], &m.from[..])).collect();
-        let to: Vec<&[u8]> = due.iter().map(|(to, _)| *to).collect();
+        // Git tells one rule about a file, which may cover up another about the whole folder. That one
+        // hides an ordinary name in the same place too.
+        let named = due.iter().map(|(to, from)| (ordinary(to), ordinary(from)));
+        let named: Vec<(Vec<u8>, Vec<u8>)> = named.collect();
+        let beside = named.iter().map(|(to, from)| (&to[..], &from[..]));
+        let beside: Vec<(&[u8], &[u8])> = beside.collect();
+        let all = [&due[..], &beside].concat();
+        let to: Vec<&[u8]> = all.iter().map(|(to, _)| *to).collect();
         let now = own_rules(dir, None, &to, opts)?;
-        let hidden = due.iter().filter(|(to, _)| now.contains_key(*to));
+        let is_hidden = |to: &[u8]| now.as_ref().is_some_and(|now| now.contains_key(to));
+        let hidden = all.iter().filter(|(to, _)| is_hidden(to));
         let from: Vec<&[u8]> = hidden.map(|(_, from)| *from).collect();
         // The rules in the old folder have moved away with it, but the commit still has them.
         let before = own_rules(dir, Some(head), &from, opts)?;
-        let folder = |path| folders_of(path).nth(1).map_or(path, |(_, folder)| folder);
-        let mut arrived = Arrived::default();
-        for (to, from) in due {
-            let follows = match (now.get(to), before.get(from)) {
-                (Some(rule), Some(old)) => rule.is_after_move(old, folder(from), folder(to)),
-                (Some(_), None) => false,
-                // Without a name of Dbento's there is no telling why git leaves it out.
-                (None, _) => is_our_name(to),
+        let is_as_before = |to: &[u8], from: &[u8]| {
+            // Where git did not tell the rules, nothing follows.
+            let (Some(now), Some(before)) = (&now, &before) else {
+                return false;
             };
+            now.get(to).is_none_or(|rule| {
+                let old = before.get(from);
+                old.is_some_and(|old| {
+                    rule.is_after_move(old, connection_folder(from), connection_folder(to))
+                })
+            })
+        };
+        let mut arrived = Arrived::default();
+        for ((to, from), (near, near_before)) in due.into_iter().zip(beside) {
+            // Without a rule or a name of Dbento's there is no telling why git leaves it out.
+            let is_told = is_hidden(to) || is_our_name(to);
+            let follows = is_told && is_as_before(to, from) && is_as_before(near, near_before);
             if follows {
                 arrived.follow.push(to.to_vec());
             } else {

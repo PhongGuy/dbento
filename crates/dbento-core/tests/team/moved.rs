@@ -435,6 +435,234 @@ fn a_file_the_team_never_got_is_not_asked_about() {
     assert_eq!(read(&w, NEW).as_deref(), Some(MINE));
 }
 
+/// Asks about the forced `a.local.sql` of `pg` after its folder became `scratch`.
+#[track_caller]
+fn asks_about_local(sb: &Sandbox, w: &Path, case: &str) {
+    rename_from(sb, w, "pg", "scratch");
+    write(w, "queries/scratch/a.local.sql", MINE);
+    asks(sb, w, &sb.options(), &["queries/pg/a.local.sql"]);
+    assert!(!sb.stored(&bare(sb), MINE), "{case}: it was sent");
+}
+
+#[test]
+fn a_rule_about_the_new_folder_asks_though_the_old_rule_covers_it_up() {
+    let both = "queries/scratch/*\n*.local.sql\n";
+    for saved in [true, false] {
+        let sb = Sandbox::new();
+        let w = called(&sb, if saved { both } else { "*.local.sql\n" }, "pg");
+        force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+        write(&w, RULES, both);
+        asks_about_local(&sb, &w, &format!("saved: {saved}"));
+    }
+    // Any shared rule outranks those of this machine.
+    for at in [EXCLUDE, GLOBAL] {
+        for folder in ["queries/scratch/*\n", "queries/scratch/**\n"] {
+            let sb = Sandbox::new();
+            let w = called(&sb, "*.local.sql\n", "pg");
+            force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+            rule(&sb, &w, at, folder);
+            asks_about_local(&sb, &w, &format!("{at}: {folder}"));
+        }
+    }
+    // One about both folders is no news.
+    let sb = Sandbox::new();
+    let w = called(&sb, "queries/*/*\n*.local.sql\n", "pg");
+    force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+    rename_from(&sb, &w, "pg", "scratch");
+    synced(&sb, &w);
+    assert_eq!(team_has(&sb, "scratch"), ["a.local.sql"]);
+}
+
+/// Renames `pg` to `scratch-wal`, which a rule hides in the file `mine` beside the workspace, once
+/// `set` has told git of it. Dbento's own pattern alone would let the file go along.
+#[track_caller]
+fn asks_with(exclude: &str, case: &str, set: impl Fn(&Sandbox, &Path)) {
+    let sb = Sandbox::new();
+    let w = shared(&sb, SIDE);
+    write(&w, EXCLUDE, exclude);
+    write(sb.path(), "mine", "queries/scratch-wal/\n");
+    write(
+        sb.path(),
+        "more.cfg",
+        &format!("[core]\n\texcludesFile = \"{}\"\n", slashed(&sb, "mine")),
+    );
+    set(&sb, &w);
+    rename_from(&sb, &w, "pg", "scratch-wal");
+    let new = "queries/scratch-wal/a.sql";
+    write(&w, new, MINE);
+    let got = sync(&sb, &w, &sb.options());
+    assert!(!sb.stored(&bare(&sb), MINE), "{case}: sent, {got:?}");
+    asks_about(&sb, &w, new);
+}
+
+fn slashed(sb: &Sandbox, rel: &str) -> String {
+    let path = sb.path().join(rel);
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+#[test]
+fn a_file_of_rules_counts_however_git_s_config_names_it() {
+    for exclude in ["", SIDE] {
+        asks_with(exclude, "a relative path", |sb, w| {
+            sb.git(w, &["config", "core.excludesFile", "../mine"]);
+        });
+        asks_with(exclude, "a path from the home folder", |sb, w| {
+            write(sb.path(), "home/mine", "queries/scratch-wal/\n");
+            sb.git(w, &["config", "core.excludesFile", "~/mine"]);
+        });
+        asks_with(exclude, "an include for this repository", |sb, _| {
+            sb.configure(&format!(
+                "[includeIf \"gitdir:{}/\"]\n\tpath = \"{}\"\n",
+                slashed(sb, "w"),
+                slashed(sb, "more.cfg")
+            ));
+        });
+        asks_with(exclude, "a relative include", |sb, w| {
+            sb.git(w, &["config", "include.path", "../../more.cfg"]);
+        });
+        asks_with(exclude, "the config of the work tree", |sb, w| {
+            sb.git(w, &["config", "extensions.worktreeConfig", "true"]);
+            let mine = slashed(sb, "mine");
+            sb.git(w, &["config", "--worktree", "core.excludesFile", &mine]);
+        });
+        for ignores in ["ignoreCase = true", "ignoreCase"] {
+            asks_with(exclude, ignores, |sb, w| {
+                write(sb.path(), "mine", "queries/SCRATCH-wal/\n");
+                let mine = slashed(sb, "mine");
+                sb.git(w, &["config", "core.excludesFile", &mine]);
+                let config = read(w, ".git/config").unwrap();
+                write(w, ".git/config", &format!("{config}[core]\n\t{ignores}\n"));
+            });
+        }
+    }
+}
+
+#[test]
+fn a_linked_work_tree_goes_by_the_same_rules() {
+    let linked = |sb: &Sandbox, rules: &str| {
+        let main = shared(sb, rules);
+        sb.git(&main, &["checkout", "-q", "--detach"]);
+        sb.git(&main, &["worktree", "add", "-q", "../linked", "main"]);
+        (main, sb.path().join("linked"))
+    };
+    let new = "queries/scratch-wal/a.sql";
+    for exclude in ["queries/scratch-wal/\n", ""] {
+        for join in [SIDE, ""] {
+            let sb = Sandbox::new();
+            let (main, w) = linked(&sb, SIDE);
+            write(&main, EXCLUDE, &format!("{exclude}{join}"));
+            if exclude.is_empty() {
+                write(sb.path(), "mine", "queries/scratch-wal/\n");
+                sb.git(&main, &["config", "extensions.worktreeConfig", "true"]);
+                sb.git(
+                    &w,
+                    &["config", "--worktree", "core.excludesFile", "../mine"],
+                );
+            }
+            rename_from(&sb, &w, "pg", "scratch-wal");
+            write(&w, new, MINE);
+            question(&sb, &w, &sb.options(), &[OLD]);
+            let case = format!("{exclude:?} {join:?}");
+            assert!(!sb.stored(&bare(&sb), MINE), "{case}: it was sent");
+        }
+    }
+    let sb = Sandbox::new();
+    let (main, w) = linked(&sb, SIDE);
+    write(&main, EXCLUDE, SIDE);
+    rename_from(&sb, &w, "pg", "scratch-wal");
+    synced(&sb, &w);
+    assert!(has(&sb, &[new]) && !has(&sb, &[OLD]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_no_text_is_judged_like_any_other() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::OsStr::from_bytes(b"\xffa.local.sql");
+    for asked in [true, false] {
+        let sb = Sandbox::new();
+        let w = called(&sb, "*.local.sql\n", "pg");
+        write(&w, "queries/pg/b.sql", "b\n");
+        fs::write(w.join("queries/pg").join(name), "the team's\n").unwrap();
+        sb.git(&w, &["add", "-f", "queries/pg"]);
+        synced(&sb, &w);
+        // As git writes such a name.
+        let [old, new] = ["pg", "scratch"].map(|at| format!("\"queries/{at}/\\377a.local.sql\""));
+        assert!(has(&sb, &[&old]), "the set-up");
+        if asked {
+            write(
+                &w,
+                EXCLUDE,
+                "queries/scratch/*.sql\n!queries/scratch/b.sql\n",
+            );
+        }
+        rename_from(&sb, &w, "pg", "scratch");
+        fs::write(w.join("queries/scratch").join(name), MINE).unwrap();
+        if asked {
+            let lossy = "queries/pg/\u{fffd}a.local.sql";
+            let yes = asks(&sb, &w, &sb.options(), &[lossy]);
+            assert!(!sb.stored(&bare(&sb), MINE), "it was sent");
+            sync(&sb, &w, &sb.options().delete_for_everyone(yes)).unwrap();
+            assert!(!has(&sb, &[&old]) && !has(&sb, &[&new]));
+            assert!(!sb.stored(&bare(&sb), MINE), "it was sent");
+        } else {
+            synced(&sb, &w);
+            assert!(has(&sb, &[&new]) && !has(&sb, &[&old]));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_that_git_does_not_tell_make_it_ask() {
+    // Only one who has been a reader needs the second.
+    for (exclude, key) in [
+        ("", "excludesFile"),
+        (SIDE, "excludesFile"),
+        (SIDE, "ignoreCase"),
+    ] {
+        let sb = Sandbox::new();
+        let w = shared(&sb, SIDE);
+        write(&w, EXCLUDE, exclude);
+        rename_from(&sb, &w, "pg", "scratch-wal");
+        let mute = format!(
+            "case \" $* \" in *\" config \"*{key}*) exit 128;; esac\nexec \"$real\" \"$@\""
+        );
+        question(&sb, &w, &sb.wrapped(&mute), &[OLD]);
+        assert!(has(&sb, &[OLD]), "{key}");
+        synced(&sb, &w);
+        assert!(
+            has(&sb, &["queries/scratch-wal/a.sql"]) && !has(&sb, &[OLD]),
+            "{key}"
+        );
+    }
+}
+
+/// Looks into the folder of every call that gets a work tree of its own.
+#[cfg(unix)]
+#[test]
+fn what_git_is_given_to_judge_rules_is_the_user_s_alone_and_holds_no_config() {
+    let sb = Sandbox::new();
+    let w = shared(&sb, SIDE);
+    write(&w, EXCLUDE, &format!("queries/scratch-wal/\n{SIDE}"));
+    sb.git(&w, &["config", "http.extraHeader", "a-secret-token"]);
+    let look = sb.wrapped(&format!(
+        "for a in \"$@\"; do case \"$a\" in --work-tree=*)\n\
+         d=$(dirname \"${{a#--work-tree=}}\"); command ls -ld \"$d\" >> '{0}/seen'\n\
+         grep -r a-secret-token \"$d\" >> '{0}/leaked';; esac; done\nexec \"$real\" \"$@\"",
+        sb.path().display()
+    ));
+    rename_from(&sb, &w, "pg", "scratch-wal");
+    question(&sb, &w, &look, &[OLD]);
+    // Rules that are lost are looked at in such a folder too.
+    fs::remove_file(w.join(RULES)).unwrap();
+    question(&sb, &w, &look, &[RULES, OLD]);
+    let seen = read(sb.path(), "seen").unwrap();
+    assert!(seen.lines().count() > 2, "{seen}");
+    assert!(seen.lines().all(|l| l.starts_with("drwx------")), "{seen}");
+    assert_eq!(read(sb.path(), "leaked").as_deref(), Some(""));
+}
+
 #[cfg(unix)]
 mod stopped {
     use super::*;

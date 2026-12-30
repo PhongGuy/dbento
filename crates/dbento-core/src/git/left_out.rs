@@ -11,7 +11,9 @@ use std::path::Path;
 use super::ahead::not_ahead;
 use super::commit::{ALWAYS_LOCAL, failed, local, sendable};
 use super::private::read;
-use super::rules::{GITIGNORE, has_rules, in_commit, is_rules, plant, text as blob};
+use super::rules::{
+    GITIGNORE, has_rules, in_commit, is_rules, plant, private_folder, text as blob,
+};
 use super::shape::{folders_of, found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
 use super::{Found, GitOptions, SyncError, run};
@@ -549,7 +551,8 @@ pub(crate) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, Syn
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let own = own_rules(dir, None, &found, opts)?;
+    // Where the user's rules cannot be told, the files are asked about.
+    let own = own_rules(dir, None, &found, opts)?.unwrap_or_default();
     found.retain(|path| !own.contains_key(*path));
     if !found.is_empty() {
         // The user's lines there count whatever the team's rules let through again.
@@ -566,15 +569,16 @@ pub(crate) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, Syn
 
 /// The rule of the user's own that hides each of `files`, by the rules of `commit` or, without one, by
 /// those in the folder. What a join wrote counts for nothing, so it covers up no other rule. The files
-/// need not be there: git looks at empty ones in a folder of their own.
+/// need not be there: git looks at empty ones in a folder of their own. `None` where git does not tell
+/// which rules those are.
 pub(super) fn own_rules(
     dir: &Path,
     commit: Option<&str>,
     files: &[&[u8]],
     opts: &GitOptions,
-) -> Result<HashMap<Vec<u8>, Rule>, SyncError> {
+) -> Result<Option<HashMap<Vec<u8>, Rule>>, SyncError> {
     if files.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Some(HashMap::new()));
     }
     let exclude = on_disk(dir, &exclude_file(dir, opts)?);
     // A file of rules that cannot be read has none, to git too.
@@ -582,7 +586,20 @@ pub(super) fn own_rules(
     let joined = joined.filter(|text| lines(text).any(is_line_of_a_join));
     let saved = commit.map(|commit| in_commit(dir, commit, opts));
     let saved = saved.transpose()?;
-    let scratch = tempfile::tempdir()?;
+    // Git would read a relative path from elsewhere here, so it is told the whole one.
+    let mut at = Vec::new();
+    match setting(dir, "path", "core.excludesFile", opts)? {
+        Setting::Unknown => return Ok(None),
+        Setting::Unset => {}
+        Setting::Is(path) if path.is_empty() => {
+            at.extend(["-c", "core.excludesFile="].map(OsString::from))
+        }
+        Setting::Is(path) => {
+            let path = std::path::absolute(on_disk(dir, &path))?;
+            at.extend(["-c".into(), option("core.excludesFile=", &path)]);
+        }
+    }
+    let scratch = private_folder()?;
     let tree = scratch.path().join("tree");
     plant(&tree, files, |path| {
         let text = match &saved {
@@ -600,27 +617,62 @@ pub(super) fn own_rules(
         let own = joined.iter().chain(&text).flat_map(|text| own_lines(text));
         Ok(Some(own.collect::<Vec<_>>().join(&b'\n')))
     })?;
-    let option = |name: &str, path: &Path| {
-        let mut option = OsString::from(name);
-        option.push(path);
-        option
-    };
-    let mut at = vec![option("--work-tree=", &tree)];
+    at.push(option("--work-tree=", &tree));
     if joined.is_some() {
-        // Git cannot be told to leave out an exclude file, so it gets a repository without one, but
-        // with the settings of this one: they may name a file of rules too.
+        // Git cannot be told to leave out an exclude file, so it gets a repository without one. Of the
+        // config it is told only what counts here: the rest may hold secrets.
+        match setting(dir, "bool", "core.ignoreCase", opts)? {
+            Setting::Unknown => return Ok(None),
+            Setting::Unset => {}
+            Setting::Is(yes) => {
+                at.extend([
+                    "-c".into(),
+                    format!("core.ignoreCase={}", text(&yes)).into(),
+                ]);
+            }
+        }
         let git = scratch.path().join("git");
         for folder in ["objects", "refs"] {
             fs::create_dir_all(git.join(folder))?;
         }
         fs::write(git.join("HEAD"), "ref: refs/heads/none\n")?;
-        let config = exclude.parent().and_then(Path::parent);
-        if let Some(text) = config.and_then(|git| fs::read(git.join("config")).ok()) {
-            fs::write(git.join("config"), text)?;
-        }
         at.push(option("--git-dir=", &git));
     }
-    hidden_at(dir, at, files.iter().copied(), opts)
+    hidden_at(dir, at, files.iter().copied(), opts).map(Some)
+}
+
+/// `name` with `path` right behind it, as one argument.
+fn option(name: &str, path: &Path) -> OsString {
+    let mut option = OsString::from(name);
+    option.push(path);
+    option
+}
+
+/// What git's config says of one key.
+enum Setting {
+    Is(Vec<u8>),
+    Unset,
+    /// Git did not tell.
+    Unknown,
+}
+
+/// The value of `key` that counts in the repository at `dir`, written as git writes one of `kind`.
+fn setting(dir: &Path, kind: &str, key: &str, opts: &GitOptions) -> Result<Setting, SyncError> {
+    let ask = ["config", "-z", "--type", kind, "--get", key];
+    let out = run::git(&ask, dir, run::Reach::Local, opts)?;
+    Ok(match (out.status.code(), out.stdout.strip_suffix(b"\0")) {
+        (Some(0), Some(value)) => Setting::Is(value.to_vec()),
+        (Some(1), None) => Setting::Unset,
+        _ => Setting::Unknown,
+    })
+}
+
+/// A name that no rule is about but for its folder or its extension, in the place of the file `path`.
+pub(super) fn ordinary(path: &[u8]) -> Vec<u8> {
+    let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+    let (folder, name) = path.split_at(at);
+    let dot = name.iter().rposition(|&b| b == b'.').unwrap_or(name.len());
+    [folder, ORDINARY[0].as_bytes(), &name[dot..]].concat()
 }
 
 /// The outermost folder of `path` whose own name matches one of Dbento's patterns, in any case, as
