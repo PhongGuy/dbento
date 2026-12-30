@@ -7746,7 +7746,7 @@ impl Shell {
         base: Arc<Workspace>,
         old_name: &str,
         name: &str,
-        (plan, hold): (EditPlan, Option<PrivateHold>),
+        (plan, hold): (EditPlan, PrivateHold),
         typed: TypedSecrets,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -10382,7 +10382,7 @@ enum FormStart {
 enum Written {
     Failed,
     Unchanged,
-    Done(Box<EditPlan>, Option<PrivateHold>),
+    Done(Box<EditPlan>, PrivateHold),
 }
 
 // The refusal to rename or delete a connection an open tab runs on.
@@ -10394,12 +10394,12 @@ const NAME_RULE_HINT: &str = "New name, in letters, digits, - and _ only. It als
 
 // Before a rename is written: notes that private queries stay private under the new name, and keeps
 // syncs from judging them until the hold is dropped. The error says why nothing may be renamed.
-fn hold_private(plan: &EditPlan, cx: &gpui_kit::App) -> Result<Option<PrivateHold>, String> {
+fn hold_private(plan: &EditPlan, cx: &gpui_kit::App) -> Result<PrivateHold, String> {
     let Some(hooks) = team::hooks(cx) else {
-        return Ok(None);
+        return Ok(PrivateHold::none());
     };
     let hold = team_carry_private(hooks.paths(), plan, hooks.git_options());
-    hold.map(Some).map_err(|e| {
+    hold.map_err(|e| {
         format!(
             "Nothing was renamed, as Dbento could not note which saved queries stay on this \
              machine. Settle this, then rename again: {e}"

@@ -376,9 +376,6 @@ pub struct FolderSync {
     pub outcome: SyncOutcome,
     /// Connections the server's changes renamed, whose saved secrets can follow.
     pub renames: Vec<SecretRename>,
-    /// The files it left here as the rule that hid them is gone, until the user says whether they go
-    /// to the team.
-    pub held_back: Option<HeldBack>,
 }
 
 /// Which side of a conflicted path to keep.
@@ -810,17 +807,11 @@ fn sync_folder(
         // What the server refused matters more than that it could not be recorded.
         recorded => recorded.unwrap_or(binding),
     };
-    let held_back = match held_back(&binding.to_binding(&folder), base) {
-        Err(e) if matched => return Err(FolderSyncError::Sync(e)),
-        // A conflict or a refusal matters more, and the next sync tells this.
-        held => held.unwrap_or_default(),
-    };
     Ok(FolderSync {
         dir: folder,
         binding,
         outcome,
         renames,
-        held_back,
     })
 }
 
@@ -1093,11 +1084,9 @@ fn bound(paths: &StatePaths, dir: &Path) -> Result<super::Binding, FolderSyncErr
     Ok(record.to_binding(&folder))
 }
 
-/// Gets the saved queries of `plan`'s connection ready to move with its rename, which has to come
-/// before the plan is applied: where a team syncs the workspace, what a rule keeps on this machine in
-/// `queries/<old>/` stays here in `queries/<new>/` as well. Hold what this returns until
-/// [`EditPlan::move_queries`] is done. After an error neither is to be done, as private queries could
-/// be sent. It waits only a short while for a sync that runs.
+/// Notes, before a rename is applied, that the private queries of `plan`'s connection stay here under
+/// the new name too. Hold the result until [`EditPlan::move_queries`] is done; after an error do
+/// neither, or they could be sent. It waits only a short while for a sync that runs.
 pub fn team_carry_private(
     paths: &StatePaths,
     plan: &EditPlan,

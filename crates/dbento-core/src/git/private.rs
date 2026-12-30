@@ -721,7 +721,7 @@ pub struct PrivateHold {
 
 impl PrivateHold {
     /// For a folder that no team syncs, which has no note.
-    pub(crate) fn none() -> PrivateHold {
+    pub fn none() -> PrivateHold {
         PrivateHold { _book: None }
     }
 }

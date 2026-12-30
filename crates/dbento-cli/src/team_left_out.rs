@@ -11,8 +11,8 @@ use crate::{Exit, team_held_back};
 /// How many of the rules that look like a choice the status names.
 const RULES: usize = 10;
 
-/// After a sync that ended as `done`: the question about those that wait for an answer, and a line for each reason files stay here. They change no exit
-/// code, but not being able to tell does, for a sync that went well.
+/// After a sync that ended as `done`: the question about those that wait for an answer, and a line for
+/// each reason files stay here. They change no exit code, but not being able to tell does.
 pub(crate) fn after_sync(paths: &StatePaths, dir: &Path, commands: &Commands, done: Exit) -> Exit {
     let done = team_held_back::after_sync(paths, dir, commands, done);
     match team_left_out(paths, dir, &GitOptions::new()) {

@@ -1057,8 +1057,9 @@ mod running {
             .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
         assert_eq!(names(&got), [OWN]);
         assert_eq!(l.origin_show(OWN), None);
-        let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &l.sb.options()).unwrap();
-        assert_eq!(done.held_back, got.held_back);
+        team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &l.sb.options()).unwrap();
+        let held = team_held_back(&l.paths, &l.ws, &l.sb.options());
+        assert_eq!(held.unwrap(), got.held_back);
 
         // The question goes by itself once the file is moved away.
         let from = l.seen.mark();
