@@ -74,6 +74,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "a test helper with no session",
     ),
     ("dbento-core/src/ca.rs", 1, KEY),
+    ("dbento-core/src/crash/file.rs", 2, STATE),
     ("dbento-core/src/duckdb/registry.rs", 1, HELD),
     ("dbento-core/src/env_targets.rs", 2, STATE),
     ("dbento-core/src/file_open.rs", 1, HELD),

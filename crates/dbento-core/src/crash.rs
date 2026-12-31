@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+mod file;
 mod stack;
+pub use file::{read, valid_run, write};
 pub use stack::frames;
 
 /// The longest link a report gives, in bytes.
@@ -26,6 +28,12 @@ const SOURCE_ROOTS: [&str; 8] = [
     "crates/",
     "vendor/",
 ];
+/// The systems a report may name.
+const SYSTEMS: [&str; 4] = ["linux", "macos", "windows", OTHER];
+/// The processors a report may name.
+const PROCESSORS: [&str; 3] = ["x86_64", "aarch64", OTHER];
+/// Said for a build that Dbento does not ship.
+const OTHER: &str = "other";
 /// Everything a query value may not hold as it is.
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -156,8 +164,8 @@ impl Report {
     pub fn new(thread: ThreadKind, place: Place) -> Report {
         Report {
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            os: known(std::env::consts::OS, &["linux", "macos", "windows"]),
-            arch: known(std::env::consts::ARCH, &["x86_64", "aarch64"]),
+            os: known(std::env::consts::OS, &SYSTEMS).unwrap_or(OTHER),
+            arch: known(std::env::consts::ARCH, &PROCESSORS).unwrap_or(OTHER),
             thread,
             place,
             earlier: None,
@@ -277,10 +285,9 @@ fn encoded(value: &str) -> String {
     utf8_percent_encode(value, QUERY).to_string()
 }
 
-/// `value` if Dbento ships for it, else `other`.
-fn known(value: &str, shipped: &[&'static str]) -> &'static str {
-    let found = shipped.iter().find(|s| **s == value);
-    found.copied().unwrap_or("other")
+/// `value` as one of `names`, or `None` for any other.
+fn known(value: &str, names: &[&'static str]) -> Option<&'static str> {
+    names.iter().find(|n| **n == value).copied()
 }
 
 #[cfg(test)]

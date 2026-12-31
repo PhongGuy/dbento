@@ -84,6 +84,7 @@ mod connection_url_paste;
 mod copy;
 mod count_footer;
 mod count_toolbar;
+mod crash_files;
 mod ddl_handover;
 mod definition_dock;
 mod definition_panel;
