@@ -709,6 +709,29 @@ fn a_record_goes_when_its_file_is_deleted_or_moved() {
     assert_eq!(names(&place.user), ["a.csv", "busy"]);
 }
 
+// After a power cut an unsynced rename may be undone, and a record that came back too would
+// then name the finished file.
+#[test]
+fn a_rename_is_synced_before_the_record_goes() {
+    let place = place();
+    let to = place.user.join("a.csv");
+    let made = place.records.make_in(&builder(), &place.user, open_new);
+    let seen = Cell::new(0);
+    let sync = |folder: &Path| {
+        assert_eq!(folder, place.user);
+        assert!(to.exists(), "synced before the rename");
+        let [name] = &names(&place.state)[..] else {
+            panic!("no single record");
+        };
+        assert!(is_locked(&place.state.join(name)), "the record is free");
+        seen.set(seen.get() + 1);
+        Err(io::ErrorKind::PermissionDenied.into())
+    };
+    made.unwrap().persist_with(&to, true, &sync).unwrap();
+    assert_eq!(seen.get(), 1);
+    assert_eq!(names(&place.state), [""; 0], "a failed sync kept it");
+}
+
 // An unplugged disk looks just like this, and the file is back when it is.
 #[test]
 fn a_file_that_is_not_found_keeps_its_record() {

@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use tempfile::{NamedTempFile, TempPath};
 
+use crate::landing::folder_of;
+
 /// How the name of every temporary file starts. The export folder's sweep and quota know it too.
 pub(crate) const PREFIX: &str = ".dbento-export-";
 /// How many random characters follow. They are the proof that a file is the one recorded.
@@ -215,7 +217,16 @@ impl Temp {
 
     /// Renames the file to `to`, over a file there only if `replace` says so. On an error the
     /// file is removed.
-    pub(crate) fn persist(mut self, to: &Path, replace: bool) -> io::Result<()> {
+    pub(crate) fn persist(self, to: &Path, replace: bool) -> io::Result<()> {
+        self.persist_with(to, replace, &sync_folder)
+    }
+
+    fn persist_with(
+        mut self,
+        to: &Path,
+        replace: bool,
+        sync: &dyn Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let Some(path) = self.path.take() else {
             return Err(io::ErrorKind::NotFound.into());
         };
@@ -227,6 +238,9 @@ impl Temp {
         match moved {
             Ok(()) => {
                 if let Some(record) = self.record.take() {
+                    // Before the record goes: after a power cut both could be back, and a sweep
+                    // would remove the finished file. The file is there, so a failure is no error.
+                    let _ = sync(folder_of(to));
                     record.release();
                 }
                 Ok(())

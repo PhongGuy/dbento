@@ -564,7 +564,7 @@ fn base_of(path: &Path, end: &str) -> Option<PathBuf> {
 }
 
 /// The folder `path` is in, `.` for a bare name.
-fn folder_of(path: &Path) -> &Path {
+pub(crate) fn folder_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -639,6 +639,12 @@ mod tests {
             assert_eq!(mode_to_keep(had, true), kept, "{had:o}, group kept");
             assert_eq!(mode_to_keep(had, false), lost, "{had:o}, group lost");
         }
+    }
+
+    #[test]
+    fn a_bare_name_is_in_the_current_folder() {
+        assert_eq!(folder_of(Path::new("a.csv")), Path::new("."));
+        assert_eq!(folder_of(Path::new("b/a.csv")), Path::new("b"));
     }
 
     #[test]
