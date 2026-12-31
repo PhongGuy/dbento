@@ -6,7 +6,7 @@
 //! workspace folder, never a URL, host, user or secret.
 
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -116,7 +116,9 @@ pub enum HistoryError {
 }
 
 enum Lock {
+    /// Waits for as long as a compaction takes.
     Shared,
+    TryShared,
     Exclusive,
 }
 
@@ -178,10 +180,19 @@ impl History {
     /// HISTORY_COMPACT_LINES or HISTORY_COMPACT_BYTES; a compaction that fails or meets
     /// Locked is skipped and retried on a later append.
     pub fn append(&mut self, entry: &HistoryEntry) -> Result<(), HistoryError> {
+        self.append_under(Lock::Shared, entry)
+    }
+
+    /// As `append`, but Locked at once when a compaction holds the file, with nothing written.
+    pub fn try_append(&mut self, entry: &HistoryEntry) -> Result<(), HistoryError> {
+        self.append_under(Lock::TryShared, entry)
+    }
+
+    fn append_under(&mut self, lock: Lock, entry: &HistoryEntry) -> Result<(), HistoryError> {
         let mut line = serde_json::to_string(&Line::from(entry))
             .map_err(|e| io_error(&self.path, e.to_string()))?;
         line.push('\n');
-        self.lock_current(Lock::Shared)?;
+        self.lock_current(lock)?;
         let written = self.write_line(line);
         let _ = self.file.unlock();
         written?;
@@ -269,17 +280,19 @@ impl History {
     fn lock_current(&mut self, lock: Lock) -> Result<(), HistoryError> {
         let io = |path: &Path, e: std::io::Error| io_error(path, e.to_string());
         loop {
-            match lock {
-                Lock::Shared => self.file.lock_shared().map_err(|e| io(&self.path, e))?,
-                Lock::Exclusive => match self.file.try_lock() {
-                    Ok(()) => {}
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(HistoryError::Locked {
-                            path: self.path.clone(),
-                        });
-                    }
-                    Err(std::fs::TryLockError::Error(e)) => return Err(io(&self.path, e)),
-                },
+            let tried = match lock {
+                Lock::Shared => self.file.lock_shared().map_err(TryLockError::Error),
+                Lock::TryShared => self.file.try_lock_shared(),
+                Lock::Exclusive => self.file.try_lock(),
+            };
+            match tried {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(HistoryError::Locked {
+                        path: self.path.clone(),
+                    });
+                }
+                Err(TryLockError::Error(e)) => return Err(io(&self.path, e)),
             }
             match still_at_path(&self.file, &self.path) {
                 Ok(true) => return Ok(()),

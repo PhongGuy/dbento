@@ -1,14 +1,22 @@
 //! The app's query history: entries queued on the main thread and written in order off it.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
-use dbento_core::{Engine, ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
+use dbento_core::{
+    Engine, ExecuteError, History, HistoryEntry, HistoryError, HistoryFilter, HistoryOutcome,
+};
 use gpui_kit::{App, AppContext as _, Context, Task};
 
+use crate::file_lock::{Locked, Locker, POLL, try_share};
 use crate::quit_save::{Job, report};
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::Aftermath;
+
+// How long a quit waits for the history's locks: the state is written after it, and a quit has a
+// second for all of it.
+const QUIT_WAIT: Duration = Duration::from_millis(250);
 
 /// The history file as the app uses it, opened lazily on the first write or read.
 pub struct HistoryLog {
@@ -60,16 +68,15 @@ impl HistoryLog {
         })
     }
 
-    /// Writes whatever is queued when it runs, after any write already under way.
+    /// Writes whatever is queued when it runs, after any write already under way. For a quit: what
+    /// another process or that write keeps it from for `QUIT_WAIT` is skipped and logged.
     pub(crate) fn flush_job(&self) -> Job {
         let (path, history, queue) = (
             self.path.clone(),
             Arc::clone(&self.history),
             Arc::clone(&self.queue),
         );
-        Box::new(move || {
-            write_queue(&path, &history, &queue);
-        })
+        Box::new(move || flush(&path, &history, &queue))
     }
 
     /// Up to `limit` entries matching `filter`, newest first, read off the main thread; none
@@ -183,6 +190,49 @@ fn write_queue(
     written
 }
 
+// Writes `queue` as `write_queue` does, but gives up on its locks after `QUIT_WAIT`. Nothing is
+// written without the lock, since a compaction under way would drop it.
+fn flush(path: &Path, history: &Mutex<Option<History>>, queue: &Mutex<Vec<HistoryEntry>>) {
+    let start = Instant::now();
+    let left = || QUIT_WAIT.saturating_sub(start.elapsed());
+    let skipped = |why: &str| report(&format!("the last query history was not kept: {why}"));
+    let mut slot = loop {
+        match history.try_lock() {
+            Ok(slot) => break slot,
+            Err(TryLockError::Poisoned(slot)) => break slot.into_inner(),
+            Err(TryLockError::WouldBlock) if left().is_zero() => {
+                return skipped("an earlier write has not ended");
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(POLL),
+        }
+    };
+    let entries = std::mem::take(&mut *lock(queue));
+    if entries.is_empty() {
+        return;
+    }
+    let Some(h) = opened(path, &mut slot) else {
+        return;
+    };
+    // Even asking can hang on a network disk, so a helper thread asks first. Its own handle is
+    // closed again, since on Windows it could keep this one from writing.
+    let locker = Locker::with_try(try_share);
+    match locker.lock_within(path, left(), left()) {
+        Locked::Held(_) => {}
+        Locked::Busy => return skipped("another process holds the file"),
+        Locked::NoAnswer => return skipped("the disk did not answer"),
+        Locked::Unavailable(e) => return skipped(&e.to_string()),
+    }
+    for entry in &entries {
+        loop {
+            match h.try_append(entry) {
+                Ok(()) => break,
+                Err(HistoryError::Locked { .. }) if !left().is_zero() => std::thread::sleep(POLL),
+                Err(e) => return skipped(&e.to_string()),
+            }
+        }
+    }
+}
+
 // The open history in `slot`, opening it first when needed; an open failure is logged.
 fn opened<'a>(path: &std::path::Path, slot: &'a mut Option<History>) -> Option<&'a mut History> {
     if slot.is_none() {
@@ -197,4 +247,65 @@ fn opened<'a>(path: &std::path::Path, slot: &'a mut Option<History>) -> Option<&
 // A poisoned lock still guards plain data, so a panicked writer does not stop the log.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    fn queued(path: &Path) -> HistoryLog {
+        let log = HistoryLog::new(path.to_path_buf());
+        lock(&log.queue).push(HistoryEntry::new(
+            SystemTime::now(),
+            Path::new("/ws"),
+            "lite",
+            "SELECT 1",
+            Duration::ZERO,
+            HistoryOutcome::Cancelled,
+        ));
+        log
+    }
+    fn kept(path: &Path) -> usize {
+        let history = History::open(path).unwrap();
+        history.recent(&HistoryFilter::default(), 10).len()
+    }
+
+    #[test]
+    fn a_flush_does_not_wait_long_for_a_write_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = queued(&dir.path().join("history.jsonl"));
+        let writing = Arc::clone(&log.history);
+        let busy = lock(&writing);
+        let (done, ended) = std::sync::mpsc::channel();
+        let flush = log.flush_job();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            flush();
+            let _ = done.send(());
+        });
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the flush gives up");
+        assert!(start.elapsed() >= Duration::from_millis(250), "it waits");
+        drop(busy);
+    }
+
+    #[test]
+    fn a_flush_lands_once_a_compaction_ends_within_its_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let log = queued(&path);
+        let other = std::fs::File::create(&path).unwrap();
+        other.lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                other.unlock().unwrap();
+            });
+            log.flush_job()();
+        });
+        assert_eq!(kept(&path), 1);
+    }
 }

@@ -29,9 +29,10 @@ pub fn signalled() -> Option<i32> {
 }
 
 /// Watches SIGTERM, SIGHUP and SIGINT on its own thread; registered before this returns.
-/// The first signal records its code, then calls `request_quit`. [`BACKSTOP`] after it, or on a
-/// second signal, `stop_proxies()` runs and the app exits with the first signal's code; before
-/// [`work_kept`] a second signal only cuts the wait to [`SECOND_GRACE`] after the first.
+/// A TERM and a HUP that come together count as the TERM. The first signal records its code, then
+/// calls `request_quit`. [`BACKSTOP`] after it, or on a second signal, `stop_proxies()` runs and
+/// the app exits with the first signal's code; before [`work_kept`] a second signal only cuts the
+/// wait to [`SECOND_GRACE`] after the first.
 #[cfg(unix)]
 pub fn watch_signals(request_quit: impl Fn() + Send + 'static) -> std::io::Result<()> {
     unix::watch(request_quit)
@@ -88,15 +89,18 @@ pub fn stop_proxies_on_fatal_panic() {
 
 #[cfg(unix)]
 mod unix {
+    use std::future::poll_fn;
     use std::io;
     use std::panic::PanicHookInfo;
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
+    use std::task::{Context, Poll};
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
     use tokio::signal::unix::{SignalKind, signal};
+    use tokio::time::{Instant, timeout};
 
     use super::{BACKSTOP, KEPT, SECOND_GRACE, SIGNALLED};
 
@@ -105,6 +109,9 @@ mod unix {
 
     /// The text Rust panics with before it aborts out of a function that cannot unwind.
     const CANNOT_UNWIND: &str = "panic in a function that cannot unwind";
+
+    /// How long after a HUP a TERM still counts as sent with it.
+    const TOGETHER: Duration = Duration::from_millis(50);
 
     /// How long a fatal panic waits for the stop before letting the process go.
     const STOP_WAIT: Duration = Duration::from_secs(2);
@@ -138,21 +145,20 @@ mod unix {
                 };
                 let _ = registered.send(Ok(()));
                 runtime.block_on(async move {
-                    // In order, so a logout's TERM and HUP, seen at once, count as TERM first.
-                    let kind = tokio::select! {
-                        biased;
-                        Some(()) = term.recv() => SignalKind::terminate(),
-                        Some(()) = hup.recv() => SignalKind::hangup(),
-                        Some(()) = int.recv() => SignalKind::interrupt(),
-                        else => return,
+                    let first = first_signal(
+                        |cx| term.poll_recv(cx),
+                        |cx| hup.poll_recv(cx),
+                        |cx| int.poll_recv(cx),
+                    );
+                    let Some(First { kind, at, pair }) = first.await else {
+                        return;
                     };
                     // The code is recorded before the quit is asked for, so the quit path
                     // can read it; the first signal's code is never replaced.
                     let code = 128 + kind.as_raw_value();
                     let _ = SIGNALLED.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
                     // The backstop counts from the signal, so a slow quit request cannot delay it.
-                    let first = tokio::time::Instant::now();
-                    let mut until = first + BACKSTOP;
+                    let mut until = at + if pair { SECOND_GRACE } else { BACKSTOP };
                     request_quit();
                     // A clean quit ends the process before this loop does.
                     loop {
@@ -165,7 +171,7 @@ mod unix {
                         if KEPT.load(Ordering::SeqCst) {
                             break;
                         }
-                        until = first + SECOND_GRACE;
+                        until = at + SECOND_GRACE;
                     }
                     dbento_core::stop_proxies();
                     std::process::exit(super::signalled().unwrap_or(code))
@@ -174,6 +180,36 @@ mod unix {
         outcome
             .recv()
             .map_err(|_| io::Error::other("the signal thread ended before registering"))?
+    }
+
+    /// The signal that ends the app.
+    struct First {
+        kind: SignalKind,
+        /// When the first signal came.
+        at: Instant,
+        /// Whether a second one was taken with it.
+        pair: bool,
+    }
+
+    /// Waits for the first signal, each asked for through its `poll_recv`. A logout sends TERM
+    /// and HUP together and they may be seen in either order, so the pair counts as TERM.
+    async fn first_signal(
+        mut term: impl FnMut(&mut Context<'_>) -> Poll<Option<()>>,
+        mut hup: impl FnMut(&mut Context<'_>) -> Poll<Option<()>>,
+        mut int: impl FnMut(&mut Context<'_>) -> Poll<Option<()>>,
+    ) -> Option<First> {
+        let kind = tokio::select! {
+            biased;
+            Some(()) = poll_fn(&mut term) => SignalKind::terminate(),
+            Some(()) = poll_fn(&mut hup) => SignalKind::hangup(),
+            Some(()) = poll_fn(&mut int) => SignalKind::interrupt(),
+            else => return None,
+        };
+        let at = Instant::now();
+        let pair = kind == SignalKind::hangup()
+            && matches!(timeout(TOGETHER, poll_fn(term)).await, Ok(Some(())));
+        let kind = if pair { SignalKind::terminate() } else { kind };
+        Some(First { kind, at, pair })
     }
 
     pub(super) fn install() {
@@ -208,6 +244,54 @@ mod unix {
             });
         if spawned.is_ok() {
             let _ = finished.recv_timeout(STOP_WAIT);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // A signal that comes at poll number `n`, or never.
+        fn comes(n: Option<u32>) -> impl FnMut(&mut Context<'_>) -> Poll<Option<()>> {
+            let mut polls = 0;
+            move |cx| {
+                polls += 1;
+                if n.is_some_and(|n| polls >= n) {
+                    return Poll::Ready(Some(()));
+                }
+                if n.is_some() {
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
+        }
+        fn first(term: Option<u32>, hup: Option<u32>, int: Option<u32>) -> (SignalKind, bool) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let first = runtime.block_on(first_signal(comes(term), comes(hup), comes(int)));
+            let first = first.unwrap();
+            (first.kind, first.pair)
+        }
+
+        #[test]
+        fn a_term_and_a_hup_together_count_as_the_term_in_either_order() {
+            let term = SignalKind::terminate();
+            assert_eq!(first(Some(1), Some(1), None), (term, false));
+            assert_eq!(first(Some(1), Some(3), None), (term, false));
+            assert_eq!(
+                first(Some(3), Some(1), None),
+                (term, true),
+                "the hup is seen first"
+            );
+        }
+
+        #[test]
+        fn a_signal_on_its_own_keeps_its_kind() {
+            assert_eq!(first(Some(1), None, None).0, SignalKind::terminate());
+            assert_eq!(first(None, Some(1), None), (SignalKind::hangup(), false));
+            assert_eq!(first(None, None, Some(1)), (SignalKind::interrupt(), false));
         }
     }
 }
