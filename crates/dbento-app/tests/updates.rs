@@ -5,10 +5,10 @@ use dbento_app::app::AppPaths;
 use dbento_app::settings::{self, Settings};
 use dbento_app::theme::Appearance;
 use dbento_app::updates::{
-    self, CHECK_INTERVAL, CheckResult, Checker, Offer, Report, UpdateHooks, Updates, UpdatesEvent,
-    check_result, report_text,
+    self, CHECK_INTERVAL, CheckResult, Checker, Offer, Prepared, Progress, Report, Stager, Sweeper,
+    UpdateHooks, Updates, UpdatesEvent, check_result, report_text,
 };
-use dbento_core::update::CheckError;
+use dbento_core::update::{CheckError, Relaunch};
 use gpui_kit::{AppContext as _, Entity, Task, TestAppContext};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -307,4 +307,191 @@ fn a_failed_check_toasts_as_a_warning_and_the_rest_as_information() {
     assert_eq!(kind(Report::Disabled), NoticeKind::Info);
     let text = updates::report_notice(&Report::UpToDate).text;
     assert_eq!(text, updates::report_text(&Report::UpToDate));
+}
+
+/// A sweep that ends when told to with whether it kept something, and how often one began.
+struct Sweeps {
+    hook: Sweeper,
+    begun: Rc<Cell<usize>>,
+    end: async_channel::Sender<bool>,
+}
+
+fn sweeps() -> Sweeps {
+    let (end, kept) = async_channel::unbounded();
+    let begun = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&begun);
+    let hook: Sweeper = Rc::new(move |cx| {
+        seen.set(seen.get() + 1);
+        let kept = kept.clone();
+        cx.background_spawn(async move { kept.recv().await.unwrap_or(true) })
+    });
+    Sweeps { hook, begun, end }
+}
+
+/// A stager whose download reports its first bytes at the first message and ends at the second.
+fn stepped() -> (Stager, async_channel::Sender<()>) {
+    let (go, step) = async_channel::unbounded::<()>();
+    let s: Stager = Rc::new(move |cx, version, mut progress: Progress| {
+        let step = step.clone();
+        cx.background_spawn(async move {
+            let _ = step.recv().await;
+            progress(5, 10);
+            let _ = step.recv().await;
+            Ok(Prepared::relaunch_only(version, Relaunch::Nothing))
+        })
+    });
+    (s, go)
+}
+
+/// A copy over `dir` that is offered 99.0.0 and has begun to prepare it.
+fn preparing(cx: &mut TestAppContext, dir: &Path) -> (Entity<Updates>, async_channel::Sender<()>) {
+    let (s, go) = stepped();
+    let (c, _) = checker(Ok(CheckResult::Available(offer("99.0.0"))));
+    // A copy that installs updates always has a sweeper too; this one is not started.
+    let hooks = UpdateHooks::checking(c)
+        .with_stager(s)
+        .with_sweeper(sweeps().hook);
+    let u = model(cx, dir, hooks);
+    due(cx, &u, true, T0);
+    u.update(cx, |u, cx| u.prepare(|_, _| {}, cx));
+    cx.run_until_parked();
+    (u, go)
+}
+
+/// The next start over `dir`: its model, its sweeps and how often it checked.
+fn next_start(cx: &mut TestAppContext, dir: &Path) -> (Entity<Updates>, Sweeps, Rc<Cell<usize>>) {
+    let (c, calls) = checker(Ok(CheckResult::UpToDate));
+    let s = sweeps();
+    let hooks = UpdateHooks::checking(c).with_sweeper(Rc::clone(&s.hook));
+    let u = model(cx, dir, hooks);
+    u.update(cx, |u, cx| u.sweep_unfinished(cx));
+    cx.run_until_parked();
+    (u, s, calls)
+}
+
+fn sweep_ends(cx: &mut TestAppContext, s: &Sweeps, kept: bool) {
+    s.end.try_send(kept).unwrap();
+    cx.run_until_parked();
+}
+
+fn unfinished(dir: &Path) -> bool {
+    !saved(dir)["unfinished"].is_null()
+}
+
+#[gpui_kit::test]
+fn an_unfinished_update_brings_one_sweep_and_one_early_check(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _go) = preparing(cx, dir.path());
+    assert!(
+        unfinished(dir.path()),
+        "it is not noted before the download"
+    );
+    drop(first);
+    let (u, s, calls) = next_start(cx, dir.path());
+    assert_eq!(s.begun.get(), 1);
+    due(cx, &u, true, T0 + 60);
+    assert_eq!(calls.get(), 1, "the first check waits for its day");
+    due(cx, &u, true, T0 + 120);
+    assert_eq!(calls.get(), 1, "the second check does not");
+    assert!(unfinished(dir.path()), "forgotten before the sweep ended");
+    sweep_ends(cx, &s, false);
+    assert!(!unfinished(dir.path()), "remembered after a clean sweep");
+    let (u, s, calls) = next_start(cx, dir.path());
+    due(cx, &u, true, T0 + 180);
+    assert_eq!((s.begun.get(), calls.get()), (0, 0));
+}
+
+#[gpui_kit::test]
+fn what_a_sweep_had_to_keep_is_swept_at_the_start_after(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (u, s, _) = next_start(cx, dir.path());
+    sweep_ends(cx, &s, true);
+    assert!(unfinished(dir.path()), "the kept files are forgotten");
+    drop(u);
+    let (_u, s, _) = next_start(cx, dir.path());
+    assert_eq!(s.begun.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_early_check_follows_the_setting_and_the_sweep_does_not(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (u, s, calls) = next_start(cx, dir.path());
+    due(cx, &u, false, T0 + 60);
+    assert_eq!((s.begun.get(), calls.get()), (1, 0));
+}
+
+#[gpui_kit::test]
+fn a_build_that_does_not_install_leaves_the_mark_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let u = model(cx, dir.path(), UpdateHooks::none());
+    u.update(cx, |u, cx| u.sweep_unfinished(cx));
+    cx.run_until_parked();
+    assert!(unfinished(dir.path()), "nothing was swept");
+}
+
+// Nothing would ever clear the mark there, so every start would check.
+#[gpui_kit::test]
+fn a_build_that_does_not_install_checks_once_a_day_whatever_the_mark(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (c, calls) = checker(Ok(CheckResult::UpToDate));
+    let u = model(cx, dir.path(), UpdateHooks::checking(c));
+    due(cx, &u, true, T0 + 60);
+    assert_eq!(calls.get(), 0);
+    due(cx, &u, true, T0 + DAY + 1);
+    assert_eq!(calls.get(), 1);
+}
+
+// Both copies share the state file; the one that sweeps must not forget the other's update.
+#[gpui_kit::test]
+fn a_sweep_keeps_the_mark_of_a_copy_that_starts_preparing_meanwhile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (_sweeping, s, _) = next_start(cx, dir.path());
+    let (_other, _go) = preparing(cx, dir.path());
+    sweep_ends(cx, &s, false);
+    assert!(
+        unfinished(dir.path()),
+        "the other copy's update is forgotten"
+    );
+}
+
+// Before its first bytes the other copy has no file yet that would tell the sweep of it.
+#[gpui_kit::test]
+fn a_copy_that_a_sweep_overlooked_marks_its_download_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_other, go) = preparing(cx, dir.path());
+    let (_sweeping, s, _) = next_start(cx, dir.path());
+    sweep_ends(cx, &s, false);
+    go.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(unfinished(dir.path()), "the running download is forgotten");
+}
+
+#[gpui_kit::test]
+fn a_copy_that_saves_keeps_what_another_one_wrote(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (older, _, _) = next_start(cx, dir.path());
+    let (other, _go) = preparing(cx, dir.path());
+    other.update(cx, |u, cx| u.skip(cx));
+    older.update(cx, |u, cx| u.check_now(cx));
+    cx.run_until_parked();
+    assert!(unfinished(dir.path()), "the other copy's mark is gone");
+    assert_eq!(saved(dir.path())["skipped_version"], "99.0.0");
+}
+
+#[gpui_kit::test]
+fn a_start_sweeps_an_unfinished_update_by_itself(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (c, _) = checker(Ok(CheckResult::UpToDate));
+    let s = sweeps();
+    let hooks = UpdateHooks::checking(c).with_sweeper(Rc::clone(&s.hook));
+    let path = state_path(dir.path());
+    cx.update(|cx| updates::install(Some(path), hooks, cx));
+    cx.run_until_parked();
+    assert_eq!(s.begun.get(), 1);
 }

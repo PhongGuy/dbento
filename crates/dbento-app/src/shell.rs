@@ -1213,6 +1213,7 @@ impl Shell {
         // The OS close goes through `request_close`; a shell already gone lets it close.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            updates::closing_by_hand(cx);
             this.update(cx, |shell, cx| shell.request_close(window, cx))
                 .unwrap_or(true)
         });
@@ -9107,6 +9108,7 @@ impl Shell {
         // named copy drawn over it, and above an open dialog, closes the same way.
         let this = cx.weak_entity();
         let close: crate::window_controls::CloseAction = Rc::new(move |window, cx| {
+            updates::closing_by_hand(cx);
             let _ = this.update(cx, |shell, cx| shell.title_close(window, cx));
         });
         let kit_close = Rc::clone(&close);
