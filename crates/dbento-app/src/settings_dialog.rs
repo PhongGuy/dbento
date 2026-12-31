@@ -205,6 +205,10 @@ pub struct SettingsView {
     installed: Vec<String>,
     families: Vec<String>,
     sizes: [Entity<InputState>; 3],
+    // The sizes in force at the last echo: a field in use that shows another is being typed in.
+    echoed: [u8; 3],
+    // What a half-typed text stood for when another window's change left it alone.
+    kept: [Option<u8>; 3],
     search: Entity<InputState>,
     query: Entity<InputState>,
     picker: Option<FontTarget>,
@@ -284,6 +288,8 @@ impl SettingsView {
             families: family_list(&installed),
             installed,
             sizes,
+            echoed: FontTarget::ALL.map(|t| t.choice(&current).size),
+            kept: [None; 3],
             search,
             query,
             picker: None,
@@ -410,7 +416,17 @@ impl SettingsView {
     ) {
         match e {
             InputEvent::Change => {
-                let Some(size) = self.typed_size(t, cx) else {
+                let typed = self.typed_size(t, cx);
+                let input = self.sizes[t.index()].read(cx).focus_handle(cx);
+                let in_use = input.is_focused(window) && window.is_window_active();
+                // Leaving a field clamps its text, which is no new choice over another window's.
+                if self.kept[t.index()]
+                    .take()
+                    .is_some_and(|k| typed == Some(k) && !in_use)
+                {
+                    return;
+                }
+                let Some(size) = typed else {
                     return;
                 };
                 if size != t.choice(self.store.read(cx).get()).size {
@@ -418,7 +434,10 @@ impl SettingsView {
                         .update(cx, |s, cx| s.change(cx, |v| t.choice_mut(v).size = size));
                 }
             }
-            InputEvent::PressEnter { .. } | InputEvent::Blur => self.show_stored(t, window, cx),
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                self.kept[t.index()] = None;
+                self.show_stored(t, window, cx);
+            }
             _ => {}
         }
     }
@@ -443,9 +462,22 @@ impl SettingsView {
 
     // A change from elsewhere (reset, another window) reaches a field only where the typed
     // value would not already clamp to it; `set_value` emits no change, so this cannot loop.
+    // Another window's change leaves alone what is being typed.
     fn echo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let elsewhere = self.store.read(cx).changed_elsewhere();
         for t in FontTarget::ALL {
-            if self.typed_size(t, cx) != Some(t.choice(self.store.read(cx).get()).size) {
+            let stored = t.choice(self.store.read(cx).get()).size;
+            let shown = std::mem::replace(&mut self.echoed[t.index()], stored);
+            let input = self.sizes[t.index()].read(cx);
+            let typing =
+                input.focus_handle(cx).is_focused(window) && *input.value() != *shown.to_string();
+            let typed = self.typed_size(t, cx);
+            if typed == Some(stored) {
+                continue;
+            }
+            if elsewhere && typing {
+                self.kept[t.index()] = typed;
+            } else {
                 self.show_stored(t, window, cx);
             }
         }
