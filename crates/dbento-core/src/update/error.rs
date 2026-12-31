@@ -74,7 +74,10 @@ pub enum DownloadError {
     },
 }
 
-/// Why installing a staged update failed. The install target is unchanged on every error.
+/// Why installing a staged update failed. The install target is unchanged on every error, with
+/// two exceptions. One that was moved aside and could not be put back is where the error says.
+/// The running program on Windows is renamed away before the new one is copied, so a failed copy
+/// can leave nothing at its path, and the error does not say so.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {
@@ -84,6 +87,10 @@ pub enum InstallError {
     /// The install's directory, or the installed app itself, cannot be written to.
     #[error("cannot write the update into {}", .0.display())]
     NotWritable(PathBuf),
+    /// Another copy changed the install after its [`super::InstallStamp`] was taken. What it
+    /// put there is left alone.
+    #[error("could not install {}: it was changed while the update waited", .0.display())]
+    Replaced(PathBuf),
     /// Reading the staged update or replacing the install failed.
     #[error("could not install {}: {message}", path.display())]
     Io {

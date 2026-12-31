@@ -116,6 +116,7 @@ pub mod tokio_bridge;
 pub mod txn;
 pub mod ui;
 pub mod update_banner;
+pub mod update_failure;
 pub mod updates;
 pub mod user_keymap;
 pub mod value_panel;

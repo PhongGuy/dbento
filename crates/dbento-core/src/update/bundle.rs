@@ -68,10 +68,10 @@ fn unpack_beside(archive: &Path, version: &str, bundle: &Path) -> Result<Unpacke
     let beside = parent.is_some() && archive.parent() == parent && archive != bundle;
     let regular = std::fs::symlink_metadata(archive).is_ok_and(|m| m.is_file());
     let Some(parent) = parent.filter(|_| beside && regular) else {
-        return Err(InstallError::Io {
-            path: archive.to_path_buf(),
-            message: "the staged update is not a file beside the install target".into(),
-        });
+        return Err(refused(
+            archive,
+            "the staged update is not a file beside the install target",
+        ));
     };
     check_bundle(bundle)?;
     let work = WorkDir::create(parent, version).map_err(|e| failed(parent, bundle, e))?;
@@ -161,16 +161,16 @@ fn extract_bundle(archive: &Path, work: &Path) -> Result<OsString, InstallError>
         path: archive.to_path_buf(),
         message,
     };
-    let file = std::fs::File::open(archive).map_err(|e| bad(e.to_string()))?;
+    let file = std::fs::File::open(archive).map_err(|e| bad(plain(&e)))?;
     // Permissions are not preserved, so tar keeps only 0o777 and drops setuid bits; the mask
     // also clears group and other write, so no installed file is writable by others.
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     tar.set_mask(0o022);
     let mut top: Option<OsString> = None;
-    for entry in tar.entries().map_err(|e| bad(e.to_string()))? {
-        let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+    for entry in tar.entries().map_err(|e| bad(plain(&e)))? {
+        let mut entry = entry.map_err(|e| bad(plain(&e)))?;
         check_entry(&entry, &mut top).map_err(|m| bad(m.into()))?;
-        if !entry.unpack_in(work).map_err(|e| bad(e.to_string()))? {
+        if !entry.unpack_in(work).map_err(|e| bad(plain(&e)))? {
             return Err(bad("the update has a path outside its bundle".into()));
         }
     }
@@ -257,7 +257,75 @@ pub(crate) fn failed(path: &Path, target: &Path, e: std::io::Error) -> InstallEr
     }
     InstallError::Io {
         path: path.to_path_buf(),
-        message: e.to_string(),
+        message: plain(&e),
+    }
+}
+
+/// The error for a staged update at `path` that cannot be used because of `why`, or because
+/// it is no longer there.
+pub(super) fn refused(path: &Path, why: &str) -> InstallError {
+    let gone = std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    InstallError::Io {
+        path: path.to_path_buf(),
+        message: if gone { GONE } else { why }.to_owned(),
+    }
+}
+
+pub(super) const GONE: &str = "the downloaded update is no longer there";
+
+/// What failed, in plain words for what a user can do something about and in the system's own
+/// for the rest.
+fn plain(e: &std::io::Error) -> String {
+    let is = |kinds: &[ErrorKind]| kinds.contains(&e.kind());
+    // std has no kind for Windows' sharing violation.
+    let shared = cfg!(windows) && e.raw_os_error() == Some(32);
+    if is(&[ErrorKind::ReadOnlyFilesystem]) {
+        "the disk is read-only".into()
+    } else if is(&[ErrorKind::StorageFull, ErrorKind::QuotaExceeded]) {
+        "the disk is full".into()
+    } else if shared || is(&[ErrorKind::ResourceBusy, ErrorKind::ExecutableFileBusy]) {
+        "another program is using it".into()
+    } else {
+        e.to_string()
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::failed;
+    use crate::update::InstallError;
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
+
+    fn message(e: Error) -> String {
+        let at = Path::new("/apps/Dbento.AppImage");
+        let got = failed(at, at, e);
+        let InstallError::Io { path, message } = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(path, at);
+        message
+    }
+
+    #[test]
+    fn a_failure_the_user_can_fix_is_said_in_plain_words() {
+        for (kind, words) in [
+            (ErrorKind::ReadOnlyFilesystem, "the disk is read-only"),
+            (ErrorKind::StorageFull, "the disk is full"),
+            (ErrorKind::QuotaExceeded, "the disk is full"),
+            (ErrorKind::ResourceBusy, "another program is using it"),
+            (ErrorKind::ExecutableFileBusy, "another program is using it"),
+        ] {
+            assert_eq!(message(kind.into()), words, "{kind:?}");
+        }
+        assert_eq!(message(Error::other("odd")), "odd");
+    }
+
+    // Windows' sharing violation; elsewhere the number means something else.
+    #[test]
+    fn a_file_windows_says_is_open_is_said_to_be_in_use() {
+        let said = message(Error::from_raw_os_error(32));
+        assert_eq!(said == "another program is using it", cfg!(windows));
     }
 }
 

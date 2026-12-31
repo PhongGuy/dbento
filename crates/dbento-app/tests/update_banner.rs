@@ -9,7 +9,7 @@ use dbento_app::updates::{
     self, CheckResult, Checker, Notes, NotesState, Offer, Prepared, Progress, Stager, UpdateHooks,
     Updates,
 };
-use dbento_core::update::{Relaunch, ReleaseNotes, release_notes_url};
+use dbento_core::update::{DOWNLOAD_PAGE, Relaunch, ReleaseNotes, release_notes_url};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, Pixels, Task, TestAppContext,
@@ -486,5 +486,99 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
     let wide = centred_banner(cx, o.win, 1280., "update-banner", &texts, &buttons);
     assert_eq!(wide, 32., "one line");
     let narrow = centred_banner(cx, o.win, 560., "update-banner", &texts, &buttons);
+    assert!(narrow > wide, "it wraps: {narrow}");
+}
+
+/// A window of the app at /apps after 99.0.0 failed there for `reason`, with what `hooks` add.
+fn open_failed(cx: &mut TestAppContext, reason: Option<&str>, hooks: UpdateHooks) -> Open {
+    support::init(cx);
+    cx.update(|cx| settings_store::ensure(Appearance::System, cx));
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("update-state.json");
+    let failed = serde_json::json!({
+        "version": "99.0.0", "install": "/apps/Dbento.AppImage", "reason": reason, "at": "1-a",
+    });
+    let state = serde_json::json!({ "failed": failed }).to_string();
+    std::fs::write(&path, state).unwrap();
+    let hooks = hooks.with_install("/apps/Dbento.AppImage".into());
+    let updates = cx.update(|cx| updates::install(Some(path), hooks, cx));
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
+    Open {
+        files,
+        win,
+        updates,
+    }
+}
+
+fn recorded(o: &Open) -> bool {
+    let text = std::fs::read_to_string(o.files.path().join("update-state.json")).unwrap();
+    !serde_json::from_str::<serde_json::Value>(&text).unwrap()["failed"].is_null()
+}
+
+// As at a start that is offline, or with the checks off.
+#[gpui_kit::test]
+fn a_failed_update_is_told_without_an_offer(cx: &mut TestAppContext) {
+    let o = open_failed(cx, Some("the disk is full"), UpdateHooks::none());
+    assert!(!present(cx, o.win, "update-banner"));
+    assert_eq!(
+        label_of(cx, o.win, "update-failure").as_deref(),
+        Some("Dbento 99.0.0 could not be installed: the disk is full")
+    );
+    click_id(cx, o.win, "update-failure-page");
+    assert_eq!(cx.opened_url().as_deref(), Some(DOWNLOAD_PAGE));
+    assert!(recorded(&o), "looking at the page dismissed it");
+    click_id(cx, o.win, "update-failure-dismiss");
+    assert!(!present(cx, o.win, "update-failure-banner"));
+    assert!(!recorded(&o), "it comes back at the next start");
+}
+
+#[gpui_kit::test]
+fn an_update_that_never_reported_back_did_not_finish(cx: &mut TestAppContext) {
+    let o = open_failed(cx, None, UpdateHooks::none());
+    assert_eq!(
+        label_of(cx, o.win, "update-failure").as_deref(),
+        Some("Dbento 99.0.0 is not installed here. The update did not finish.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_update_is_told_beside_its_offer_until_it_is_tried_again(cx: &mut TestAppContext) {
+    let hooks = UpdateHooks::checking(checker()).with_stager(stalled());
+    let o = open_failed(cx, Some("the disk is full"), hooks);
+    assert!(present(cx, o.win, "update-banner-text"));
+    assert!(!present(cx, o.win, "update-failure-banner"), "two rows");
+    assert_eq!(
+        label_of(cx, o.win, "update-failure").as_deref(),
+        Some("Dbento 99.0.0 could not be installed: the disk is full")
+    );
+    click_id(cx, o.win, "update-install");
+    assert!(present(cx, o.win, "update-progress"));
+    assert!(!present(cx, o.win, "update-failure"));
+    assert!(!recorded(&o));
+}
+
+// The file is anyone's to edit: no control or direction character and no endless text.
+#[gpui_kit::test]
+fn the_text_of_a_failure_is_cleaned_and_cut(cx: &mut TestAppContext) {
+    let reason = format!("a\u{202e}b\u{7}\nc\u{2028}{}", "x".repeat(5000));
+    let o = open_failed(cx, Some(&reason), UpdateHooks::none());
+    let told = label_of(cx, o.win, "update-failure").unwrap();
+    let says = format!(
+        "Dbento 99.0.0 could not be installed: ab c {}",
+        "x".repeat(295)
+    );
+    assert_eq!(told, says);
+}
+
+#[gpui_kit::test]
+fn the_failure_row_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let reason = "cannot write the update into /opt/a/rather/long/folder/name/apps";
+    let o = open_failed(cx, Some(reason), UpdateHooks::none());
+    let texts = ["update-failure".into()];
+    let buttons = ["update-failure-page", "update-failure-dismiss"].map(ElementId::from);
+    let row = "update-failure-banner";
+    let wide = centred_banner(cx, o.win, 1280., row, &texts, &buttons);
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(cx, o.win, 560., row, &texts, &buttons);
     assert!(narrow > wide, "it wraps: {narrow}");
 }
