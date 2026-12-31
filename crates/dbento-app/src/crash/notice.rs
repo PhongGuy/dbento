@@ -2,6 +2,7 @@
 //! dismiss, or to never see again.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dbento_core::crash::Report;
 use gpui_kit::component::button::Button;
@@ -13,6 +14,7 @@ use gpui_kit::{
 };
 
 use super::files::{self, Claimed};
+use crate::quit_save::Job;
 use crate::settings_store::SettingsStore;
 use crate::ui::{self, Notice, NoticeKind};
 use crate::update_banner::{banner_row, label};
@@ -26,7 +28,20 @@ pub struct CrashNotice {
     // Kept in memory, so it can be copied again once its file is gone.
     report: Option<Report>,
     claimed: Vec<Claimed>,
+    removal: Option<Removal>,
     _settings_changes: Subscription,
+}
+
+/// The files of a dealt-with report on their way out. The job and a quit may both take it on:
+/// whoever comes second waits for the first and finds nothing left.
+#[derive(Clone)]
+struct Removal(Arc<Mutex<Vec<Claimed>>>);
+
+impl Removal {
+    fn run(self) {
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        files.drain(..).for_each(Claimed::remove);
+    }
 }
 
 struct Installed(Entity<CrashNotice>);
@@ -49,6 +64,7 @@ pub fn install(dir: PathBuf, settings: &Entity<SettingsStore>, cx: &mut App) {
             settings: settings.clone(),
             report: None,
             claimed: Vec::new(),
+            removal: None,
             _settings_changes: cx.observe(settings, |n, _, cx| n.follow_settings(cx)),
         }
     });
@@ -58,6 +74,13 @@ pub fn install(dir: PathBuf, settings: &Entity<SettingsStore>, cx: &mut App) {
 /// The installed notice, if any.
 pub fn global(cx: &App) -> Option<Entity<CrashNotice>> {
     cx.try_global::<Installed>().map(|i| i.0.clone())
+}
+
+/// What a quit owes the reports that were dealt with: their files gone, or the next start would
+/// offer them again. None when there were none.
+pub(crate) fn quit_job(cx: &App) -> Option<Job> {
+    let removal = global(cx)?.read(cx).removal.clone()?;
+    Some(Box::new(move || removal.run()))
 }
 
 impl CrashNotice {
@@ -92,8 +115,9 @@ impl CrashNotice {
     fn remove_files(&mut self, cx: &App) {
         let claimed = std::mem::take(&mut self.claimed);
         if !claimed.is_empty() {
-            cx.background_spawn(async move { claimed.into_iter().for_each(Claimed::remove) })
-                .detach();
+            let removal = Removal(Arc::new(Mutex::new(claimed)));
+            self.removal = Some(removal.clone());
+            cx.background_spawn(async move { removal.run() }).detach();
         }
     }
 

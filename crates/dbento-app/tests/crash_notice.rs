@@ -91,6 +91,30 @@ fn copying_takes_the_files_and_leaves_the_row(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_quit_right_after_an_answer_still_removes_the_reports(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    seed(files.path(), "a", &report(1));
+    seed(files.path(), "b", &report(2));
+    let win = window(cx, files.path());
+    // No job runs between the click and the quit.
+    cx.update_window(win, |_, w, cx| w.click("crash-dismiss", cx))
+        .unwrap();
+    assert_eq!(left(files.path()), 4, "the removal has not run");
+    cx.quit();
+    assert_eq!(left(files.path()), 0);
+}
+
+#[gpui_kit::test]
+fn a_quit_without_an_answer_keeps_the_report(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    seed(files.path(), "a", &report(1));
+    let win = window(cx, files.path());
+    assert!(present(cx, win, "crash-banner"));
+    cx.quit();
+    assert!(report_path(&AppPaths::in_dir(files.path()).crashes, "a").exists());
+}
+
+#[gpui_kit::test]
 fn dont_show_again_turns_the_setting_off_and_saves_it(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     seed(files.path(), "a", &report(1));
