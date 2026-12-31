@@ -12,6 +12,7 @@ mod manifest;
 mod notes;
 mod sign;
 mod staged;
+mod stamp;
 #[cfg(unix)]
 mod swap;
 #[cfg(unix)]
@@ -34,6 +35,7 @@ pub use notes::{
     Between, Group, Issue, Item, NotesKind, ReleaseEntry, ReleaseNotes, plain_text, release_notes,
 };
 pub use sign::verify_manifest;
+pub use stamp::InstallStamp;
 
 /// The signed release manifest; its signature is at the same URL plus `.sig`.
 pub const MANIFEST_URL: &str =

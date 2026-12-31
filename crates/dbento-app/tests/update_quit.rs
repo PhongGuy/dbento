@@ -2,7 +2,7 @@
 use crate::support::{self, LONG, Opened, click_id, present, wait_real};
 use crate::update_arm::{IMAGE, Rig, armed, prepare, rig_with};
 use dbento_app::updates::{self, Launcher, Prepared, Stager};
-use dbento_core::update::{Available, InstallKind, Os, Product, Relaunch};
+use dbento_core::update::{Available, InstallKind, InstallStamp, Os, Product, Relaunch};
 use gpui_kit::{AppContext as _, Task, TestAppContext, VisualTestContext};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -308,10 +308,11 @@ pub(crate) const NEW: &[u8] = b"new image";
 
 /// A stager whose release is 99.0.0, really staged in `dir` for the install `kind`.
 pub(crate) fn stages(kind: InstallKind, format: &str, dir: &Path) -> Stager {
+    let stamp = InstallStamp::of(&kind);
     let (release, server) = served(NEW.to_vec(), format);
     let staged = block_on(dbento_core::update::download(&release, dir, |_, _| {})).unwrap();
     server.join().unwrap();
-    let release = block_on(Prepared::new("99.0.0".into(), kind, staged)).unwrap();
+    let release = block_on(Prepared::new("99.0.0".into(), kind, stamp, staged)).unwrap();
     let release = RefCell::new(Some(release));
     Rc::new(move |_, _, _| Task::ready(Ok(release.take().unwrap())))
 }
@@ -380,6 +381,25 @@ fn a_quit_after_the_window_closed_installs_and_restarts(cx: &mut TestAppContext)
     cx.quit();
     assert_eq!(old.installed(), NEW);
     let image = old.dir.path().join("Dbento.AppImage");
+    assert_eq!(
+        calls(&old.launched),
+        [format!("restart {}", image.display())]
+    );
+}
+
+// The newer version is kept and is what starts, not the older one that waited.
+#[gpui_kit::test]
+fn an_app_another_copy_updated_meanwhile_is_kept_and_started(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    let image = old.dir.path().join("Dbento.AppImage");
+    let other = old.dir.path().join("other");
+    std::fs::write(&other, "newer still").unwrap();
+    std::fs::rename(&other, &image).unwrap();
+    let (_files, win) = show_window(cx);
+    cx.update_window(win, |_, w, _| w.remove_window()).unwrap();
+    cx.quit();
+    assert_eq!(old.installed(), b"newer still");
+    assert_eq!(old.files(), 1, "the older release was left behind");
     assert_eq!(
         calls(&old.launched),
         [format!("restart {}", image.display())]
@@ -801,9 +821,27 @@ fn a_signal_before_or_during_the_install_leaves_out_the_restart() {
 fn a_release_packaged_for_another_install_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let kind = InstallKind::AppImage(dir.path().join("Dbento.AppImage"));
+    let stamp = InstallStamp::of(&kind);
     let (release, _server) = served(NEW.to_vec(), "app");
-    let refused = block_on(updates::stage(kind, release, Box::new(|_, _| {}))).unwrap_err();
+    let refused = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {}))).unwrap_err();
     assert_eq!(refused, "the release is not packaged for this install");
+}
+
+#[test]
+fn an_app_another_copy_updated_is_refused_before_the_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("Dbento.AppImage");
+    std::fs::write(&image, "old image").unwrap();
+    let kind = InstallKind::AppImage(image.clone());
+    let stamp = InstallStamp::of(&kind);
+    std::fs::write(&image, "newer still").unwrap();
+    let (release, server) = served(NEW.to_vec(), "appimage");
+    let refused = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {}))).unwrap_err();
+    assert!(
+        refused.ends_with("changed while the update waited"),
+        "{refused}"
+    );
+    assert!(!server.is_finished(), "the release was downloaded");
 }
 
 #[test]
@@ -820,7 +858,8 @@ fn staging_a_release_first_removes_what_an_earlier_one_left() {
     drop(file);
     let (release, _server) = served(NEW.to_vec(), "appimage");
     let kind = InstallKind::AppImage(image);
-    let ready = block_on(updates::stage(kind, release, Box::new(|_, _| {}))).unwrap();
+    let stamp = InstallStamp::of(&kind);
+    let ready = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {}))).unwrap();
     assert_eq!(ready.version(), "99.0.0");
     assert!(!stale.exists(), "the stale download is still there");
 }
@@ -831,7 +870,7 @@ mod bundle {
     use super::{ArmedApp, armed, block_on, calls, served, show_window};
     use crate::update_arm::{phase, prepare, rig_with};
     use dbento_app::updates::{self, InstallPhase, Stager};
-    use dbento_core::update::{InstallKind, Relaunch};
+    use dbento_core::update::{InstallKind, InstallStamp, Relaunch};
     use gpui_kit::{Task, TestAppContext};
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt as _;
@@ -879,7 +918,8 @@ mod bundle {
     fn stages(bundle: &Path, body: Vec<u8>) -> Stager {
         let (release, _server) = served(body, "app");
         let kind = InstallKind::MacApp(bundle.to_path_buf());
-        let staged = block_on(updates::stage(kind, release, Box::new(|_, _| {})));
+        let stamp = InstallStamp::of(&kind);
+        let staged = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {})));
         let staged = RefCell::new(Some(staged));
         Rc::new(move |_, _, _| Task::ready(staged.take().unwrap()))
     }
@@ -960,7 +1000,8 @@ mod bundle {
         let root = std::fs::write(bundle.join("probe"), "").is_ok();
         let (release, server) = served(archive(), "app");
         let kind = InstallKind::MacApp(bundle.clone());
-        let staged = block_on(updates::stage(kind, release, Box::new(|_, _| {})));
+        let stamp = InstallStamp::of(&kind);
+        let staged = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {})));
         std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
         if root {
             return;

@@ -84,6 +84,10 @@ pub enum InstallError {
     /// The install's directory, or the installed app itself, cannot be written to.
     #[error("cannot write the update into {}", .0.display())]
     NotWritable(PathBuf),
+    /// Another copy changed the install after its [`super::InstallStamp`] was taken. What it
+    /// put there is left alone.
+    #[error("could not install {}: it was changed while the update waited", .0.display())]
+    Replaced(PathBuf),
     /// Reading the staged update or replacing the install failed.
     #[error("could not install {}: {message}", path.display())]
     Io {

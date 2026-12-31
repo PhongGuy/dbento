@@ -6,8 +6,8 @@
 use crate::update_support::ModeGuard;
 use crate::update_support::{leftovers, offer_as};
 use dbento_core::update::{
-    Format, InstallError, InstallKind, Reason, Relaunch, Staged, check_replaceable, download,
-    install, staging_dir, sweep, unpack,
+    self, Format, InstallError, InstallKind, InstallStamp, Reason, Relaunch, Staged,
+    check_replaceable, download, staging_dir, sweep, unpack,
 };
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -19,6 +19,11 @@ use std::time::{Duration, SystemTime};
 use wiremock::MockServer;
 
 const NEW: &[u8] = b"new build";
+
+/// `update::install` for an install nobody else touches.
+fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallError> {
+    update::install(kind, staged, &InstallStamp::of(kind))
+}
 
 async fn staged(dir: &Path, format: &str, body: &[u8]) -> (MockServer, Staged) {
     let s = MockServer::start().await;
@@ -411,21 +416,24 @@ async fn only_an_app_bundle_is_unpacked() {
 async fn an_app_that_cannot_be_replaced_is_refused_before_anything_is_unpacked() {
     let dir = tempfile::tempdir().unwrap();
     let (bundle, kind) = mac_app(dir.path());
-    assert_eq!(check_replaceable(&kind), Ok(()));
+    assert_eq!(check_replaceable(&kind, &InstallStamp::of(&kind)), Ok(()));
     let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
     let guard = ModeGuard::set(&bundle, 0o555);
     if std::fs::write(bundle.join("probe"), b"").is_ok() {
         return; // running as root, which ignores directory permissions
     }
     let refused = InstallError::NotWritable(bundle.clone());
-    assert_eq!(check_replaceable(&kind), Err(refused.clone()));
+    assert_eq!(
+        check_replaceable(&kind, &InstallStamp::of(&kind)),
+        Err(refused.clone())
+    );
     assert_eq!(unpack(&kind, st).await.err(), Some(refused));
     drop(guard);
     assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
     assert_eq!(exe(&bundle), b"old exe");
 
     let guard = ModeGuard::set(dir.path(), 0o555);
-    let got = check_replaceable(&kind);
+    let got = check_replaceable(&kind, &InstallStamp::of(&kind));
     drop(guard);
     let parent = dir.path().to_path_buf();
     assert_eq!(got, Err(InstallError::NotWritable(parent)));
@@ -435,7 +443,8 @@ async fn an_app_that_cannot_be_replaced_is_refused_before_anything_is_unpacked()
 fn a_missing_app_cannot_be_replaced_and_other_kinds_are_not_judged() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("Dbento.app");
-    let got = check_replaceable(&InstallKind::MacApp(gone.clone()));
+    let kind = InstallKind::MacApp(gone.clone());
+    let got = check_replaceable(&kind, &InstallStamp::of(&kind));
     assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
     for kind in [
         InstallKind::AppImage(gone.clone()),
@@ -443,8 +452,111 @@ fn a_missing_app_cannot_be_replaced_and_other_kinds_are_not_judged() {
         InstallKind::WindowsNsis,
         InstallKind::NotOwned(Reason::SystemPackage),
     ] {
-        assert_eq!(check_replaceable(&kind), Ok(()), "{kind:?}");
+        assert_eq!(
+            check_replaceable(&kind, &InstallStamp::of(&kind)),
+            Ok(()),
+            "{kind:?}"
+        );
     }
+}
+
+/// Puts `body` at `path` the way another copy's update does: a new file renamed over it.
+fn replaced(path: &Path, body: &[u8]) {
+    let other = path.with_extension("other");
+    std::fs::write(&other, body).unwrap();
+    std::fs::rename(&other, path).unwrap();
+}
+
+// Another window installed a newer version while this one's download waited for the quit.
+#[tokio::test]
+async fn an_install_another_copy_updated_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, name, format) in [
+        (
+            InstallKind::Standalone as fn(PathBuf) -> InstallKind,
+            "dbento",
+            "binary",
+        ),
+        (InstallKind::AppImage, "Dbento.AppImage", "appimage"),
+    ] {
+        let target = executable(dir.path(), name);
+        let kind = kind(target.clone());
+        let stamp = InstallStamp::of(&kind);
+        assert_eq!(check_replaceable(&kind, &stamp), Ok(()), "{name}");
+        let (_s, st) = staged(dir.path(), format, NEW).await;
+        replaced(&target, b"newer still");
+        let refused = Err(InstallError::Replaced(target.clone()));
+        assert_eq!(check_replaceable(&kind, &stamp), refused, "{name}");
+        let got = update::install(&kind, st, &stamp);
+        assert_eq!(got.unwrap_err(), InstallError::Replaced(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"newer still", "{name}");
+        assert_eq!(leftovers(dir.path()), [name]);
+        std::fs::remove_file(&target).unwrap();
+    }
+}
+
+// Same length and time, so only the file's own identity tells.
+#[cfg(unix)]
+#[test]
+fn a_swapped_file_that_looks_the_same_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = executable(dir.path(), "dbento");
+    let kind = InstallKind::Standalone(target.clone());
+    let stamp = InstallStamp::of(&kind);
+    let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+    replaced(&target, b"alt");
+    set_mtime(&target, modified);
+    assert_eq!(
+        check_replaceable(&kind, &stamp),
+        Err(InstallError::Replaced(target))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_another_copy_updated_is_left_alone() {
+    for unpacked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, kind) = mac_app(dir.path());
+        let plist = bundle.join("Contents/Info.plist");
+        std::fs::write(&plist, b"old plist").unwrap();
+        let stamp = InstallStamp::of(&kind);
+        let (_s, mut st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+        if unpacked {
+            st = unpack(&kind, st).await.unwrap();
+        }
+        std::fs::remove_dir_all(&bundle).unwrap();
+        mac_app(dir.path());
+        std::fs::write(bundle.join("Contents/MacOS/dbento-app"), b"newer still").unwrap();
+        // A copy that is still being made has no property list yet, and is not ours either.
+        for listed in [false, true] {
+            if listed {
+                std::fs::write(&plist, b"newer plist").unwrap();
+            }
+            let refused = Err(InstallError::Replaced(bundle.clone()));
+            assert_eq!(check_replaceable(&kind, &stamp), refused, "{listed}");
+        }
+        let got = update::install(&kind, st, &stamp);
+        assert_eq!(got, Err(InstallError::Replaced(bundle.clone())));
+        assert_eq!(exe(&bundle), b"newer still");
+        assert_eq!(leftovers(dir.path()), ["Dbento.app"], "{unpacked}");
+    }
+}
+
+// Nothing newer is there to protect, so the swap says what is wrong as it always did.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_install_that_is_gone_is_not_called_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = executable(dir.path(), "dbento");
+    let kind = InstallKind::Standalone(target.clone());
+    let stamp = InstallStamp::of(&kind);
+    let (_s, st) = staged(dir.path(), "binary", NEW).await;
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(check_replaceable(&kind, &stamp), Ok(()));
+    let got = update::install(&kind, st, &stamp);
+    assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+    assert!(leftovers(dir.path()).is_empty(), "the download is removed");
 }
 
 /// Set only in the copy that `a_running_cli_replaces_itself` starts.

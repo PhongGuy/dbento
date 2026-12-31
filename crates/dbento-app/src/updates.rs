@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::update::{
-    self, Available, CheckError, InstallError, InstallKind, NotesError, Os, Product, Reason,
-    Relaunch, ReleaseNotes, Staged,
+    self, Available, CheckError, InstallError, InstallKind, InstallStamp, NotesError, Os, Product,
+    Reason, Relaunch, ReleaseNotes, Staged,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
@@ -131,22 +131,24 @@ pub struct Prepared {
 
 #[derive(Debug)]
 enum Install {
-    Staged(InstallKind, Staged),
+    Staged(InstallKind, InstallStamp, Staged),
     Only(Relaunch, fn()),
 }
 
 impl Prepared {
     /// The release `staged` for the install `kind`, unpacked first where that is the slow part,
-    /// so the quit never has to. It needs a tokio runtime.
+    /// so the quit never has to. `stamp` is what that install looked like when this process
+    /// started. It needs a tokio runtime.
     pub async fn new(
         version: String,
         kind: InstallKind,
+        stamp: InstallStamp,
         staged: Staged,
     ) -> Result<Self, InstallError> {
         let staged = update::unpack(&kind, staged).await?;
         Ok(Prepared {
             version,
-            how: Install::Staged(kind, staged),
+            how: Install::Staged(kind, stamp, staged),
         })
     }
 
@@ -175,7 +177,7 @@ impl Prepared {
     /// `update::install` for a real release; `Ok(relaunch)` for `relaunch_only`.
     pub fn install(self) -> Result<Relaunch, InstallError> {
         match self.how {
-            Install::Staged(kind, staged) => update::install(&kind, staged),
+            Install::Staged(kind, stamp, staged) => update::install(&kind, staged, &stamp),
             Install::Only(relaunch, step) => {
                 step();
                 Ok(relaunch)
@@ -187,7 +189,7 @@ impl Prepared {
     fn runs_installer(&self) -> bool {
         matches!(
             &self.how,
-            Install::Staged(InstallKind::WindowsNsis, _)
+            Install::Staged(InstallKind::WindowsNsis, ..)
                 | Install::Only(Relaunch::Installer { .. }, _)
         )
     }
@@ -195,7 +197,7 @@ impl Prepared {
     // The installed app this release would replace, if the app itself does the installing.
     fn installed_app(&self) -> Option<PathBuf> {
         match &self.how {
-            Install::Staged(InstallKind::AppImage(app) | InstallKind::MacApp(app), _) => {
+            Install::Staged(InstallKind::AppImage(app) | InstallKind::MacApp(app), ..) => {
                 Some(app.clone())
             }
             Install::Staged(..) | Install::Only(..) => None,
@@ -206,14 +208,14 @@ impl Prepared {
     fn holds(&self, version: &str) -> bool {
         self.version == version
             && match &self.how {
-                Install::Staged(_, staged) => staged.version() == version,
+                Install::Staged(_, _, staged) => staged.version() == version,
                 Install::Only(..) => true,
             }
     }
 
     // A release that will not be installed leaves nothing behind; failure is harmless.
     fn discard(self) {
-        if let Install::Staged(_, staged) = self.how {
+        if let Install::Staged(_, _, staged) = self.how {
             staged.discard();
         }
     }
@@ -388,11 +390,18 @@ impl UpdateHooks {
             }
         };
         let kind = local_kind();
+        // Taken at the start, so an update another copy installs later is told apart.
+        let stamp = InstallStamp::of(&kind);
         let owned = matches!(
             kind,
             InstallKind::AppImage(_) | InstallKind::MacApp(_) | InstallKind::WindowsNsis
         );
-        let stager = owned.then(|| (real_stager(cfg.clone(), kind.clone()), real_sweeper(kind)));
+        let stager = owned.then(|| {
+            (
+                real_stager(cfg.clone(), kind.clone(), stamp),
+                real_sweeper(kind),
+            )
+        });
         // The notes hook reads the release the last check found, so it needs no check of its own.
         let found: Arc<Mutex<Option<Available>>> = Arc::default();
         let notes = real_notes(Arc::clone(&found));
@@ -426,9 +435,9 @@ impl UpdateHooks {
 }
 
 // Checks again, so only the release still offered for this install is fetched, then prepares it.
-fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
+fn real_stager(cfg: update::UpdateConfig, kind: InstallKind, stamp: InstallStamp) -> Stager {
     Rc::new(move |cx: &mut App, version: String, progress: Progress| {
-        let (cfg, kind) = (cfg.clone(), kind.clone());
+        let (cfg, kind, stamp) = (cfg.clone(), kind.clone(), stamp.clone());
         let job = crate::tokio_bridge::spawn(cx, async move {
             let a = match update::check(&cfg).await {
                 Ok(Some(a)) => a,
@@ -438,7 +447,7 @@ fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
             if a.version() != version {
                 return Err(format!("the newest release is now {}", a.version()));
             }
-            stage(kind, a, progress).await
+            stage(kind, stamp, a, progress).await
         });
         cx.background_spawn(async move { job.await.map_err(|e| e.to_string())? })
     })
@@ -453,9 +462,11 @@ fn real_sweeper(kind: InstallKind) -> Sweeper {
 
 /// Downloads and verifies the release `a` beside the install `kind` and gets it ready, so the
 /// quit has little left to do; the error is a message for the user. An install that cannot be
-/// replaced is refused before the download. It needs a tokio runtime.
+/// replaced, or is no longer what `stamp` was taken of, is refused before the download. It needs
+/// a tokio runtime.
 pub async fn stage(
     kind: InstallKind,
+    stamp: InstallStamp,
     a: Available,
     progress: Progress,
 ) -> Result<Prepared, String> {
@@ -463,14 +474,14 @@ pub async fn stage(
         return Err("the release is not packaged for this install".to_string());
     }
     let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
-    update::check_replaceable(&kind).map_err(|e| e.to_string())?;
+    update::check_replaceable(&kind, &stamp).map_err(|e| e.to_string())?;
     // Best effort, and what it had to keep is swept at a later start.
     let leftovers = kind.clone();
     let _ = tokio::task::spawn_blocking(move || update::sweep(&leftovers)).await;
     let staged = update::download(&a, &dir, progress)
         .await
         .map_err(|e| e.to_string())?;
-    Prepared::new(a.version().to_owned(), kind, staged)
+    Prepared::new(a.version().to_owned(), kind, stamp, staged)
         .await
         .map_err(|e| e.to_string())
 }

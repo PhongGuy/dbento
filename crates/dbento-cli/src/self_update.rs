@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use dbento_core::update::{
-    self, Available, CheckError, InstallKind, NotesError, Os, Product, Reason, UpdateConfig,
-    plain_text,
+    self, Available, CheckError, InstallKind, InstallStamp, NotesError, Os, Product, Reason,
+    UpdateConfig, plain_text,
 };
 
 use crate::Exit;
@@ -28,6 +28,9 @@ pub(crate) struct UpdateArgs {
 pub(crate) async fn run(args: &UpdateArgs) -> Exit {
     let current = env!("CARGO_PKG_VERSION");
     println!("dbento {current}");
+    // Before anything that waits, so an update another copy installs meanwhile is told apart.
+    let kind = local_kind();
+    let stamp = InstallStamp::of(&kind);
     let checked = match update::build_config(Product::Cli) {
         Ok(cfg) => update::check(&cfg).await.map(|a| (cfg, a)),
         Err(e) => Err(e),
@@ -51,13 +54,13 @@ pub(crate) async fn run(args: &UpdateArgs) -> Exit {
         return Exit::Refused;
     }
     print_notes(&available).await;
-    match local_kind() {
+    match kind {
         InstallKind::NotOwned(reason) => {
             println!("This dbento is not updated in place: {reason}.");
             println!("Download page: {}", cfg.download_page());
             Exit::Ok
         }
-        kind => install(&cfg, &available, &kind, args.yes).await,
+        kind => install(&cfg, &available, (&kind, &stamp), args.yes).await,
     }
 }
 
@@ -112,7 +115,12 @@ async fn print_notes(available: &Available) {
 }
 
 // Downloads beside the binary and swaps it in, after the user agrees (or `--yes`).
-async fn install(cfg: &UpdateConfig, available: &Available, kind: &InstallKind, yes: bool) -> Exit {
+async fn install(
+    cfg: &UpdateConfig,
+    available: &Available,
+    (kind, stamp): (&InstallKind, &InstallStamp),
+    yes: bool,
+) -> Exit {
     let version = available.version();
     if !kind.accepts(available.format()) {
         eprintln!("error: the release does not ship a standalone dbento for this install");
@@ -130,15 +138,8 @@ async fn install(cfg: &UpdateConfig, available: &Available, kind: &InstallKind, 
         println!("Nothing changed.");
         return Exit::Ok;
     }
-    let result = match update::staging_dir(kind) {
-        Ok(dir) => match update::download(available, &dir, |_, _| {}).await {
-            Ok(staged) => update::install(kind, staged).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        },
-        Err(e) => Err(e.to_string()),
-    };
-    match result {
-        Ok(_) => {
+    match replace(available, kind, stamp).await {
+        Ok(()) => {
             println!("Installed dbento {version}.");
             Exit::Ok
         }
@@ -148,6 +149,22 @@ async fn install(cfg: &UpdateConfig, available: &Available, kind: &InstallKind, 
             Exit::Failed
         }
     }
+}
+
+// Downloads the release and puts it in place; the error is a message for the user.
+async fn replace(
+    available: &Available,
+    kind: &InstallKind,
+    stamp: &InstallStamp,
+) -> Result<(), String> {
+    let dir = update::staging_dir(kind).map_err(|e| e.to_string())?;
+    update::check_replaceable(kind, stamp).map_err(|e| e.to_string())?;
+    let staged = update::download(available, &dir, |_, _| {})
+        .await
+        .map_err(|e| e.to_string())?;
+    update::install(kind, staged, stamp)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 // The install this binary runs from; a debug build is always a source build, so a test binary
@@ -204,5 +221,41 @@ mod link_tests {
             kind_at(&plain, Os::Macos, true, None),
             InstallKind::Standalone(plain.canonicalize().unwrap())
         );
+    }
+}
+
+#[cfg(test)]
+mod changed_tests {
+    use super::*;
+
+    // Nothing listens at the download's address, so an attempt to fetch it would say so.
+    #[tokio::test]
+    async fn a_binary_another_copy_updated_is_refused_before_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("dbento");
+        std::fs::write(&exe, b"old").unwrap();
+        let kind = InstallKind::Standalone(exe.clone());
+        let stamp = InstallStamp::of(&kind);
+        std::fs::write(&exe, b"newer still").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", listener.local_addr().unwrap());
+        drop(listener);
+        let entry = serde_json::json!({
+            "url": url, "format": "binary", "size": 1, "sha256": "0".repeat(64),
+        });
+        let id = update::target_id(Product::Cli).unwrap();
+        let manifest = serde_json::json!({"version": "99.0.0", "targets": {id: entry}});
+        let page = Some("https://example.com/download");
+        let cfg =
+            update::build_config_with(Product::Cli, Some(&url), page, "unused", "0.0.1").unwrap();
+        let available = update::evaluate(manifest.to_string().as_bytes(), &cfg)
+            .unwrap()
+            .unwrap();
+        let refused = replace(&available, &kind, &stamp).await.unwrap_err();
+        assert!(
+            refused.ends_with("changed while the update waited"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"newer still");
     }
 }

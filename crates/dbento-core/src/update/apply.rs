@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::bundle::{check_bundle, failed, unpack_bundle};
 use super::staged::sweep_staged;
-use super::{INSTALLER_RESTARTS, InstallError, InstallKind, Reason, Relaunch, Staged};
+use super::{
+    INSTALLER_RESTARTS, InstallError, InstallKind, InstallStamp, Reason, Relaunch, Staged,
+};
 
 /// Where an update for `kind` is staged: the target's own directory, so the swap is one
 /// rename, or the system temp directory for the NSIS installer. A kind left alone is
@@ -23,15 +25,28 @@ pub fn staging_dir(kind: &InstallKind) -> Result<PathBuf, InstallError> {
     }
 }
 
-/// Installs the verified `staged` release for `kind` and says how the new program starts.
+/// Installs the verified `staged` release for `kind` and says how the new program starts. An
+/// install that is no longer the one `stamp` was taken of is [`InstallError::Replaced`].
 /// On an error the staged file is removed and the install target is unchanged, unless it was
 /// moved aside and could not be put back; the error then names where it is.
-pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallError> {
+pub fn install(
+    kind: &InstallKind,
+    staged: Staged,
+    stamp: &InstallStamp,
+) -> Result<Relaunch, InstallError> {
     let mut staged = staged;
     // Windows locks are mandatory, so the hold goes before anything reads or moves the file.
     // An app archive is only read, on Unix, and stays locked until it is removed.
     if !matches!(kind, InstallKind::MacApp(_)) {
         drop(staged.hold.take());
+    }
+    // Unpacking is slow, so it comes before the check, which belongs right before the swap.
+    if let InstallKind::MacApp(bundle) = kind {
+        staged = unpack_app(bundle, staged)?;
+    }
+    if let Err(e) = stamp.check(kind) {
+        staged.discard();
+        return Err(e);
     }
     match kind {
         InstallKind::Standalone(target) => {
@@ -43,7 +58,7 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
             Ok(Relaunch::Restart(target.clone()))
         }
         InstallKind::MacApp(bundle) => {
-            if let Some(app) = unpack_app(bundle, staged)?.unpacked {
+            if let Some(app) = staged.unpacked {
                 app.install(bundle)?;
             }
             Ok(Relaunch::Restart(bundle.clone()))
@@ -56,10 +71,12 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
     }
 }
 
-/// Whether the install `kind` can be replaced at all, so a hopeless download is not started:
-/// for a `.app`, the user can write to it and to the folder it is in, or
-/// [`InstallError::NotWritable`] names the one that refuses. Every other kind passes.
-pub fn check_replaceable(kind: &InstallKind) -> Result<(), InstallError> {
+/// Whether the install `kind` can be replaced at all, so a hopeless download is not started.
+/// One that is no longer what `stamp` was taken of is [`InstallError::Replaced`]. For a `.app`
+/// the user can also write to it and to the folder it is in, or [`InstallError::NotWritable`]
+/// names the one that refuses.
+pub fn check_replaceable(kind: &InstallKind, stamp: &InstallStamp) -> Result<(), InstallError> {
+    stamp.check(kind)?;
     match kind {
         InstallKind::MacApp(bundle) => check_bundle(bundle),
         InstallKind::Standalone(_)
