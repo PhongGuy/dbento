@@ -11,6 +11,7 @@ use tempfile::TempDir;
 
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
+use super::rules::private_folder;
 use super::shape::{Spot, folders_of, is_empty_id, on_disk, paths, pathspec_file, spot, under};
 use super::way::{Spots, flags, refusal};
 use super::{GitError, GitOptions, SyncError, run};
@@ -422,7 +423,7 @@ fn written(
     paths: Vec<&[u8]>,
     opts: &GitOptions,
 ) -> Result<TempDir, SyncError> {
-    let files = tempfile::tempdir()?;
+    let files = private_folder()?;
     // An empty list would mean every path.
     if paths.is_empty() {
         return Ok(files);

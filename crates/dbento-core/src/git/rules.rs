@@ -158,7 +158,7 @@ impl OldRules {
     }
 }
 
-/// A new folder for rules and the names of files, which nobody but the user may read.
+/// A new folder for rules or files of the workspace, which nobody but the user may read.
 pub(super) fn private_folder() -> io::Result<tempfile::TempDir> {
     let mut folder = tempfile::Builder::new();
     #[cfg(unix)]

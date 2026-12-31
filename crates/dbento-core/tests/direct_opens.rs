@@ -92,8 +92,8 @@ const ALLOWED: [(&str, usize, &str); 49] = [
     ),
     (
         "dbento-core/src/git/left_out.rs",
-        5,
-        "the exclude file in the git dir, a .gitignore, and a new file in a new folder",
+        6,
+        "the exclude file in the git dir, the user's global one, a .gitignore, and a new file in a new folder",
     ),
     ("dbento-core/src/git/lock.rs", 1, LOCK),
     (

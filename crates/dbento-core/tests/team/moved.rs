@@ -20,6 +20,9 @@ const MINE: &str = "edited in private\n";
 
 /// Puts `text` into the rules `at` of `w`.
 fn rule(sb: &Sandbox, w: &Path, at: &str, text: &str) {
+    if at.starts_with("home/") {
+        return write(sb.path(), at, text);
+    }
     if at != GLOBAL {
         return write(w, at, text);
     }
@@ -464,13 +467,88 @@ fn a_rule_about_the_new_folder_asks_though_the_old_rule_covers_it_up() {
             asks_about_local(&sb, &w, &format!("{at}: {folder}"));
         }
     }
-    // One about both folders is no news.
+    // Whether one about both folders is news cannot be told.
     let sb = Sandbox::new();
     let w = called(&sb, "queries/*/*\n*.local.sql\n", "pg");
     force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
-    rename_from(&sb, &w, "pg", "scratch");
-    synced(&sb, &w);
-    assert_eq!(team_has(&sb, "scratch"), ["a.local.sql"]);
+    asks_about_local(&sb, &w, "both folders");
+}
+
+/// Shares `a.local.sql` past the rules `shared`, puts `text` into the rules `at` and renames.
+#[track_caller]
+fn asks_below(shared: &str, at: &str, text: &str) {
+    let sb = Sandbox::new();
+    let w = called(&sb, shared, "pg");
+    force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+    rule(&sb, &w, at, text);
+    asks_about_local(&sb, &w, &format!("{shared:?}, {at}: {text:?}"));
+}
+
+#[test]
+fn any_other_rule_that_the_common_one_covers_up_asks() {
+    let common = "*.local.sql\n";
+    for other in [
+        "queries/scratch/a*\n",
+        "queries/scratch/*.local.sql\n",
+        "a.*\n",
+    ] {
+        let both = format!("{other}{common}");
+        asks_below(&both, RULES, &both);
+        asks_below(common, RULES, &both);
+        for at in [EXCLUDE, GLOBAL, "home/.config/git/ignore"] {
+            asks_below(common, at, other);
+        }
+        // One who has been a reader.
+        asks_below(common, EXCLUDE, &format!("{other}{SIDE}"));
+    }
+    // The common one is on this machine alone, too.
+    for at in [EXCLUDE, GLOBAL, "home/.config/git/ignore"] {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        rule(&sb, &w, at, &format!("queries/scratch/a*\n{common}"));
+        force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+        asks_about_local(&sb, &w, at);
+    }
+}
+
+#[test]
+fn a_line_that_lets_files_through_frees_none_that_another_rule_hides() {
+    let between = "queries/scratch/a*\n!*.sql\n*.local.sql\n";
+    asks_below(between, RULES, between);
+    // The team lets in what the user keeps here.
+    for lets in ["!*.sql\n*.local.sql\n", "!queries/*/\n*.local.sql\n"] {
+        for at in [EXCLUDE, GLOBAL] {
+            asks_below(lets, at, "queries/scratch/\nqueries/scratch/a*\n");
+        }
+    }
+    let sb = Sandbox::new();
+    let w = shared(&sb, &format!("{SIDE}!queries/*/\n*-wal\n"));
+    write(&w, EXCLUDE, "queries/scratch-wal/\n");
+    rename_from(&sb, &w, "pg", "scratch-wal");
+    write(&w, "queries/scratch-wal/a.sql", MINE);
+    asks(&sb, &w, &sb.options(), &[OLD]);
+    assert!(!sb.stored(&bare(&sb), MINE), "it was sent");
+}
+
+#[test]
+fn a_file_goes_along_past_lines_that_do_not_hide_it() {
+    for at in [RULES, EXCLUDE, GLOBAL, "home/.config/git/ignore"] {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        let first = if at == RULES { SIDE } else { "" };
+        rule(
+            &sb,
+            &w,
+            at,
+            &format!("{first}queries/scratch/b*\n!*.sql\n*.local.sql\n!x\n"),
+        );
+        synced(&sb, &w);
+        force(&sb, &w, "queries/pg/a.local.sql", "the team's\n");
+        rename_from(&sb, &w, "pg", "scratch");
+        synced(&sb, &w);
+        assert_eq!(team_has(&sb, "scratch"), ["a.local.sql"], "{at}");
+        assert_eq!(team_has(&sb, "pg"), [""; 0], "{at}");
+    }
 }
 
 /// Renames `pg` to `scratch-wal`, which a rule hides in the file `mine` beside the workspace, once
