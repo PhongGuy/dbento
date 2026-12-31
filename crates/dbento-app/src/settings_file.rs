@@ -4,11 +4,12 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
 use crate::file_lock::WriteLock;
-use crate::persist::{LOCK_WAIT, read_bytes, save_json};
+use crate::persist::{read_bytes, save_json};
 use crate::settings::Settings;
 
 type Fields = Map<String, Value>;
@@ -42,11 +43,12 @@ pub(crate) struct FromDisk {
 }
 
 impl SettingsFile {
-    /// The file at `path`, from which `memory` was loaded.
-    pub(crate) fn new(path: PathBuf, memory: Settings) -> SettingsFile {
+    /// The file at `path`, from which `memory` was loaded. A save waits up to `wait` for another
+    /// process that writes the file.
+    pub(crate) fn new(path: PathBuf, memory: Settings, wait: Duration) -> SettingsFile {
         SettingsFile {
             path,
-            other_writers: WriteLock::new(LOCK_WAIT),
+            other_writers: WriteLock::new(wait),
             unsaved: Mutex::new(Unsaved {
                 patch: Fields::new(),
                 memory,
@@ -87,7 +89,8 @@ impl SettingsFile {
     }
 
     /// Saves the waiting changes onto the file as it is now and gives back what it then holds;
-    /// None when nothing had to be written. A missing file gets all of this window's settings.
+    /// None when there is nothing to show. Changes that come to nothing are not written, and a
+    /// missing file gets all of this window's settings.
     /// After an error the file is as it was, and the changes wait for the next save.
     pub(crate) fn save(&self) -> io::Result<Option<FromDisk>> {
         let mut stamp = lock(&self.disk);
@@ -124,7 +127,9 @@ impl SettingsFile {
         // From before the read until after the save, so no other window saves in between.
         let _held = self.other_writers.hold(&self.path);
         let mut file = match read_bytes(&self.path)? {
-            Some(_) if patch.is_empty() => return Ok(None),
+            Some(bytes) if patch.is_empty() => {
+                return Ok(parse(&bytes).ok().map(|(_, settings)| settings.clamped()));
+            }
             Some(bytes) => parse(&bytes)?.0,
             None => fields(memory),
         };
@@ -213,7 +218,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         save_json(&path, &sized(13)).unwrap();
-        let file = SettingsFile::new(path, sized(13));
+        let file = SettingsFile::new(path, sized(13), Duration::from_secs(30));
         let (first, second) = (file.reread().unwrap(), file.reread().unwrap());
         assert!(first.stamp < second.stamp);
         assert!(file.is_current(&first));

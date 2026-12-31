@@ -950,7 +950,7 @@ impl Shell {
         let appearance = settings.read(cx).get().appearance;
         theme::apply(appearance, window.appearance(), window, cx);
         let settings_events = [
-            settings_store::reread_in_front(window, cx),
+            settings_store::follow_front(window, cx),
             cx.observe_in(&settings, window, |this, store, window, cx| {
                 let appearance = store.read(cx).get().appearance;
                 if this.appearance != appearance {
@@ -993,7 +993,8 @@ impl Shell {
                     cx,
                     ui::Notice {
                         text: format!(
-                            "settings.json could not be saved ({error}); changes last until quit"
+                            "settings.json could not be saved ({error}). The changes are not saved \
+                             yet; Dbento tries again with the next change."
                         ),
                         kind: ui::NoticeKind::Warning,
                     },

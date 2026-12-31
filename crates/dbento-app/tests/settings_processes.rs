@@ -19,15 +19,15 @@ fn change_often(cx: &mut TestAppContext, name: &str, change: impl Fn(&mut Settin
     };
     support::init(cx);
     let path = AppPaths::in_dir(&dir).settings;
-    let store = cx.update(|cx| settings_store::install(Some(path), Appearance::System, cx));
+    let wait = Duration::from_secs(60);
+    let store =
+        cx.update(|cx| settings_store::install_with_wait(Some(path), Appearance::System, wait, cx));
     std::fs::write(dir.join(format!("up-{name}")), "").unwrap();
     wait_for("the start", || dir.join("go").exists());
     for n in 1..=CHANGES {
         store.update(cx, |s, cx| s.change(cx, |s| change(s, n)));
         cx.executor().advance_clock(SAVE_DELAY);
         cx.run_until_parked();
-        // Room for the other child, which gives up on a lock it never gets.
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

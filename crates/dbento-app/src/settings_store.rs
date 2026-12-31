@@ -1,6 +1,6 @@
 //! The one settings entity: every change applies live and is saved to `settings.json`
-//! shortly after. Another window's changes to the file are shown after a save and whenever
-//! this window comes to the front.
+//! shortly after, or at once when its window is left. Another window's changes to the file are
+//! shown after a save and whenever this window comes to the front.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
 };
 
+use crate::persist::LOCK_WAIT;
 use crate::quit_save::{Job, report};
 use crate::settings::{self, Settings};
 use crate::settings_file::{FromDisk, SettingsFile};
@@ -17,6 +18,10 @@ use crate::theme::Appearance;
 
 /// How long a change waits before it is written, so a burst of edits costs one write.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+// How long after coming to the front the file is read again: the window left just then may
+// still be saving at the first look.
+const SECOND_LOOK: Duration = Duration::from_millis(300);
 
 /// What the store reports to the shell.
 #[derive(Debug, Clone)]
@@ -33,7 +38,10 @@ pub struct SettingsStore {
     not_saved: Option<&'static str>,
     // The stamp of the last look at the file that this window shows.
     shown: u64,
+    // The last change shown came from another window.
+    from_elsewhere: bool,
     pending: Option<Task<()>>,
+    second_look: Option<Task<()>>,
     failure_reported: bool,
     startup_warning: Option<String>,
 }
@@ -68,6 +76,7 @@ impl SettingsStore {
     }
 
     fn save_later(&mut self, cx: &mut Context<Self>) {
+        self.from_elsewhere = false;
         if self.file.is_some() {
             let timer = cx.background_executor().timer(SAVE_DELAY);
             // Replacing the task cancels the previous countdown, so a burst costs one write.
@@ -128,8 +137,24 @@ impl SettingsStore {
         self.shown = read.stamp;
         if self.settings != read.settings {
             self.settings = read.settings;
+            self.from_elsewhere = true;
             cx.notify();
         }
+    }
+
+    /// Whether the settings last changed because another window saved them, not by a change here.
+    pub fn changed_elsewhere(&self) -> bool {
+        self.from_elsewhere
+    }
+
+    // Reads the file now and once more a moment later.
+    fn came_to_front(&mut self, cx: &mut Context<Self>) {
+        self.reread(cx);
+        let timer = cx.background_executor().timer(SECOND_LOOK);
+        self.second_look = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |s, cx| s.reread(cx));
+        }));
     }
 
     /// Some("not saved: no config folder") without a path; Some("not saved: settings.json
@@ -162,6 +187,16 @@ impl Global for Installed {}
 /// `cx.on_app_quit` stopping live proxies; `quit_save` saves what waits then. A second call
 /// returns the installed store unchanged.
 pub fn install(path: Option<PathBuf>, seed: Appearance, cx: &mut App) -> Entity<SettingsStore> {
+    install_with_wait(path, seed, LOCK_WAIT, cx)
+}
+
+/// As `install`, with saves that wait up to `wait` for another process that writes the file.
+pub fn install_with_wait(
+    path: Option<PathBuf>,
+    seed: Appearance,
+    wait: Duration,
+    cx: &mut App,
+) -> Entity<SettingsStore> {
     if let Some(store) = store(cx) {
         return store;
     }
@@ -183,13 +218,15 @@ pub fn install(path: Option<PathBuf>, seed: Appearance, cx: &mut App) -> Entity<
     };
     let file = path
         .filter(|_| not_saved.is_none())
-        .map(|path| Arc::new(SettingsFile::new(path, settings.clone())));
+        .map(|path| Arc::new(SettingsFile::new(path, settings.clone(), wait)));
     let store = cx.new(|_| SettingsStore {
         settings,
         file,
         not_saved,
         shown: 0,
+        from_elsewhere: false,
         pending: None,
+        second_look: None,
         failure_reported: false,
         startup_warning,
     });
@@ -221,11 +258,16 @@ pub fn store(cx: &App) -> Option<Entity<SettingsStore>> {
     cx.try_global::<Installed>().map(|i| i.store.clone())
 }
 
-/// Has the installed store reread the file whenever `window` comes to the front.
-pub fn reread_in_front<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
+/// Has the installed store reread the file whenever `window` comes to the front, and save a
+/// waiting change at once when it is left, so the window switched to can read it.
+pub fn follow_front<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
     cx.observe_window_activation(window, |_, window, cx| {
-        if let Some(store) = store(cx).filter(|_| window.is_window_active()) {
-            store.update(cx, |s, cx| s.reread(cx));
+        let front = window.is_window_active();
+        if let Some(store) = store(cx) {
+            store.update(cx, |s, cx| match front {
+                true => s.came_to_front(cx),
+                false => s.flush(cx),
+            });
         }
     })
 }

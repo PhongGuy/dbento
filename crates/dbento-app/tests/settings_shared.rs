@@ -74,9 +74,17 @@ fn failures(cx: &mut TestAppContext, store: &Entity<SettingsStore>) -> Rc<RefCel
     seen
 }
 
-fn reactivate(cx: &mut TestAppContext, win: AnyWindowHandle) {
+fn leave(cx: &mut TestAppContext, win: AnyWindowHandle) {
     VisualTestContext::from_window(win, cx).deactivate_window();
     cx.run_until_parked();
+}
+
+fn reactivate(cx: &mut TestAppContext, win: AnyWindowHandle) {
+    leave(cx, win);
+    activate(cx, win);
+}
+
+fn activate(cx: &mut TestAppContext, win: AnyWindowHandle) {
     cx.update_window(win, |_, w, _| w.activate_window())
         .unwrap();
     cx.run_until_parked();
@@ -211,6 +219,55 @@ fn a_change_of_nothing_writes_only_a_missing_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn choosing_the_value_already_shown_shows_what_the_file_has(cx: &mut TestAppContext) {
+    let o = one(cx, Some("{}"));
+    let told = failures(cx, &o.store);
+    let theirs = r#"{"density":"compact"}"#;
+    o.elsewhere(theirs);
+    o.change(cx, |s| s.density = Density::Default);
+    wait_save(cx);
+    assert_eq!(o.get(cx).density, Density::Compact);
+    assert_eq!(std::fs::read_to_string(o.path()).unwrap(), theirs);
+    // A broken file gives nothing to show, and nothing was lost to tell of.
+    o.elsewhere("{");
+    o.change(cx, |s| s.density = Density::Compact);
+    wait_save(cx);
+    assert_eq!(o.get(cx).density, Density::Compact);
+    assert_eq!(std::fs::read_to_string(o.path()).unwrap(), "{");
+    assert!(told.borrow().is_empty(), "{told:?}");
+}
+
+#[gpui_kit::test]
+fn a_window_that_is_left_saves_its_change_at_once(cx: &mut TestAppContext) {
+    support::init(cx);
+    let files = tempfile::tempdir().unwrap();
+    let path = AppPaths::in_dir(files.path()).settings;
+    std::fs::write(&path, "{}").unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
+    activate(cx, win);
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 15));
+    cx.run_until_parked();
+    assert_eq!(on_disk(&path), json!({}), "the delay has not passed");
+    leave(cx, win);
+    assert_eq!(on_disk(&path), json!({"ui_font": {"size": 15}}));
+}
+
+#[gpui_kit::test]
+fn a_window_in_front_looks_again_for_a_save_the_other_one_just_began(cx: &mut TestAppContext) {
+    support::init(cx);
+    let files = tempfile::tempdir().unwrap();
+    let path = AppPaths::in_dir(files.path()).settings;
+    std::fs::write(&path, "{}").unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
+    reactivate(cx, win);
+    std::fs::write(&path, r#"{"ui_font":{"size":15}}"#).unwrap();
+    wait_save(cx);
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    assert_eq!(store.read_with(cx, |s, _| s.get().ui_font.size), 15);
+}
+
+#[gpui_kit::test]
 fn a_window_shows_anothers_change_after_its_own_save(cx: &mut TestAppContext) {
     let o = one(cx, Some("{}"));
     o.elsewhere(r#"{"ui_font":{"size":40},"future":1}"#);
@@ -266,9 +323,11 @@ fn coming_to_the_front_never_undoes_an_unsaved_change(cx: &mut TestAppContext) {
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    // Changed while another window has the front, since leaving this one would save it.
+    leave(cx, win);
     std::fs::write(&path, r#"{"ui_font":{"size":16},"density":"compact"}"#).unwrap();
     store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 14));
-    reactivate(cx, win);
+    activate(cx, win);
     let shown = |cx: &mut TestAppContext| {
         store.read_with(cx, |s, _| (s.get().ui_font.size, s.get().density))
     };
