@@ -48,6 +48,7 @@ async fn a_seeded_report_is_shown_and_the_switch_takes_it_away() {
     let place = Place::new("crates/dbento-app/src/export.rs", 212, 18);
     let report = Report::new(ThreadKind::Main, place).with_stack(stack);
     write(&state.path().join("crashes"), "a", &report).unwrap();
+    let expected = report.text();
 
     let pilot = Pilot::start().await;
     let mut args = launch_args("headless", ws.path());
@@ -63,8 +64,9 @@ async fn a_seeded_report_is_shown_and_the_switch_takes_it_away() {
 
     click(&pilot, "crash-report").await;
     let tree = until(&pilot, "the dialog", |t| shown(t, "crash-dialog-text")).await;
-    let text = name(&tree, "crash-dialog-text").unwrap_or_default();
-    assert!(text.starts_with("Dbento "), "{text}");
+    let node = find_node(&tree, "crash-dialog-text").unwrap();
+    let text = node["name"].as_str();
+    assert_eq!(text, Some(expected.as_str()), "{node}");
     assert!(shown(&tree, "crash-dialog-cut"), "{tree}");
     shot(&pilot, "crash-dialog.png").await;
     pilot.ok("key", json!({ "keys": "escape" })).await;
