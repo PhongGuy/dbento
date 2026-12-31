@@ -207,7 +207,8 @@ impl SecretStore for MemoryStore {
 
 /// Wraps a store so a call that never returns becomes `Unavailable` instead of a hang.
 ///
-/// The first timeout marks the store stuck; later calls fail at once without spawning a thread.
+/// The first timeout marks the store stuck; later calls fail at once without spawning a thread,
+/// until a late answer shows that it works again.
 pub struct TimedStore<S> {
     inner: Arc<S>,
     timeout: Duration,
@@ -238,11 +239,12 @@ impl<S: SecretStore + 'static> TimedStore<S> {
 }
 
 /// Runs `call` on its own thread so a blocked keychain cannot block the caller. The first
-/// timeout sets `stuck`, after which calls fail at once without spawning a thread.
+/// timeout sets `stuck`, after which calls fail at once without spawning a thread; a call that
+/// answers after all, as one does once the user unlocks the keychain, clears it.
 pub(crate) fn timed_call<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
     inner: &Arc<S>,
     timeout: Duration,
-    stuck: &AtomicBool,
+    stuck: &Arc<AtomicBool>,
     call: impl FnOnce(&S) -> Result<T, SecretError> + Send + 'static,
 ) -> Result<T, SecretError> {
     let timed_out = || SecretError::Unavailable {
@@ -251,19 +253,29 @@ pub(crate) fn timed_call<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
             crate::workspace::format_duration(timeout)
         ),
     };
-    if stuck.load(Ordering::Relaxed) {
+    if stuck.load(Ordering::SeqCst) {
         return Err(timed_out());
     }
     let (tx, rx) = mpsc::channel();
     let inner = Arc::clone(inner);
+    let answered = Arc::clone(stuck);
     std::thread::spawn(move || {
         let _ = tx.send(call(&inner));
+        answered.store(false, Ordering::SeqCst);
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            stuck.store(true, Ordering::Relaxed);
-            Err(timed_out())
+            stuck.store(true, Ordering::SeqCst);
+            // The worker clears the mark after it sends, so an answer that came just before the
+            // mark was set is here now, and any later one clears it.
+            match rx.try_recv() {
+                Ok(result) => {
+                    stuck.store(false, Ordering::SeqCst);
+                    result
+                }
+                Err(_) => Err(timed_out()),
+            }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(SecretError::Failed {
             message: "the keychain worker stopped".to_owned(),

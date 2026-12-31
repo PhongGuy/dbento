@@ -279,3 +279,51 @@ async fn a_rename_made_while_the_workspace_was_closed_moves_on_return() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_behind_a_locked_keychain_waits_for_try_again() {
+    for theme in ["dark", "light"] {
+        let ws = tempfile::tempdir().unwrap();
+        let locked = tempfile::NamedTempFile::new().unwrap();
+        let conn = |n: &str| {
+            format!(
+                "dbento = 1\n\n[connections.{n}]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n"
+            )
+        };
+        std::fs::write(ws.path().join("dbento.toml"), conn("staging")).unwrap();
+        let pilot = Pilot::start().await;
+        let mut args = launch_args("headless", ws.path());
+        args["env"] = json!({
+            "DBENTO_PILOT_THEME": theme,
+            "DBENTO_PILOT_KEYCHAIN_LOCK": locked.path(),
+        });
+        pilot.ok("launch", args).await;
+        until(&pilot, "the row", |t| {
+            find_node(t, "connection-staging").is_some()
+        })
+        .await;
+
+        std::fs::write(ws.path().join("dbento.toml"), conn("prod")).unwrap();
+        let tree = until(&pilot, "the question", |t| {
+            find_node(t, "rename-waits-retry").is_some()
+        })
+        .await;
+        let detail = name(&tree, "confirm-detail").unwrap_or_default();
+        assert!(
+            detail.starts_with("staging was renamed to prod in dbento.toml, but the keychain"),
+            "{detail}"
+        );
+        shot(&pilot, &format!("rename-waits-{theme}.png")).await;
+        locked.close().unwrap();
+        click(&pilot, "rename-waits-retry").await;
+        until(&pilot, "the question to close", |t| {
+            find_node(t, "rename-waits-retry").is_none()
+        })
+        .await;
+        pilot.ok("wait", json!({ "ms": 300 })).await;
+        let tree = pilot.ok("tree", json!({})).await;
+        assert!(find_node(&tree, "confirm-detail").is_none(), "{tree}");
+        assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+        pilot.assert_bus_untouched();
+    }
+}

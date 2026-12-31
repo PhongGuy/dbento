@@ -169,7 +169,7 @@ impl TokenStore for MemoryTokenStore {
 }
 
 /// Bounds each call of `inner` to `limit`. The first timeout marks the store stuck, and later
-/// calls fail at once without a thread.
+/// calls fail at once without a thread, until a late answer shows that it works again.
 #[non_exhaustive]
 pub struct TimedTokenStore {
     inner: Arc<dyn TokenStore>,

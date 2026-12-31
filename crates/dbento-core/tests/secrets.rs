@@ -286,6 +286,51 @@ fn a_hanging_store_times_out_then_fails_fast() {
     );
 }
 
+/// Answers a read only once told to, as a keychain waiting for its unlock prompt does.
+struct Prompting {
+    unlocked: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl SecretStore for Prompting {
+    fn get(&self, _: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        let _ = self.unlocked.lock().unwrap().recv();
+        Ok(Some(Secret::new("pw")))
+    }
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), SecretError> {
+        Ok(())
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_store_that_answers_late_works_again() {
+    let (unlock, unlocked) = std::sync::mpsc::channel();
+    let store = TimedStore::with_timeout(
+        Prompting {
+            unlocked: std::sync::Mutex::new(unlocked),
+        },
+        Duration::from_millis(100),
+    );
+    let key = SecretKey::legacy_password("/w", "c");
+    assert!(matches!(
+        store.get(&key),
+        Err(SecretError::Unavailable { .. })
+    ));
+    assert!(
+        store.set(&key, &Secret::new("x")).is_err(),
+        "the prompt is still open"
+    );
+    unlock.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.set(&key, &Secret::new("x")).is_err() {
+        assert!(Instant::now() < deadline, "the store stayed stuck");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    unlock.send(()).unwrap();
+    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "pw");
+}
+
 #[test]
 fn a_panicking_store_is_a_failure_not_a_timeout() {
     let store = TimedStore::with_timeout(Broken::Panicking, Duration::from_secs(5));
