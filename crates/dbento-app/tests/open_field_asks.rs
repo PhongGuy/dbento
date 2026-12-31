@@ -4,17 +4,18 @@ use crate::open_editors::{
     DROPPED, T_SQL, clicked, field, inspected, inspector_form, staged, type_in_field,
     type_in_inspector,
 };
-use crate::panel_ways::{commit_over_a_load, linger, said};
+use crate::panel_ways::{commit_over_a_load, commit_staged_over, linger, said};
 use crate::support::{
     Opened, click_id, exec, label_of, launched, present, value_of, wait_idle, wait_prompt,
     wait_real, wait_unlocked,
 };
 use dbento_app::record_form::RecordForm;
 use dbento_app::results_pane::{ResultView, ResultsPane};
+use dbento_app::runner::Event;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
 use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence, ROWS_BEFORE_COMMIT};
-use dbento_core::{CellRef, RelationKind, RelationRef, Sort};
+use dbento_core::{CellRef, EditValue, RelationKind, RelationRef, Sort};
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, TestAppContext, Window};
@@ -813,6 +814,12 @@ fn a_reload_after_a_column_change_waits_for_an_open_field(cx: &mut TestAppContex
 fn a_field_opened_during_the_reload_is_asked_about(cx: &mut TestAppContext) {
     for keep in [true, false] {
         let (o, lock) = reloading(cx);
+        // So that the notice below can only come from Keep.
+        o.model(cx).update(cx, |m, _| {
+            let (run_id, note) = (m.run_id(), "another notice".to_owned());
+            m.apply(Event::Unasked { run_id, note });
+        });
+        assert_eq!(said(cx, &o).as_deref(), Some("another notice"));
         type_in_inspector(cx, &o);
         drop(lock);
         wait_real(cx, "the question", |cx| question(cx, &o).is_some());
@@ -889,16 +896,16 @@ fn a_table_kept_out_after_a_commit_leaves_the_field(cx: &mut TestAppContext) {
         assert_eq!((inspected(cx, &o), run_id(cx, &o)), (zz(), run), "{what}");
         assert_eq!(said(cx, &o).as_deref(), Some(ROWS_BEFORE_COMMIT), "{what}");
         assert_eq!(value_of(&o.fx, "t", "name", 2), "q", "{what}");
-        // The corrected text goes to the row it was typed on.
+        // The commit may have moved the keys, so only rows loaded since take a save.
         correct(cx, &o, "\\x0a");
         stage_all(cx, &o);
-        let m = o.model(cx);
-        assert!(m.update(cx, |m, cx| m.save(cx)), "{what}: saves");
-        wait_prompt(cx, &m);
-        m.update(cx, |m, cx| m.commit(cx));
-        wait_run(cx, &o, run);
+        refuses_the_save(cx, &o, &what);
+        assert_eq!(value_of(&o.fx, "t", "hex(pic)", 1), "01", "{what}");
+        run_discarding(cx, &o);
+        save_bytes(cx, &o);
         assert_eq!(value_of(&o.fx, "t", "hex(pic)", 1), "0A", "{what}");
         assert_eq!(value_of(&o.fx, "t", "name", 2), "q", "{what}");
+        let m = o.model(cx);
         let name = m.read_with(cx, |m, _| match m.results()[0].store.cell(1, 1) {
             Some(CellRef::Text(name)) => Some(name.to_owned()),
             _ => None,
@@ -920,4 +927,104 @@ fn a_table_that_does_not_open_after_a_commit_shows_the_committed_value(cx: &mut 
         _ => None,
     });
     assert_eq!(name.as_deref(), Some("q"));
+}
+
+fn refuses_the_save(cx: &mut TestAppContext, o: &Opened, what: &str) {
+    assert_eq!(staged(cx, o), 1, "{what}");
+    let m = o.model(cx);
+    assert!(!m.update(cx, |m, cx| m.save(cx)), "{what}: refused");
+    cx.run_until_parked();
+    assert_eq!(said(cx, o).as_deref(), Some(ROWS_BEFORE_COMMIT), "{what}");
+    assert_eq!(staged(cx, o), 1, "{what}: still staged");
+}
+// Runs the table again, dropping the one staged edit.
+fn run_discarding(cx: &mut TestAppContext, o: &Opened) {
+    let run = run_id(cx, o);
+    click_id(cx, o.win, "run-all");
+    let title = "Discard 1 pending change?";
+    asks(cx, o, title, "Not saved to the database yet.", "run");
+    click_id(cx, o.win, "discard-edits");
+    wait_run(cx, o, run);
+}
+// Saves new bytes in the first row's `pic`, up to the run that follows the commit.
+fn save_bytes(cx: &mut TestAppContext, o: &Opened) {
+    let (m, run) = (o.model(cx), run_id(cx, o));
+    let bytes = EditValue::Bytes(vec![0x0a]);
+    let at = GridRow::Loaded(0);
+    assert!(
+        m.update(cx, |m, cx| m.set_value(at, 2, bytes, cx)),
+        "stages"
+    );
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_run(cx, o, run);
+}
+// `setup`'s table `t` in a window that takes keys, with a second table to load over it.
+fn over_u(cx: &mut TestAppContext, setup: &str, sql: &str) -> Opened {
+    let setup = format!("{setup} CREATE TABLE u(id INTEGER PRIMARY KEY);");
+    let o = launched(cx, &setup, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, sql);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_inspector(cx, &o);
+    o
+}
+fn keep_u_out(cx: &mut TestAppContext, o: &Opened) {
+    wait_real(cx, "the question", |cx| question(cx, o).is_some());
+    linger(cx);
+    asks(cx, o, FIELD, &drops("Showing u"), "after the commit");
+    click_id(cx, o.win, "discard-keep");
+    linger(cx);
+    assert_eq!(inspected(cx, o), zz(), "Keep");
+}
+
+// The second row takes over the first one's key, and their values are alike, so nothing in the
+// database would refuse the first row's text on it.
+#[gpui_kit::test]
+fn text_kept_over_moved_keys_is_not_saved_to_another_row(cx: &mut TestAppContext) {
+    const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB); \
+                         INSERT INTO t VALUES (1, 'first', x'01'), (2, 'second', x'01');";
+    let o = over_u(cx, SETUP, T_SQL);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.stage_cell(0, 0, "3", cx) && m.stage_cell(1, 0, "1", cx));
+    });
+    commit_staged_over(cx, &o, "u", true);
+    keep_u_out(cx, &o);
+    let name = |id| value_of(&o.fx, "t", "name", id);
+    assert_eq!((name(1), name(3)), ("second".into(), "first".into()));
+    correct(cx, &o, "\\x0a");
+    stage_all(cx, &o);
+    refuses_the_save(cx, &o, "moved");
+    let pic = |id| value_of(&o.fx, "t", "hex(pic)", id);
+    assert_eq!((pic(1), pic(3)), ("01".to_owned(), "01".to_owned()));
+    run_discarding(cx, &o);
+    save_bytes(cx, &o);
+    assert_eq!((pic(1), pic(3)), ("0A".to_owned(), "01".to_owned()));
+}
+
+// SQLite gives a row added after the last one is deleted the same rowid.
+#[gpui_kit::test]
+fn a_rowid_used_again_by_the_commit_takes_no_save(cx: &mut TestAppContext) {
+    const SETUP: &str = "CREATE TABLE t(name TEXT, pic BLOB); \
+        INSERT INTO t VALUES ('first', x'01'), ('last', x'01'); \
+        CREATE TRIGGER again AFTER DELETE ON t BEGIN \
+        INSERT INTO t VALUES ('new', x'01'); END;";
+    let o = over_u(
+        cx,
+        SETUP,
+        "SELECT rowid, *\nFROM main.t\nORDER BY rowid ASC",
+    );
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.delete_at(GridRow::Loaded(1), cx)));
+    commit_staged_over(cx, &o, "u", true);
+    keep_u_out(cx, &o);
+    let new = "SELECT count(*) FROM t WHERE rowid = 2 AND name = 'new' AND pic = x'01'";
+    assert_eq!(o.fx.count(new), 1, "the rowid of the deleted row");
+    let (last, bytes) = (GridRow::Loaded(1), EditValue::Bytes(vec![0x0a]));
+    assert!(m.update(cx, |m, cx| m.set_value(last, 2, bytes, cx)));
+    refuses_the_save(cx, &o, "rowid");
+    assert_eq!(o.fx.count(new), 1, "untouched");
 }

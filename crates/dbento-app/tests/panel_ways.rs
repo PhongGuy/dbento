@@ -3,7 +3,7 @@
 use crate::browse_continue_view::expired_big;
 use crate::open_field_asks::{notice, open_cell, pane, question};
 use crate::support::{
-    Opened, click_id, exec, label_of, launched, present, wait_idle, wait_prompt, wait_real,
+    Opened, click_id, db, exec, label_of, launched, present, wait_idle, wait_prompt, wait_real,
 };
 use crate::value_panel::{browsing_v, draft, press, select, type_draft};
 use dbento_app::results_pane::CloseResults;
@@ -624,15 +624,20 @@ fn a_reload_after_a_column_change_waits_for_the_text(cx: &mut TestAppContext) {
     }
 }
 
-// `t`'s second name saved up to its apply prompt, then table `to` asked for: answered before the
-// commit when `landed`, else on its way when the commit starts.
+// The second row's column 1 saved over a load of table `to`, as `commit_staged_over` does.
 pub(crate) fn commit_over_a_load(cx: &mut TestAppContext, o: &Opened, to: &str, landed: bool) {
     let m = o.model(cx);
     assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
+    commit_staged_over(cx, o, to, landed);
+}
+// Commits what is staged with table `to` asked for: answered before the commit when `landed`,
+// else still being described when the commit is done.
+pub(crate) fn commit_staged_over(cx: &mut TestAppContext, o: &Opened, to: &str, landed: bool) {
+    let m = o.model(cx);
     assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
     wait_prompt(cx, &m);
-    m.update(cx, |m, cx| m.load_target(rel(to), cx));
     if landed {
+        m.update(cx, |m, cx| m.load_target(rel(to), cx));
         // Read from the model, since the apply prompt is on screen beside it.
         wait_real(cx, "the question over the edit", |cx| {
             m.read_with(cx, |m, _| {
@@ -640,9 +645,34 @@ pub(crate) fn commit_over_a_load(cx: &mut TestAppContext, o: &Opened, to: &str, 
                 asked.is_some_and(|q| q.detail.starts_with("Not saved"))
             })
         });
+        m.update(cx, |m, cx| m.commit(cx));
+        wait_idle(cx, &m);
+        return;
     }
+    let file = rusqlite::Connection::open(db(&o.fx)).unwrap();
+    // Changes by itself once another connection has committed.
+    let version = || -> i64 {
+        let read = |r: &rusqlite::Row<'_>| r.get(0);
+        file.query_row("PRAGMA data_version", [], read).unwrap()
+    };
+    let before = version();
     m.update(cx, |m, cx| m.commit(cx));
+    // The tab hears of the commit only when it is parked below, after the lock holds back the
+    // description it asks for here.
+    for _ in 0..500 {
+        if version() != before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(version(), before, "the commit reaches the file");
+    file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    m.update(cx, |m, cx| m.load_target(rel(to), cx));
     wait_idle(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert!(m.target_pending().is_some(), "the table is being read");
+        assert!(!m.save_ready(), "its rows are older than the commit");
+    });
 }
 pub(crate) fn said(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     (o.model(cx)).read_with(cx, |m, _| m.notice().map(str::to_owned))

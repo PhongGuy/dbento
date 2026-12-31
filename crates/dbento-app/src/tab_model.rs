@@ -162,8 +162,8 @@ pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. 
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
 /// The notice of rows kept, with what is typed over them, in place of the run a commit owed them.
-pub const ROWS_BEFORE_COMMIT: &str =
-    "These rows were loaded before your last commit. Run the table again to see it.";
+pub const ROWS_BEFORE_COMMIT: &str = "These rows were loaded before your last commit. Saving is \
+    off so no edit lands on the wrong row; copy what you typed, then run the table again.";
 
 /// How long after the runner's own word on an overdue Stop the tab does without it.
 const STOP_GRACE: Duration = Duration::from_secs(1);
@@ -948,8 +948,9 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
-    /// A commit skipped its re-run for a table on its way, so a browse that stays is due one.
-    rerun_due: bool,
+    /// The rows shown were loaded before this tab's last commit. Saving is off until a run replaces
+    /// them.
+    behind_commit: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
     /// A commit's re-run is waiting to start, and its grid stays where it is.
@@ -1216,7 +1217,7 @@ impl TabModel {
             panel_drafts: Vec::new(),
             append: None,
             kept_next: Vec::new(),
-            rerun_due: false,
+            behind_commit: false,
             count_next: None,
             keep_next: false,
             count_carry: None,
@@ -1437,6 +1438,7 @@ impl TabModel {
         self.dropped = None;
         self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
         self.stale = false;
+        self.behind_commit = false;
         self.edits.clear();
         self.edit_history.clear();
         self.banner = None;
@@ -3406,7 +3408,6 @@ impl TabModel {
             }
             None => {}
         }
-        self.rerun_due = false;
         self.refusal = None;
         cx.emit(BrowseEvent::Run(sql));
         cx.notify();
@@ -3528,9 +3529,10 @@ impl TabModel {
         if on_its_way.is_some_and(|rel| rel != next.target().relation()) {
             self.target_pending = None;
             self.target_queued = false;
-            // The change runs the browse itself.
-            self.rerun_due = false;
+            // The change runs the browse itself, so staying must not.
+            let behind = std::mem::take(&mut self.behind_commit);
             self.stay(cx);
+            self.behind_commit = behind;
         } else if on_its_way.is_some() {
             let held_back = self.loads_filtered();
             self.target_browse = next.browse().clone();
@@ -4263,12 +4265,14 @@ impl TabModel {
     }
 
     /// Editable, no save in flight, no question pending, and nothing executing: a running tab
-    /// qualifies only while its stream is parked (paused or at its cap). Staged edits aside.
+    /// qualifies only while its stream is parked (paused or at its cap). Never on rows older than
+    /// the tab's last commit, whose keys it may have moved. Staged edits aside.
     pub fn save_ready(&self) -> bool {
         // The field, not `running()`: a parked stream still holds its read lock, so `save`
         // stops it first.
         self.editable()
             && !self.stale
+            && !self.behind_commit
             && self.save == SaveState::Idle
             && self.confirm.is_none()
             && (!self.running || self.paused.is_some() || self.parked_at_cap().is_some())
@@ -4278,6 +4282,12 @@ impl TabModel {
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
     /// is stopped and a running count cancelled first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        // The notice may be gone by the time the user tries.
+        if self.behind_commit && !self.edits.is_empty() {
+            self.notice = Some(ROWS_BEFORE_COMMIT.into());
+            cx.notify();
+            return false;
+        }
         if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
             return false;
         }
@@ -4829,16 +4839,16 @@ impl TabModel {
                         if let Some(relation) = relation {
                             cx.emit(BrowseEvent::Committed { changes, relation });
                         }
+                        m.behind_commit = m.run_id == m.finish_run;
                         // A table that waited for these edits shows now, in place of a re-run. One
                         // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
-                            m.rerun_due = true;
                             m.drop_questions(|a| matches!(a, Discard::Open(_)));
                             m.flush_browse(cx);
-                        } else if m.leaves_browse() {
-                            // Its first run must not take what this commit would carry over.
-                            m.rerun_due = true;
-                        } else if m.run_id == m.finish_run
+                        } else if !m.leaves_browse()
+                            // The first run of a table on its way must not take what this commit
+                            // would carry over.
+                            && m.behind_commit
                             && let Some(state) = m.browse.clone()
                         {
                             m.kept_next = kept;
@@ -5098,15 +5108,14 @@ impl TabModel {
         let reloading = std::mem::take(&mut self.announce_fresh);
         self.stale |= reloading;
         cx.emit(BrowseEvent::Stayed);
-        let owed = std::mem::take(&mut self.rerun_due);
         let mut hint = None;
         if self.holds_rows() {
             if reloading {
                 hint = Some(COLUMNS_BLOCKED);
-            } else if owed && self.browse.is_some() {
+            } else if self.behind_commit && self.browse.is_some() {
                 hint = Some(ROWS_BEFORE_COMMIT);
             }
-        } else if owed
+        } else if self.behind_commit
             && self.runner.is_some()
             && let Some(state) = self.browse.clone()
         {

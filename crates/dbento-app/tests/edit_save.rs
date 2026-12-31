@@ -67,6 +67,24 @@ fn commit_writes_the_edit_and_runs_the_browse_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_rows_a_commit_ran_again_can_be_saved(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    for text in ["z", "y"] {
+        assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, text, cx)));
+        let run = m.read_with(cx, |m, _| m.run_id());
+        assert!(m.update(cx, |m, cx| m.save(cx)), "{text}");
+        wait_prompt(cx, &m);
+        m.update(cx, |m, cx| m.commit(cx));
+        wait_real(cx, "the re-run", |cx| {
+            m.read_with(cx, |m, _| m.run_id() > run && !m.running())
+        });
+        assert!(m.read_with(cx, |m, _| m.save_ready()), "{text}");
+        assert_eq!(value_of(&fx, "t", "name", 1), text);
+    }
+}
+
+#[gpui_kit::test]
 fn roll_back_leaves_the_table_and_keeps_the_edits(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
     let m = ready(cx, &fx, "t");
