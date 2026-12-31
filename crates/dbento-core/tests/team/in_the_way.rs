@@ -123,6 +123,52 @@ fn an_ignored_file_in_the_way_is_kept_and_named() {
 }
 
 #[test]
+fn a_reader_s_query_is_an_edit_in_a_folder_of_any_name_unless_a_rule_of_theirs_hides_it() {
+    let own = "queries/trade-journal/a.sql";
+    let edit = |path: &str| {
+        format!(
+            "You changed {path}, and so did the team. You can only read here. Move yours out of the \
+             workspace, then sync again."
+        )
+    };
+    for (exclude, mine, says) in [
+        (
+            "*-journal\n*.db\n",
+            &["queries/trades/a.sql"][..],
+            edit("queries/trades/a.sql"),
+        ),
+        ("*-journal\n*.db\n", &[own], edit(own)),
+        ("*-journal\n*.db\n", &[own, "queries/x.db"], edit(own)),
+        (
+            "*-journal\nqueries/trade-journal/\n",
+            &[own],
+            in_the_way(own, Role::Read),
+        ),
+        (
+            "*-journal\n*.db\n",
+            &["queries/x.db"],
+            in_the_way("queries/x.db", Role::Read),
+        ),
+    ] {
+        let sb = Sandbox::new();
+        sb.origin();
+        let (mate, w) = (sb.clone_as("mate"), sb.clone_as("w"));
+        write(&w, ".git/info/exclude", exclude);
+        for path in mine {
+            write(&w, path, "mine\n");
+        }
+        team_adds(&sb, &mate, mine);
+        for _ in 0..2 {
+            let got = said(sync(&sb, &w, &sb.options(), Role::Read));
+            assert_eq!(got, says, "{exclude:?}");
+        }
+        for path in mine {
+            assert_eq!(read(&w, path).as_deref(), Some("mine\n"));
+        }
+    }
+}
+
+#[test]
 fn many_files_in_the_way_are_counted_and_shown_safely() {
     let sb = Sandbox::new();
     let (mate, w) = pair(&sb);

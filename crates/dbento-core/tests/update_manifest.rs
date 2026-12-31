@@ -166,3 +166,20 @@ fn a_manifest_with_notes_asset_is_still_offered() {
         );
     }
 }
+
+#[test]
+fn versions_compare_as_releases_do() {
+    use dbento_core::update::is_newer;
+    for (version, than, newer) in [
+        ("0.10.0", "0.9.0", Some(true)),
+        ("0.9.0", "0.9.0", Some(false)),
+        ("0.9.0", "0.10.0", Some(false)),
+        ("0.9.0", "0.9.0-rc.1", Some(true)),
+        ("0.9.0+rebuilt", "0.9.0", Some(false)),
+        ("0.9", "0.8.0", None),
+        ("", "0.8.0", None),
+        ("0.9.0", "v0.8.0", None),
+    ] {
+        assert_eq!(is_newer(version, than), newer, "{version:?}, {than:?}");
+    }
+}

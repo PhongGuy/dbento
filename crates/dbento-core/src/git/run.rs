@@ -108,8 +108,8 @@ pub(crate) fn git_fed(
 }
 
 /// [`git`] on the repository alone, with `input` as its stdin.
-pub(crate) fn git_reading(
-    args: &[&str],
+pub(crate) fn git_reading<S: AsRef<OsStr>>(
+    args: &[S],
     cwd: &Path,
     input: File,
     opts: &GitOptions,
