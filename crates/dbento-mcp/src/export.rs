@@ -261,13 +261,16 @@ pub(crate) async fn run(
     };
     let (kind, options) = format.writer();
     let sql = args.sql.clone();
-    let job = ExportJob::new(args.sql, kind, &path, options)
+    let mut job = ExportJob::new(args.sql, kind, &path, options)
         .no_clobber()
         .private()
         .with_caps(rows, policy.max_bytes().min(room))
         .cut_to(&cut)
         .refuse_categories(&REFUSED_CATEGORIES)
         .refuse_object_reads();
+    if let Some(records) = server.temp_records() {
+        job = job.with_temp_records(records.clone());
+    }
     let (started_at, started) = (SystemTime::now(), Instant::now());
     let cancel = ExportCancel::new();
     let work = export_statement(&mut opened.session, job, &cancel, &|_| {});
@@ -448,6 +451,20 @@ fn discard_if_cancelled<T>(
         }
         other => other,
     }
+}
+
+/// Removes the temporary files of runs that were cut off, once, while the server goes on. What it
+/// could not remove is told to nobody: this server only talks to the AI's host.
+pub(crate) fn sweep_leftovers(options: &McpOptions) {
+    if let Some(records) = options.temp_records.clone() {
+        detached(move || drop(records.sweep()));
+    }
+}
+
+/// Runs `work` on a thread nobody waits for; without a thread it is not done.
+fn detached(work: impl FnOnce() + Send + 'static) {
+    let sweep = std::thread::Builder::new().name("dbento-sweep".into());
+    let _ = sweep.spawn(work);
 }
 
 /// Sweeps the default export folder of `root` as the server starts, when it already exists and
@@ -640,6 +657,18 @@ mod tests {
             failed.err().map(|e| e.code().to_owned()).as_deref(),
             Some("timeout")
         );
+    }
+
+    #[test]
+    fn nobody_waits_for_the_sweep_of_leftovers() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        // Run in place, the work would give up on its signal and report a failure.
+        detached(move || {
+            let _ = tell.send(wait.recv_timeout(Duration::from_secs(5)).is_ok());
+        });
+        go.send(()).unwrap();
+        assert_eq!(told.recv_timeout(Duration::from_secs(60)), Ok(true));
     }
 
     #[test]

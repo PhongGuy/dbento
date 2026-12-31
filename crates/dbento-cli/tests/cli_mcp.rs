@@ -370,3 +370,72 @@ async fn export_writes_under_the_state_dirs_export_folder() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\": 1}\n");
 }
+
+/// Whatever the sweep at the start does, the AI host sees and logs nothing of it.
+#[cfg(unix)]
+#[test]
+fn the_start_removes_leftovers_without_a_word_even_about_one_it_cannot_remove() {
+    use std::fs::Permissions;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let ws = sqlite_ws("CREATE TABLE t(a INTEGER);");
+    let state = tempfile::TempDir::new().unwrap();
+    let place = tempfile::TempDir::new().unwrap();
+    let place = place.path().canonicalize().unwrap();
+    let records = state.path().join("temp-files");
+    std::fs::create_dir(&records).unwrap();
+    let leftover = |folder: &str, random: &str| {
+        let dir = place.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        let left = dir.join(format!(".dbento-export-{random}"));
+        std::fs::write(&left, "x").unwrap();
+        let text = format!("dbento-temp 1\n{}\n", left.to_str().unwrap());
+        std::fs::write(records.join(format!("{random}.rec")), text).unwrap();
+        left
+    };
+    let stuck = leftover("closed", "0000000000000000");
+    let gone = leftover("open", "1111111111111111");
+    let closed = place.join("closed");
+    std::fs::set_permissions(&closed, Permissions::from_mode(0o555)).unwrap();
+    // Root may write there all the same, so nothing can be stuck.
+    let as_root = std::fs::write(closed.join("probe"), "").is_ok();
+
+    let mut child = KillOnDrop(
+        std::process::Command::new(env!("CARGO_BIN_EXE_dbento"))
+            .arg("mcp")
+            .current_dir(ws.path())
+            .env("DBENTO_STATE_DIR", state.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawns"),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while gone.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Leaves the sweep time to reach the other one, whichever came first.
+    std::thread::sleep(Duration::from_millis(300));
+    let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+    let done = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let mut stdin = child.0.stdin.take().expect("stdin");
+    write!(stdin, "{hello}\n{done}\n").expect("writes the handshake");
+    drop(stdin);
+    let (mut out, mut err) = (String::new(), String::new());
+    let mut stdout = child.0.stdout.take().expect("stdout");
+    stdout.read_to_string(&mut out).expect("stdout ends");
+    let mut stderr = child.0.stderr.take().expect("stderr");
+    stderr.read_to_string(&mut err).expect("stderr ends");
+    std::fs::set_permissions(&closed, Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!gone.exists(), "the leftover stays");
+    assert!(as_root || stuck.exists());
+    assert_eq!(err, "dbento mcp: client t 0\n");
+    assert_eq!(out.lines().count(), 1, "only the handshake: {out}");
+    for path in [&gone, &stuck] {
+        assert!(!out.contains(path.to_str().unwrap()), "{out}");
+    }
+}

@@ -10,8 +10,8 @@ use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
 use dbento_core::{
     ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, HintAudience,
     LoginFieldKind, RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets,
-    StatePaths, Workspace, ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase,
-    secret_hint_for, shown_field, ssh_secrets_for,
+    StatePaths, TempRecords, Workspace, ai_session_secrets, connect, proxy_secret_for,
+    resolve_key_passphrase, secret_hint_for, shown_field, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
@@ -303,6 +303,7 @@ impl DbentoServer {
     pub fn new(options: McpOptions, store: Arc<dyn SecretStore>) -> Result<DbentoServer, McpError> {
         let root = Workspace::open(&options.workspace)?.dir().to_path_buf();
         crate::export::sweep_at_start(&options, &root);
+        crate::export::sweep_leftovers(&options);
         Ok(DbentoServer {
             root,
             options,
@@ -525,6 +526,11 @@ impl DbentoServer {
     /// The base folder for the per-workspace export folders, when `export` may write at all.
     pub(crate) fn export_dir(&self) -> Option<&std::path::Path> {
         self.options.export_dir.as_deref()
+    }
+
+    /// Where an export's temporary file is noted, if anywhere.
+    pub(crate) fn temp_records(&self) -> Option<&TempRecords> {
+        self.options.temp_records.as_ref()
     }
 
     /// The slot an export holds while it runs.

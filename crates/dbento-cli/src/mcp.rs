@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dbento_core::TempRecords;
 use dbento_mcp::{DbentoServer, McpOptions};
 
 use crate::{Exit, open_workspace, secret};
@@ -108,7 +109,8 @@ fn server(workspace: Option<&Path>, args: &McpArgs) -> anyhow::Result<DbentoServ
         options = options
             .ai_policy(paths.ai_policy)
             .ai_tuning_log(paths.ai_tuning)
-            .export_dir(paths.mcp_exports);
+            .export_dir(paths.mcp_exports)
+            .temp_records(TempRecords::new(paths.temp_records));
     }
     if let Some(env) = crate::ssh::ssh_env() {
         options = options.ssh_env(env);

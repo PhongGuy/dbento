@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dbento_core::TempRecords;
 use dbento_mcp::McpOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -24,6 +25,13 @@ impl ExportState {
     }
     pub(crate) fn exports(&self) -> PathBuf {
         self.dir.path().join("mcp-exports")
+    }
+    fn temp_records(&self) -> PathBuf {
+        self.dir.path().join("temp-files")
+    }
+    /// How many temporary files are on record.
+    fn on_record(&self) -> usize {
+        std::fs::read_dir(self.temp_records()).map_or(0, Iterator::count)
     }
     pub(crate) fn options(&self, o: McpOptions) -> McpOptions {
         o.ai_policy(self.policy_path()).export_dir(self.exports())
@@ -681,4 +689,69 @@ async fn the_answer_names_the_row_bound_and_max_rows_zero_is_refused() {
     let e = server.err("export", args).await;
     assert_eq!(e["code"], "invalid_value", "{e}");
     assert_eq!(state.names(server.root()), before, "nothing written");
+}
+
+#[tokio::test]
+async fn an_export_is_on_record_only_while_it_runs_in_either_folder() {
+    let state = ExportState::new();
+    let server = TestServer::sqlite_with("", "", |o| {
+        state
+            .options(o)
+            .temp_records(TempRecords::new(state.temp_records()))
+    })
+    .await;
+    let mine = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(mine.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut own = roomy();
+    own["dir"] = json!(mine.path().to_str().unwrap());
+    for (section, folder) in [
+        (roomy(), state.folder(server.root())),
+        (own, mine.path().to_path_buf()),
+    ] {
+        state.enable(server.root(), section);
+        let temps = || {
+            let entries = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+            entries
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".dbento-export-")
+                })
+                .count()
+        };
+        let handle = server.start_call("export", ex("lite", LONG)).await;
+        assert!(until(10, || temps() == 1).await, "no file in {folder:?}");
+        assert_eq!(state.on_record(), 1, "{folder:?}");
+        handle.cancel(None).await.expect("cancel sent");
+        assert!(
+            until(10, || temps() == 0 && state.on_record() == 0).await,
+            "left behind in {folder:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_server_removes_what_a_cut_off_export_left_when_it_starts() {
+    let state = ExportState::new();
+    let elsewhere = TempDir::new().unwrap();
+    let left = canonical(elsewhere.path()).join(".dbento-export-0123456789abcdef");
+    std::fs::write(&left, "{}\n").unwrap();
+    std::fs::create_dir(state.temp_records()).unwrap();
+    std::fs::write(
+        state.temp_records().join("0123456789abcdef.rec"),
+        format!("dbento-temp 1\n{}\n", left.to_str().unwrap()),
+    )
+    .unwrap();
+    let _server = TestServer::sqlite_with("", "", |o| {
+        o.temp_records(TempRecords::new(state.temp_records()))
+    })
+    .await;
+    assert!(
+        until(10, || !left.exists() && state.on_record() == 0).await,
+        "the leftover stays"
+    );
 }
