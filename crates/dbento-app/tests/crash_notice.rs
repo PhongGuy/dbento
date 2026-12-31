@@ -233,6 +233,64 @@ fn dont_show_again_also_stops_new_reports() {
     assert!(ended.status.success(), "{}", ended.out);
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn child_that_changes_their_mind(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some((dir, _)) = child("child_that_changes_their_mind") else {
+        return;
+    };
+    let state = dir.join("state");
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&state, mode).unwrap();
+    };
+    let says = |cx: &mut TestAppContext, win, text: &str| {
+        until(text, || {
+            label_of(cx, win, "notice").is_some_and(|n| n.starts_with(text))
+        });
+    };
+    seed(&state, "a", &report(1));
+    let win = window(cx, &state);
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    // No file can be made here, so each save fails as it writes; the first one uses up the
+    // notice that any failed save gives once.
+    mode(0o500);
+    store.update(cx, |s, cx| {
+        s.change(cx, |v| v.ui_font.size = 15);
+        s.flush(cx);
+    });
+    says(cx, win, "settings.json could not be saved (");
+    click_id(cx, win, "crash-never");
+    says(cx, win, "Crash reports are off, but this is not saved (");
+    assert!(!present(cx, win, "crash-banner"));
+    assert!(!crash::enabled(), "it holds for this run");
+    assert_eq!(setting(&state), None);
+    store.update(cx, |s, cx| s.set_crash_reports(true, cx));
+    assert!(crash::enabled());
+    says(cx, win, "Crash reports are on, but this is not saved (");
+    mode(0o700);
+    store.update(cx, |s, cx| s.set_crash_reports(false, cx));
+    until("the save", || {
+        cx.run_until_parked();
+        setting(&state) == Some(false)
+    });
+    store.update(cx, |s, cx| s.set_crash_reports(true, cx));
+    until("the save", || {
+        cx.run_until_parked();
+        setting(&state) == Some(true)
+    });
+    assert!(crash::enabled());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_choice_that_cannot_be_saved_is_told_each_time_and_holds() {
+    let f = Folders::new();
+    let ended = f.run("crash_notice", "child_that_changes_their_mind");
+    assert!(ended.status.success(), "{}", ended.out);
+}
+
 #[gpui_kit::test]
 fn a_narrow_window_wraps_the_row(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();

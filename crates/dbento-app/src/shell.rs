@@ -992,18 +992,23 @@ impl Shell {
                     });
                 }
             }),
-            cx.subscribe_in(&settings, window, |_, _, event, window, cx| match event {
-                SettingsEvent::SaveFailed(error) => ui::notice(
-                    window,
-                    cx,
-                    ui::Notice {
-                        text: format!(
-                            "settings.json could not be saved ({error}). The changes are not saved \
-                             yet; Dbento tries again with the next change."
-                        ),
-                        kind: ui::NoticeKind::Warning,
-                    },
-                ),
+            cx.subscribe_in(&settings, window, |_, settings, event, window, cx| {
+                let text = match event {
+                    SettingsEvent::SaveFailed(error) => format!(
+                        "settings.json could not be saved ({error}). The changes are not saved \
+                         yet; Dbento tries again with the next change."
+                    ),
+                    SettingsEvent::CrashReportsNotSaved(error) => {
+                        let on = settings.read(cx).get().crash_reports;
+                        let choice = if on { "on" } else { "off" };
+                        format!(
+                            "Crash reports are {choice}, but this is not saved ({error}). Dbento \
+                             tries again with the next change."
+                        )
+                    }
+                };
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
             }),
         ];
         let update_events = updates::global(cx)
