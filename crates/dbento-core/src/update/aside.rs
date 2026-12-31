@@ -9,8 +9,8 @@ use super::bundle::failed;
 use super::work::unique;
 
 /// Puts the file `new` in the place of `target` through `rename`. The old file is moved aside
-/// under a name with `version` in it and removed at the end, or put back when `new` cannot take its place; when that fails too,
-/// the error names where it is.
+/// under a name with `version` in it and removed at the end, or put back when `new` cannot take
+/// its place; when that fails too, the error names where it is.
 pub(super) fn replace(
     new: &Path,
     version: &str,

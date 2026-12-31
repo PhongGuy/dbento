@@ -27,8 +27,8 @@ pub fn staging_dir(kind: &InstallKind) -> Result<PathBuf, InstallError> {
 
 /// Installs the verified `staged` release for `kind` and says how the new program starts. An
 /// install that is no longer the one `stamp` was taken of is [`InstallError::Replaced`].
-/// On an error the staged file is removed and the install target is unchanged, unless it was
-/// moved aside and could not be put back; the error then names where it is.
+/// On an error the staged file is removed and the install target is unchanged, with the two
+/// exceptions [`InstallError`] names.
 pub fn install(
     kind: &InstallKind,
     staged: Staged,

@@ -390,7 +390,7 @@ impl UpdateHooks {
             }
         };
         let kind = local_kind();
-        // Taken at the start, so an update another copy installs later is told apart.
+        // Taken before the first check, so an update another copy installs later is told apart.
         let stamp = InstallStamp::of(&kind);
         let owned = matches!(
             kind,
