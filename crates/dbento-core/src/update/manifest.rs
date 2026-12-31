@@ -81,6 +81,13 @@ pub fn evaluate(manifest: &[u8], cfg: &UpdateConfig) -> Result<Option<Available>
     }))
 }
 
+/// Whether the release `version` comes after `than` by the rules of semver, as [`evaluate`]
+/// judges it; `None` when either is no version.
+pub fn is_newer(version: &str, than: &str) -> Option<bool> {
+    let (version, than) = (Version::parse(version).ok()?, Version::parse(than).ok()?);
+    Some(version.cmp_precedence(&than).is_gt())
+}
+
 /// 64 lowercase hex characters, the only digest spelling the release writes.
 fn is_sha256(s: &str) -> bool {
     let lower_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);

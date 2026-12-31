@@ -4,9 +4,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::bundle::{check_bundle, failed, unpack_bundle};
+use super::bundle::{check_bundle, failed, refused, unpack_bundle};
 use super::staged::sweep_staged;
-use super::{INSTALLER_RESTARTS, InstallError, InstallKind, Reason, Relaunch, Staged};
+use super::{
+    INSTALLER_RESTARTS, InstallError, InstallKind, InstallStamp, Reason, Relaunch, Staged,
+};
 
 /// Where an update for `kind` is staged: the target's own directory, so the swap is one
 /// rename, or the system temp directory for the NSIS installer. A kind left alone is
@@ -23,15 +25,28 @@ pub fn staging_dir(kind: &InstallKind) -> Result<PathBuf, InstallError> {
     }
 }
 
-/// Installs the verified `staged` release for `kind` and says how the new program starts.
-/// On an error the staged file is removed and the install target is unchanged, unless it was
-/// moved aside and could not be put back; the error then names where it is.
-pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallError> {
+/// Installs the verified `staged` release for `kind` and says how the new program starts. An
+/// install that is no longer the one `stamp` was taken of is [`InstallError::Replaced`].
+/// On an error the staged file is removed and the install target is unchanged, with the two
+/// exceptions [`InstallError`] names.
+pub fn install(
+    kind: &InstallKind,
+    staged: Staged,
+    stamp: &InstallStamp,
+) -> Result<Relaunch, InstallError> {
     let mut staged = staged;
     // Windows locks are mandatory, so the hold goes before anything reads or moves the file.
     // An app archive is only read, on Unix, and stays locked until it is removed.
     if !matches!(kind, InstallKind::MacApp(_)) {
         drop(staged.hold.take());
+    }
+    // Unpacking is slow, so it comes before the check, which belongs right before the swap.
+    if let InstallKind::MacApp(bundle) = kind {
+        staged = unpack_app(bundle, staged)?;
+    }
+    if let Err(e) = stamp.check(kind) {
+        staged.discard();
+        return Err(e);
     }
     match kind {
         InstallKind::Standalone(target) => {
@@ -43,7 +58,7 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
             Ok(Relaunch::Restart(target.clone()))
         }
         InstallKind::MacApp(bundle) => {
-            if let Some(app) = unpack_app(bundle, staged)?.unpacked {
+            if let Some(app) = staged.unpacked {
                 app.install(bundle)?;
             }
             Ok(Relaunch::Restart(bundle.clone()))
@@ -56,10 +71,12 @@ pub fn install(kind: &InstallKind, staged: Staged) -> Result<Relaunch, InstallEr
     }
 }
 
-/// Whether the install `kind` can be replaced at all, so a hopeless download is not started:
-/// for a `.app`, the user can write to it and to the folder it is in, or
-/// [`InstallError::NotWritable`] names the one that refuses. Every other kind passes.
-pub fn check_replaceable(kind: &InstallKind) -> Result<(), InstallError> {
+/// Whether the install `kind` can be replaced at all, so a hopeless download is not started.
+/// One that is no longer what `stamp` was taken of is [`InstallError::Replaced`]. For a `.app`
+/// the user can also write to it and to the folder it is in, or [`InstallError::NotWritable`]
+/// names the one that refuses.
+pub fn check_replaceable(kind: &InstallKind, stamp: &InstallStamp) -> Result<(), InstallError> {
+    stamp.check(kind)?;
     match kind {
         InstallKind::MacApp(bundle) => check_bundle(bundle),
         InstallKind::Standalone(_)
@@ -120,12 +137,12 @@ fn replace_file(staged: &Staged, target: &Path) -> Result<(), InstallError> {
     let beside = path.parent().is_some() && path.parent() == target.parent() && path != target;
     let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     let result = if beside && regular {
-        swap(path, target)
+        swap(staged, target)
     } else {
-        Err(InstallError::Io {
-            path: path.to_path_buf(),
-            message: "the staged update is not a file beside the install target".into(),
-        })
+        Err(refused(
+            path,
+            "the staged update is not a file beside the install target",
+        ))
     };
     if result.is_err() && path != target {
         let _ = std::fs::remove_file(path);
@@ -136,49 +153,36 @@ fn replace_file(staged: &Staged, target: &Path) -> Result<(), InstallError> {
 /// Unix: give the staged file the target's permission bits (never setuid, setgid or sticky),
 /// then one atomic `rename` over it.
 #[cfg(unix)]
-fn swap(staged: &Path, target: &Path) -> Result<(), InstallError> {
+fn swap(staged: &Staged, target: &Path) -> Result<(), InstallError> {
+    let path = staged.path();
     use std::os::unix::fs::PermissionsExt as _;
     let mode = std::fs::metadata(target)
         .map_err(|e| failed(target, target, e))?
         .permissions()
         .mode();
-    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode & 0o777))
-        .map_err(|e| failed(staged, target, e))?;
-    std::fs::rename(staged, target).map_err(|e| failed(target, target, e))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777))
+        .map_err(|e| failed(path, target, e))?;
+    std::fs::rename(path, target).map_err(|e| failed(target, target, e))
 }
 
 /// Windows cannot rename over a running executable: `self-replace` handles the running one,
 /// and any other target is moved aside, then restored if the staged file cannot take its place.
 #[cfg(windows)]
-fn swap(staged: &Path, target: &Path) -> Result<(), InstallError> {
+fn swap(staged: &Staged, target: &Path) -> Result<(), InstallError> {
+    let path = staged.path();
     let running = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
         .zip(std::fs::canonicalize(target).ok())
         .is_some_and(|(exe, t)| exe == t);
     if running {
-        self_replace::self_replace(staged).map_err(|e| failed(target, target, e))?;
-        let _ = std::fs::remove_file(staged);
+        self_replace::self_replace(path).map_err(|e| failed(target, target, e))?;
+        let _ = std::fs::remove_file(path);
         return Ok(());
     }
-    let mut old = target.as_os_str().to_owned();
-    old.push(".old");
-    let old = PathBuf::from(old);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(target, &old).map_err(|e| failed(target, target, e))?;
-    // A failed restore leaves the previous version only at `.old`, so the error names it.
-    std::fs::rename(staged, target).map_err(|e| match std::fs::rename(&old, target) {
-        Ok(()) => failed(target, target, e),
-        Err(restore) => InstallError::Io {
-            message: format!(
-                "{e}; the previous version could not be put back ({restore}) and is at {}",
-                old.display()
-            ),
-            path: old.clone(),
-        },
-    })?;
-    let _ = std::fs::remove_file(&old);
-    Ok(())
+    super::aside::replace(path, staged.version(), target, |from, to| {
+        std::fs::rename(from, to)
+    })
 }
 
 /// Windows runs only a file named like an executable, so the installer is renamed to an
@@ -186,12 +190,10 @@ fn swap(staged: &Path, target: &Path) -> Result<(), InstallError> {
 fn hand_off_installer(staged: &Staged) -> Result<Relaunch, InstallError> {
     let path = staged.path();
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        let error = refused(path, "the staged update is not a regular file");
         // Removing a link removes only the link; a directory is never removed here.
         let _ = std::fs::remove_file(path);
-        return Err(InstallError::Io {
-            path: path.to_path_buf(),
-            message: "the staged update is not a regular file".into(),
-        });
+        return Err(error);
     }
     let program = path.with_file_name(format!("dbento-update-{}-setup.exe", staged.version()));
     std::fs::rename(path, &program).map_err(|e| {

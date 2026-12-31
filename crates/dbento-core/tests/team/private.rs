@@ -648,7 +648,7 @@ fn a_sync_stopped_at_any_call_never_sends_a_private_file() {
     });
 }
 
-mod renamed {
+pub(crate) mod renamed {
     use std::time::{Duration, Instant};
 
     use dbento_core::{Edit, EditPlan, FolderSyncError, GitOptions, Workspace, plan_edit};
@@ -656,7 +656,8 @@ mod renamed {
 
     use super::*;
 
-    const LITE: &str = "dbento = 1\n\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n";
+    pub(crate) const LITE: &str =
+        "dbento = 1\n\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n";
     const RULE: &str = "queries/lite/private/\n";
     const OLD: &str = "queries/lite/private/own.sql";
     const NEW: &str = "queries/next/private/own.sql";
@@ -673,16 +674,21 @@ mod renamed {
 
     /// The rename of `lite` in `w` to `next`.
     fn plan(w: &Path) -> EditPlan {
+        plan_of(w, "lite", "next")
+    }
+
+    /// The rename of the connection `old` of `w` to `new`.
+    pub(crate) fn plan_of(w: &Path, old: &str, new: &str) -> EditPlan {
         let ws = Workspace::open(w).unwrap();
         let edit = Edit::PutConnection {
-            previous: Some("lite".into()),
-            name: "next".into(),
-            spec: ws.connection_spec("lite").unwrap(),
+            previous: Some(old.into()),
+            name: new.into(),
+            spec: ws.connection_spec(old).unwrap(),
         };
         plan_edit(&ws, &edit).unwrap()
     }
 
-    fn carry(
+    pub(crate) fn carry(
         sb: &Sandbox,
         w: &Path,
         plan: &EditPlan,
@@ -696,14 +702,8 @@ mod renamed {
     }
 
     /// Renames the connection `old` of `w` to `new`, as the app does.
-    fn rename_from(sb: &Sandbox, w: &Path, old: &str, new: &str) {
-        let ws = Workspace::open(w).unwrap();
-        let edit = Edit::PutConnection {
-            previous: Some(old.into()),
-            name: new.into(),
-            spec: ws.connection_spec(old).unwrap(),
-        };
-        let plan = plan_edit(&ws, &edit).unwrap();
+    pub(crate) fn rename_from(sb: &Sandbox, w: &Path, old: &str, new: &str) {
+        let plan = plan_of(w, old, new);
         let hold = carry(sb, w, &plan, &sb.options()).unwrap();
         plan.apply().unwrap();
         plan.move_queries().unwrap();
@@ -967,10 +967,10 @@ mod renamed {
         stays(&sb, &w, &[]);
     }
 
-    const SIDE: &str = "*.db\n*-journal\n*-wal\n*-shm\n";
+    pub(crate) const SIDE: &str = "*.db\n*-journal\n*-wal\n*-shm\n";
 
     /// A synced workspace whose only connection is `name`, with the rules `rules`.
-    fn called(sb: &Sandbox, rules: &str, name: &str) -> PathBuf {
+    pub(crate) fn called(sb: &Sandbox, rules: &str, name: &str) -> PathBuf {
         let w = ruled(sb, rules);
         write(
             &w,
@@ -982,7 +982,7 @@ mod renamed {
     }
 
     /// The files the team has in the folder `folder` of `queries/`, by their names.
-    fn team_has(sb: &Sandbox, folder: &str) -> Vec<String> {
+    pub(crate) fn team_has(sb: &Sandbox, folder: &str) -> Vec<String> {
         let folder = format!("queries/{folder}/");
         let all = crate::deletes::origin(sb).into_iter();
         all.filter_map(|path| path.strip_prefix(&folder).map(str::to_owned))
@@ -1246,9 +1246,17 @@ mod renamed {
             let there = format!("queries/{name}/a.sql");
             write(&w, &there, "edited in private\n");
             for _ in 0..2 {
-                synced(&sb, &w);
+                asks(&sb, &w, &sb.options(), &["queries/pg/a.sql"]);
+                assert!(has(&sb, &["queries/pg/a.sql"]), "{at}: {name}");
                 assert!(!has(&sb, &[&there]), "{at}: {name}");
-                assert!(w.join(&there).exists());
+            }
+            let asked = asks(&sb, &w, &sb.options(), &["queries/pg/a.sql"]);
+            sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+            for _ in 0..2 {
+                synced(&sb, &w);
+                assert!(!has(&sb, &["queries/pg/a.sql"]) && !has(&sb, &[&there]));
+                assert_eq!(read(&w, &there).as_deref(), Some("edited in private\n"));
+                assert!(!sb.stored(&bare(&sb), "edited in private\n"));
             }
         }
     }
