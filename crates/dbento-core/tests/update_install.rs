@@ -398,6 +398,9 @@ async fn only_an_app_bundle_is_unpacked() {
     let path = st.path().to_path_buf();
     let st = unpack(&kind, st).await.unwrap();
     assert_eq!(st.path(), path);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), NEW.len() as u64);
+    // The file is still locked, and Windows lets nobody read a locked file.
+    #[cfg(unix)]
     assert_eq!(std::fs::read(&path).unwrap(), NEW);
     st.discard();
     assert_eq!(leftovers(dir.path()), ["Dbento.AppImage"]);
@@ -538,8 +541,12 @@ fn a_locked_staged_file_survives_the_sweep() {
 #[test]
 fn a_young_or_future_unlocked_file_survives_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
-    let fresh = dir.path().join("dbento-update-98.0.0-13-5e6f-0.part");
-    let future = dir.path().join("dbento-update-98.0.0-14-7a8b-0.part");
+    let fresh = dir
+        .path()
+        .join("dbento-update-98.0.0-13-5e6f-0.AppImage.part");
+    let future = dir
+        .path()
+        .join("dbento-update-98.0.0-14-7a8b-0.AppImage.part");
     std::fs::write(&fresh, b"x").unwrap();
     std::fs::write(&future, b"x").unwrap();
     set_mtime(&future, an_hour(1));

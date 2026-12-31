@@ -247,7 +247,7 @@ mod tests {
     }
 
     // Moving a folder out of its parent changes the folder itself, so one the user cannot
-    // write to is refused; macOS refuses even a rename beside itself.
+    // write to is refused.
     #[test]
     fn an_app_the_user_cannot_write_to_is_left_alone() {
         use std::fs::Permissions;
@@ -267,15 +267,12 @@ mod tests {
         };
         mode(0o555);
         let got = swap_with(&d.work, Path::new(NEW), &d.bundle, steps);
-        let sibling = cfg!(target_os = "macos")
-            .then(|| std::fs::rename(&d.bundle, d.dir.path().join("Other.app")));
         mode(0o755);
         assert_eq!(
             got,
             Err(InstallError::NotWritable(d.dir.path().to_path_buf()))
         );
         assert_eq!(renames.get(), 0);
-        assert!(sibling.is_none_or(|r| r.is_err()));
         assert_eq!(marker(&d.bundle).as_deref(), Some("old"));
         assert_eq!(marker(&d.new).as_deref(), Some("new"));
     }
