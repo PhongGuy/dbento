@@ -1362,6 +1362,29 @@ fn replace_from_file_refuses_a_file_over_the_cap_and_stages_a_small_one(cx: &mut
     assert_eq!(staged(cx, &o, 1, 2), Some(EditValue::Bytes(vec![9, 8, 7])));
 }
 
+/// Text in a binary column can be typed over and replaced, so a draft holds the value here too.
+#[gpui_kit::test]
+fn a_replaced_value_without_a_cell_leaves_the_panel_empty(cx: &mut TestAppContext) {
+    let sql = "CREATE TABLE v(id INTEGER PRIMARY KEY, pic BLOB); INSERT INTO v VALUES (1, 'plain')";
+    let o = launched(cx, sql, "");
+    o.open_relation(cx, "v", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 1);
+    type_draft(cx, &o, "typed");
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    table.update(cx, |t, cx| t.clear_selection(cx));
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, [9u8, 8, 7]).unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    cx.simulate_path_prompt_response(move |_| Some(vec![small]));
+    wait_real(cx, "the staged bytes", |cx| staged(cx, &o, 0, 1).is_some());
+    assert_eq!(staged(cx, &o, 0, 1), Some(EditValue::Bytes(vec![9, 8, 7])));
+    assert!(present(cx, o.win, "value-panel-empty"), "it shows no value");
+}
+
 #[gpui_kit::test]
 fn a_late_replacement_file_stages_nothing_on_another_tab(cx: &mut TestAppContext) {
     let o = browsing_v(cx, "");
