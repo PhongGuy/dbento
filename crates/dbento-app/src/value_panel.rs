@@ -999,8 +999,10 @@ impl ValuePanel {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
             Some(CellKey::new(m, at))
         });
+        // Without a cell there is no key to differ, so a value left from a draft is cleared here.
+        let same = key == self.key && (key.is_some() || matches!(self.state, State::Empty));
         // The why line follows a save starting or ending even when the cell is the same.
-        if key == self.key && matches!(unparked, Unparked::Nothing) {
+        if same && matches!(unparked, Unparked::Nothing) {
             // Only its place changed, so what the panel holds of the cell stays, its scroll included.
             if std::mem::replace(&mut self.showing, at) != at {
                 cx.notify();

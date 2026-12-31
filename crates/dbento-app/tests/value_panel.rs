@@ -1214,6 +1214,36 @@ fn discard_clears_a_stale_format_error_once_the_cursor_cell_is_gone(cx: &mut Tes
     );
 }
 
+/// With no cell selected, what ends the draft leaves nothing to show, not the value it was over.
+#[gpui_kit::test]
+fn a_draft_that_ends_without_a_cell_leaves_the_panel_empty(cx: &mut TestAppContext) {
+    let text = |s: &str| EditValue::Text(s.into());
+    let mut stale = Vec::new();
+    for (ends, then) in [
+        ("value-panel-apply", text("typed")),
+        ("value-panel-discard", text("staged")),
+        ("value-panel-set-null", EditValue::Null),
+    ] {
+        let o = browsing_v(cx, "");
+        let m = o.model(cx);
+        assert!(m.update(cx, |m, cx| m.stage_cell(0, 3, "staged", cx)));
+        select(cx, &o, 0, 3);
+        type_draft(cx, &o, "typed");
+        let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+        table.update(cx, |t, cx| t.clear_selection(cx));
+        cx.run_until_parked();
+        assert!(pinned(cx, &o).is_some(), "{ends}: the draft stays");
+        press(cx, &o, ends);
+        settle(cx, &o);
+        assert_eq!(staged(cx, &o, 0, 3), Some(then), "{ends}");
+        assert!(draft(cx, &o).is_none(), "{ends}: no draft is left");
+        if !present(cx, o.win, "value-panel-empty") {
+            stale.push(ends);
+        }
+    }
+    assert!(stale.is_empty(), "still shows a value after {stale:?}");
+}
+
 #[gpui_kit::test]
 fn set_null_stages_null_even_on_a_large_value(cx: &mut TestAppContext) {
     let o = browsing_v(cx, "");
