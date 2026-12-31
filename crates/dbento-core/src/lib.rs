@@ -20,7 +20,7 @@ pub use file_open::{
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
 pub use dbento_workspace::{
-    FieldKind as LoginFieldKind, KeptTemp, LandError, Landing, MASK_VERSION, Over, Swept,
+    FieldKind as LoginFieldKind, KeptTemp, KeptWhy, LandError, Landing, MASK_VERSION, Over, Swept,
     TempRecords, WITHHELD, busy_hint, refuse_database, shown as shown_field,
 };
 #[doc(hidden)]

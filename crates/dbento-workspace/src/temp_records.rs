@@ -41,18 +41,29 @@ pub struct TempRecords {
 pub struct Swept {
     /// How many leftovers were removed.
     pub removed: usize,
-    /// The leftovers that could not be looked at or removed.
+    /// The leftovers the user should hear of.
     pub kept: Vec<KeptTemp>,
 }
 
-/// A leftover the system did not let go. Its path is for the user only, never for a log.
+/// A leftover a sweep did not remove. Its path is for the user only, never for a log.
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct KeptTemp {
     /// The temporary file.
     pub path: PathBuf,
-    /// The operating system's error.
-    pub source: io::Error,
+    /// Why it was kept.
+    pub why: KeptWhy,
+    record: PathBuf,
+}
+
+/// Why a sweep kept a leftover.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum KeptWhy {
+    /// It belongs to another user.
+    OtherOwner,
+    /// It could not be looked at or removed; a later sweep tries again.
+    Failed(io::Error),
 }
 
 /// The steps of a landing whose order keeps a finished file safe from a sweep.
@@ -107,6 +118,25 @@ impl TempRecords {
     /// that has a leftover.
     pub fn sweep(&self) -> Swept {
         self.sweep_with(&System::real())
+    }
+
+    /// Says that the user was told of `kept`, so no later sweep lists it. Without this it is
+    /// listed each time, as a message that was lost cannot be made up for. A leftover that a later
+    /// sweep may still remove stays recorded.
+    pub fn told(&self, kept: &KeptTemp) {
+        match kept.why {
+            KeptWhy::OtherOwner => {}
+            KeptWhy::Failed(_) => return,
+        }
+        let Some(file) = lock_record(&kept.record, &File::try_lock) else {
+            return;
+        };
+        let same = read_record(&file)
+            .is_some_and(|content| matches!(content, Content::Temp(temp) if temp == kept.path));
+        if same {
+            let _ = fs::remove_file(&kept.record);
+        }
+        let _ = file.unlock();
     }
 
     fn sweep_with(&self, system: &System<'_>) -> Swept {
@@ -321,23 +351,34 @@ impl Drop for Record {
 
 /// Removes the leftover the record at `path` names, and the record, if every rule allows it.
 fn sweep_one(path: &Path, system: &System<'_>, swept: &mut Swept) {
-    // lstat first, so a link or a pipe is not even opened.
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return;
-    }
-    let Ok(file) = open_record(path) else {
+    // The lock is held until the record is gone, so no other sweep acts on it too.
+    let Some(file) = lock_record(path, system.lock) else {
         return;
     };
-    // A disk without locks cannot say what is in use, so everything there is kept.
-    if (system.lock)(&file).is_err() {
-        return;
-    }
-    // A record that was given up meanwhile may name somebody else's file. The lock is held until
-    // the record is gone, so no other sweep acts on it too.
-    if is_at(&file, path) && is_done(path, &file, system, swept) {
+    if is_done(path, &file, system, swept) {
         let _ = fs::remove_file(path);
     }
     let _ = file.unlock();
+}
+
+/// Opens and locks the record at `path`; none when it is in use or not certainly a record.
+fn lock_record(path: &Path, lock: Lock<'_>) -> Option<File> {
+    // lstat first, so a link or a pipe is not even opened.
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let file = open_record(path).ok()?;
+    // A disk without locks cannot say what is in use, so everything there is kept.
+    lock(&file).ok()?;
+    // A record that was given up meanwhile may name somebody else's file.
+    is_at(&file, path).then_some(file)
+}
+
+/// Reads a record from its start; none when it cannot be read.
+fn read_record(file: &File) -> Option<Content> {
+    let mut text = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut text).ok()?;
+    Some(content(&text))
 }
 
 /// What a record says.
@@ -359,56 +400,74 @@ fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> 
     let written = meta.modified().ok();
     let age = written.and_then(|t| system.now.duration_since(t).ok());
     let waited = |least| age.is_some_and(|age| age >= least);
-    let mut text = Vec::new();
-    if file.take(MAX_RECORD + 1).read_to_end(&mut text).is_err() {
+    let Some(content) = read_record(file) else {
         return false;
-    }
-    match content(&text) {
+    };
+    match content {
         Content::HalfMade => waited(HALF_MADE),
         Content::Unknown => waited(GIVEN_UP),
         Content::Temp(temp) => {
             let owner = (system.owner)(path, &meta);
-            match remove_temp(&temp, owner, system) {
-                Ok(true) => {
+            let (why, done) = match remove_temp(&temp, owner, system) {
+                Outcome::Removed => {
                     swept.removed += 1;
                     return true;
                 }
-                Ok(false) => {}
-                Err(source) => swept.kept.push(KeptTemp { path: temp, source }),
-            }
-            waited(GIVEN_UP)
+                Outcome::Kept => return waited(GIVEN_UP),
+                // It waits for the user to know, however long that takes.
+                Outcome::OtherOwner => (KeptWhy::OtherOwner, false),
+                Outcome::Failed(e) => (KeptWhy::Failed(e), waited(GIVEN_UP)),
+            };
+            swept.kept.push(KeptTemp {
+                path: temp,
+                why,
+                record: path.to_owned(),
+            });
+            done
         }
     }
 }
 
-/// Removes the leftover at `temp`; false when a rule keeps it or it is out of reach. An error is
-/// one the user is told.
-fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> io::Result<bool> {
+/// What became of a leftover.
+enum Outcome {
+    Removed,
+    /// A rule keeps it, or it is out of reach.
+    Kept,
+    /// It belongs to another user.
+    OtherOwner,
+    /// It could not be looked at or removed.
+    Failed(io::Error),
+}
+
+/// Removes the leftover at `temp` if every rule allows it.
+fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> Outcome {
     let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
-        return Ok(false);
+        return Outcome::Kept;
     };
     if !is_temp_name(name) {
-        return Ok(false);
+        return Outcome::Kept;
     }
     // The folder must still be the real one that was recorded, with no link on the way. This
     // refuses a relative path too.
     if !fs::canonicalize(folder).is_ok_and(|real| real.join(name).as_os_str() == temp.as_os_str()) {
-        return Ok(false);
+        return Outcome::Kept;
     }
-    let removed = fs::symlink_metadata(temp).and_then(|meta| {
+    let outcome = fs::symlink_metadata(temp).and_then(|meta| {
         if !meta.is_file() {
-            return Ok(false);
+            return Ok(Outcome::Kept);
         }
         if (system.owner)(temp, &meta) != owner {
-            let why = "the file belongs to another user";
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+            return Ok(Outcome::OtherOwner);
         }
-        (system.remove)(temp).map(|()| true)
+        (system.remove)(temp).map(|()| Outcome::Removed)
     });
-    match removed {
-        Err(e) if is_out_of_reach(&e) => Ok(false),
-        removed => removed,
-    }
+    outcome.unwrap_or_else(|e| {
+        if is_out_of_reach(&e) {
+            Outcome::Kept
+        } else {
+            Outcome::Failed(e)
+        }
+    })
 }
 
 /// Whether `e` means that the file is gone or only in use, which is nothing to tell the user.

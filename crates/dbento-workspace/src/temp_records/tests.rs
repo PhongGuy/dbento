@@ -1,4 +1,4 @@
-use super::{Record, Step, Swept, System, TempRecords};
+use super::{KeptTemp, KeptWhy, Record, Step, Swept, System, TempRecords};
 use crate::{LandError, Landing, Over};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, Metadata, TryLockError};
@@ -112,6 +112,14 @@ fn names(dir: &Path) -> Vec<String> {
 fn is_locked(record: &Path) -> bool {
     let other = File::options().read(true).write(true).open(record).unwrap();
     matches!(other.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// The one leftover that was kept, with nothing removed.
+#[track_caller]
+fn only_kept(swept: Swept) -> KeptTemp {
+    assert_eq!(swept.removed, 0, "{swept:?}");
+    let [kept] = <[KeptTemp; 1]>::try_from(swept.kept).unwrap();
+    kept
 }
 
 #[track_caller]
@@ -311,21 +319,62 @@ fn a_folder_with_our_name_is_kept() {
 }
 
 #[test]
-fn a_file_of_another_user_is_kept_and_told() {
+fn a_file_of_another_user_is_kept_and_listed_until_the_user_knows() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    set_time(&record, SystemTime::now() - 31 * DAY);
+    let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
+    let sweep = || {
+        let system = System {
+            owner: &owner,
+            ..System::real()
+        };
+        place.records.sweep_with(&system)
+    };
+    only_kept(sweep());
+    let kept = only_kept(sweep());
+    assert_eq!(kept.path, temp);
+    assert!(matches!(kept.why, KeptWhy::OtherOwner), "{kept:?}");
+    place.records.told(&kept);
+    assert!(!record.exists(), "listed for ever");
+    did_nothing(&sweep());
+    assert_eq!(fs::read(&temp).unwrap(), b"rows", "another user's file");
+}
+
+#[test]
+fn telling_drops_only_a_free_record_of_the_same_file() {
     let place = place();
     let (temp, record) = place.leftover();
     let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
-    let swept = place.records.sweep_with(&System {
+    let kept = only_kept(place.records.sweep_with(&System {
         owner: &owner,
         ..System::real()
-    });
-    assert_eq!(swept.removed, 0);
-    let [kept] = &swept.kept[..] else {
-        panic!("{swept:?}");
-    };
-    assert_eq!(kept.path, temp);
-    assert_eq!(kept.source.to_string(), "the file belongs to another user");
-    assert!(temp.exists() && record.exists(), "removed another user's");
+    }));
+    let other = File::options()
+        .read(true)
+        .write(true)
+        .open(&record)
+        .unwrap();
+    other.lock().unwrap();
+    place.records.told(&kept);
+    assert!(record.exists(), "dropped a record in use");
+    other.unlock().unwrap();
+    let another = place.user.join(".dbento-export-another89abcDEF0");
+    for text in [
+        content(&another),
+        "dbento-temp 9\nx\n".into(),
+        String::new(),
+    ] {
+        fs::write(&record, &text).unwrap();
+        place.records.told(&kept);
+        assert!(record.exists(), "dropped {text:?}");
+    }
+    fs::write(&record, content(&temp)).unwrap();
+    place.records.told(&kept);
+    assert!(!record.exists(), "kept its own");
+    // Nothing is there any more.
+    place.records.told(&kept);
+    assert!(temp.exists(), "telling removed a file");
 }
 
 #[test]
@@ -395,7 +444,7 @@ fn other_files_in_the_records_folder_are_kept() {
 }
 
 #[test]
-fn a_file_that_cannot_be_removed_is_told_and_keeps_its_record() {
+fn a_file_that_cannot_be_removed_is_listed_and_keeps_its_record() {
     let place = place();
     let (temp, record) = place.leftover();
     let sweep = |kind: io::ErrorKind| {
@@ -405,13 +454,13 @@ fn a_file_that_cannot_be_removed_is_told_and_keeps_its_record() {
             ..System::real()
         })
     };
-    let swept = sweep(io::ErrorKind::PermissionDenied);
-    assert_eq!(swept.removed, 0);
-    let [kept] = &swept.kept[..] else {
-        panic!("{swept:?}");
-    };
+    let kept = only_kept(sweep(io::ErrorKind::PermissionDenied));
     assert_eq!(kept.path, temp);
-    assert_eq!(kept.source.kind(), io::ErrorKind::PermissionDenied);
+    let KeptWhy::Failed(e) = &kept.why else {
+        panic!("{kept:?}");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    place.records.told(&kept);
     assert!(record.exists(), "the next sweep cannot try again");
     did_nothing(&sweep(io::ErrorKind::NotFound));
     did_nothing(&sweep(io::ErrorKind::NotADirectory));
@@ -479,9 +528,7 @@ mod unix {
         mode(0o700).unwrap();
         // Root may enter any folder, so there is nothing to see as root.
         let Some(swept) = swept else { return };
-        assert_eq!(swept.removed, 0);
-        assert_eq!(swept.kept.len(), 1, "{swept:?}");
-        assert_eq!(swept.kept[0].path, temp);
+        assert_eq!(only_kept(swept).path, temp);
         assert!(temp.exists() && record.exists(), "removed unseen");
     }
 
