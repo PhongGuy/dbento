@@ -13,7 +13,8 @@ use dbento_app::ssh::SshContext;
 use dbento_app::temp_files::sweep;
 use dbento_core::export::{ExportFormat, ExportOptions};
 use dbento_core::{ParamValues, StatePaths, TempRecords};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 
 const NOTICE: &str = "temp-files-notice";
 
@@ -151,6 +152,26 @@ fn finished_text(file: &Path) -> String {
     )
 }
 
+/// Closes the notices as their close button does, and lets them go.
+fn close_notices(cx: &mut TestAppContext, win: AnyWindowHandle) {
+    cx.update_window(win, |_, window, cx| {
+        for notice in window.notifications(cx).iter() {
+            notice.update(cx, |notice, cx| notice.dismiss(window, cx));
+        }
+    })
+    .unwrap();
+    wait_out(cx);
+    assert!(!present(cx, win, NOTICE), "it closes");
+}
+
+/// Lets a notice that hides on its own do so: after 5 s, and then its exit.
+fn wait_out(cx: &mut TestAppContext) {
+    for _ in 0..2 {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    }
+}
+
 #[gpui_kit::test]
 fn a_start_removes_what_a_cut_off_run_left_and_says_nothing(cx: &mut TestAppContext) {
     support::init(cx);
@@ -164,22 +185,44 @@ fn a_start_removes_what_a_cut_off_run_left_and_says_nothing(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_complete_export_that_was_left_is_kept_and_told_once(cx: &mut TestAppContext) {
+fn a_complete_export_that_was_left_is_told_until_its_notice_is_closed(cx: &mut TestAppContext) {
     support::init(cx);
     let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let left = leave(state.path(), user.path(), "a", 'f');
-    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
-    wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
-    let says = label_of(cx, win, NOTICE);
-    assert_eq!(says, Some(finished_text(&left.file)));
-    wait_real(cx, "the record to go", |_| !left.record.exists());
-    // The path is told only here, so the notice waits for the user.
-    cx.executor().advance_clock(Duration::from_secs(60));
-    assert!(present(cx, win, NOTICE), "still up");
-
+    // The first run ends with the notice up, so the second tells it again.
+    for close in [false, true] {
+        let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+        wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
+        assert_eq!(label_of(cx, win, NOTICE), Some(finished_text(&left.file)));
+        wait_out(cx);
+        assert!(present(cx, win, NOTICE), "it waits for the user");
+        if close {
+            close_notices(cx, win);
+            wait_real(cx, "the record to go", |_| !left.record.exists());
+        } else {
+            cx.update_window(win, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert!(left.record.exists(), "nobody closed the notice");
+        }
+    }
     let (win, _) = support::start(cx, services(state.path()), None).unwrap();
     assert!(!present(cx, win, NOTICE), "told already");
     assert!(left.file.exists());
+}
+
+#[gpui_kit::test]
+fn a_leftover_waits_until_the_other_warnings_of_the_start_are_gone(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    leave(state.path(), user.path(), "a", 'f');
+    std::fs::write(AppPaths::in_dir(state.path()).settings, "{").unwrap();
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    assert!(present(cx, win, "notice"), "the settings cannot be read");
+    assert!(!present(cx, win, NOTICE), "it would cover the other");
+    wait_out(cx);
+    assert!(!present(cx, win, "notice"));
+    assert!(present(cx, win, NOTICE));
 }
 
 #[gpui_kit::test]
@@ -192,6 +235,7 @@ fn a_leftover_the_notice_only_counts_is_named_at_the_next_start(cx: &mut TestApp
     let more = "\n1 more temporary file was left. Dbento names the next one when it starts again.";
     let says = label_of(cx, win, NOTICE);
     assert_eq!(says, Some(finished_text(&a.file) + more));
+    close_notices(cx, win);
     wait_real(cx, "the named one to be told", |_| !a.record.exists());
     assert!(b.record.exists(), "nobody has heard its path");
 
@@ -219,6 +263,7 @@ fn a_leftover_that_cannot_be_removed_says_why_after_the_others(cx: &mut TestAppC
         let (win, _) = support::start(cx, services(state.path()), None).unwrap();
         wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
         let says = label_of(cx, win, NOTICE).unwrap();
+        close_notices(cx, win);
         wait_real(cx, "the complete one to be told", |_| {
             !complete.record.exists()
         });
@@ -238,7 +283,7 @@ fn a_leftover_that_cannot_be_removed_says_why_after_the_others(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn a_leftover_whose_notice_was_never_drawn_is_not_told(cx: &mut TestAppContext) {
+fn a_leftover_whose_window_closed_before_its_notice_is_not_told(cx: &mut TestAppContext) {
     support::init(cx);
     let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (win, _) = support::start(cx, services(state.path()), None).unwrap();
