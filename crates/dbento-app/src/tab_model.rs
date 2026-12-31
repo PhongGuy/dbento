@@ -506,6 +506,8 @@ pub struct PendingDiscard {
     pub detail: String,
     /// How many open fields it names, whose text cannot be staged.
     pub fields: usize,
+    /// How many unapplied value panel drafts it names.
+    pub drafts: usize,
     /// False until the view has staged what the open editors hold; only then is it asked.
     pub settled: bool,
     /// What Discard goes on to do.
@@ -561,6 +563,10 @@ impl SchemaChanged {
 /// A browse change that had waited for its values runs, so its filters and sort apply only now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowseStarted;
+
+/// New rows nobody was asked about took texts changed in the value panel: their columns as shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftsLost(pub Vec<String>);
 
 // Whether `event` tells of a statement starting that may change the schema on `engine`.
 fn starts_schema_change(engine: Option<Engine>, event: &Event) -> bool {
@@ -931,6 +937,8 @@ pub struct TabModel {
     stays_if_unfound: bool,
     /// The views with an open cell or field editor over this tab's rows.
     editors: HashSet<EntityId>,
+    /// The columns of the texts changed in the value panel and not applied on this tab's rows.
+    panel_drafts: Vec<String>,
     /// The continuation the current run is, if any; a new run or a retired runner clears it.
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
@@ -1093,6 +1101,7 @@ type ApplyResult = Result<Result<Applied, Result<ApplyError, String>>, tokio_bri
 impl EventEmitter<BrowseEvent> for TabModel {}
 impl EventEmitter<SchemaChanged> for TabModel {}
 impl EventEmitter<BrowseStarted> for TabModel {}
+impl EventEmitter<DraftsLost> for TabModel {}
 
 impl TabModel {
     /// A tab over `spec`; no runner starts until the first connect or run.
@@ -1199,6 +1208,7 @@ impl TabModel {
             discards: 0,
             stays_if_unfound: false,
             editors: HashSet::new(),
+            panel_drafts: Vec::new(),
             append: None,
             kept_next: Vec::new(),
             rerun_due: false,
@@ -1390,6 +1400,7 @@ impl TabModel {
         self.replaced_write = confirmed.or(self.replaced_write);
         self.run_id += 1;
         self.fresh_runs += 1;
+        self.lose_drafts(cx);
         self.fresh_keeps = keep_next;
         self.running = true;
         self.unstarted = None;
@@ -1961,6 +1972,7 @@ impl TabModel {
         // A new run id and fresh run make the pane drop its pick and start at the top.
         self.run_id += 1;
         self.fresh_runs += 1;
+        self.lose_drafts(cx);
         self.fresh_keeps = false;
         self.results.clear();
         self.resting = None;
@@ -3533,8 +3545,8 @@ impl TabModel {
         self.set_browse(next, cx);
     }
 
-    /// True when nothing is staged and no editor is open over the rows, so a guarded action may go
-    /// ahead (a question left over from edits since dropped goes with it, and the table it asked
+    /// True when nothing is staged and nothing typed is open over the rows, so a guarded action may
+    /// go ahead (a question left over from edits since dropped goes with it, and the table it asked
     /// to show). Otherwise records the question, unless one is already pending, and returns false.
     fn ask_discard(&mut self, action: Discard, cx: &mut Context<Self>) -> bool {
         let typed = self.typed_over(&action);
@@ -3554,6 +3566,7 @@ impl TabModel {
                 title: staged::discard_title(self.edits.len()),
                 detail: tab_question::UNSAVED.to_owned(),
                 fields: 0,
+                drafts: 0,
                 settled: !typed,
                 action,
             });
@@ -3606,7 +3619,7 @@ impl TabModel {
         }
         if self.loads_filtered() || self.leaves_browse() {
             // One described but held for edits since undone shows now.
-            if self.edits.is_empty() {
+            if !self.holds_rows() {
                 self.flush_browse(cx);
             }
             return Some(true);
@@ -3700,8 +3713,8 @@ impl TabModel {
             return None;
         }
         let action = self.discard.take()?.action;
-        if discard && tab_question::replaces_rows(&action) {
-            self.editors.clear();
+        if discard {
+            self.agree_to(&action);
         }
         let answered = self.settle_discard(action, discard, cx);
         // A table that landed meanwhile waited for this answer.
@@ -4987,9 +5000,10 @@ impl TabModel {
             }),
         };
         // An open field holds its table as staged edits do. A reload of the same table is the
-        // app's own, so only the edits hold that back.
+        // app's own, so only the edits and the value panel drafts, which outlive the browse, hold
+        // that back.
         let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
-        let edited = self.browse.is_some() && (!self.edits.is_empty() || typed);
+        let edited = (self.browse.is_some() && typed) || self.holds_rows();
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
         let unfound = self.stays_if_unfound
             && self.browse.is_some()
@@ -5075,7 +5089,7 @@ impl TabModel {
         cx.emit(BrowseEvent::Stayed);
         if std::mem::take(&mut self.rerun_due)
             && self.runner.is_some()
-            && self.edits.is_empty()
+            && !self.holds_rows()
             && let Some(state) = self.browse.clone()
         {
             self.set_browse(state, cx);
@@ -5083,12 +5097,13 @@ impl TabModel {
         cx.notify();
     }
 
-    /// Marks the browse stale after a column change. With nothing staged the pump loads it
-    /// fresh; staged edits stay, visible but unsaveable, until the user runs it again.
+    /// Marks the browse stale after a column change. With nothing holding its rows the pump loads
+    /// it fresh; staged edits and value panel drafts stay, visible but unsaveable, until the user
+    /// runs it again.
     fn columns_changed(&mut self) {
         self.stale = true;
         self.reload_stopped = false;
-        self.notice = (!self.edits.is_empty()).then(|| COLUMNS_BLOCKED.into());
+        self.notice = self.holds_rows().then(|| COLUMNS_BLOCKED.into());
     }
 
     // Asks for the target held behind a run once that run has ended.
@@ -5110,13 +5125,13 @@ impl TabModel {
         }
     }
 
-    /// Starts the fresh load a stale browse with nothing staged is due, once nothing runs.
+    /// Starts the fresh load a stale browse whose rows nothing holds is due, once nothing runs.
     pub fn flush_stale(&mut self, cx: &mut Context<Self>) {
         // Under the fence the browse stays stale, so the session after Reconnect reloads it.
         if self.stale
             && !self.reload_stopped
             && self.fence.is_none()
-            && self.edits.is_empty()
+            && !self.holds_rows()
             && !self.running
             && self.save == SaveState::Idle
             && self.target_pending.is_none()

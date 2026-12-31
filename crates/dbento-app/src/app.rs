@@ -141,6 +141,8 @@ pub struct SavedState {
     pub inspector_open: bool,
     /// Whether the value panel was showing; history, then the inspector, win when several are set.
     pub value_panel_open: bool,
+    /// Whether the saved queries panel was showing; history, the inspector and the value panel win.
+    pub queries_open: bool,
 }
 
 // A non-finite bound is written as null; reading it as no saved window keeps that one bad

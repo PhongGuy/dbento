@@ -286,6 +286,106 @@ fn a_hanging_store_times_out_then_fails_fast() {
     );
 }
 
+/// Holds each write of a gated value back until its gate opens, as a keychain does that prompts
+/// for every item; a gate that is dropped unopened makes its write panic.
+#[derive(Default)]
+struct Prompting {
+    inner: MemoryStore,
+    gates: std::sync::Mutex<Vec<(&'static str, std::sync::mpsc::Receiver<()>)>>,
+}
+impl Prompting {
+    fn gate(&mut self, value: &'static str) -> std::sync::mpsc::Sender<()> {
+        let (open, opened) = std::sync::mpsc::channel();
+        self.gates.get_mut().unwrap().push((value, opened));
+        open
+    }
+}
+impl SecretStore for Prompting {
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        let gate = {
+            let mut gates = self.gates.lock().unwrap();
+            let at = gates.iter().position(|(v, _)| *v == secret.expose());
+            at.map(|i| gates.remove(i).1)
+        };
+        if let Some(gate) = gate {
+            gate.recv().expect("the prompt was answered");
+        }
+        self.inner.set(key, secret)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// Whether `store` takes a write of `value` within ten seconds.
+fn recovers(store: &TimedStore<Prompting>, key: &SecretKey, value: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.set(key, &Secret::new(value)).is_err() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn a_store_that_answers_late_works_again() {
+    let mut inner = Prompting::default();
+    let unlock = inner.gate("late");
+    let store = TimedStore::with_timeout(inner, Duration::from_millis(500));
+    let key = SecretKey::legacy_password("/w", "c");
+    assert!(matches!(
+        store.set(&key, &Secret::new("late")),
+        Err(SecretError::Unavailable { .. })
+    ));
+    assert!(
+        store.set(&key, &Secret::new("x")).is_err(),
+        "the prompt is still open"
+    );
+    unlock.send(()).unwrap();
+    assert!(recovers(&store, &key, "x"), "the store stayed stuck");
+}
+
+#[test]
+fn a_store_whose_late_call_panics_works_again() {
+    let mut inner = Prompting::default();
+    let unlock = inner.gate("late");
+    let store = TimedStore::with_timeout(inner, Duration::from_millis(500));
+    let key = SecretKey::legacy_password("/w", "c");
+    assert!(store.set(&key, &Secret::new("late")).is_err(), "it hangs");
+    drop(unlock);
+    assert!(recovers(&store, &key, "x"), "the store stayed stuck");
+}
+
+#[test]
+fn a_late_old_write_never_replaces_a_newer_one() {
+    let mut inner = Prompting::default();
+    let (go_old, go_other) = (inner.gate("old"), inner.gate("other"));
+    let store = TimedStore::with_timeout(inner, Duration::from_millis(500));
+    let key = SecretKey::legacy_password("/w", "b");
+    let other = SecretKey::legacy_password("/w", "z");
+    std::thread::scope(|s| {
+        let old = s.spawn(|| store.set(&key, &Secret::new("old")).is_err());
+        let two = s.spawn(|| store.set(&other, &Secret::new("other")).is_err());
+        assert!(old.join().unwrap() && two.join().unwrap(), "both hang");
+    });
+    go_other.send(()).unwrap();
+    // Time for the first answer to land; the old write still hangs, so nothing newer is taken.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        store.set(&key, &Secret::new("newer")).is_err(),
+        "a newer write was taken while the old one is still to land"
+    );
+    go_old.send(()).unwrap();
+    assert!(recovers(&store, &key, "newer"), "the store stayed stuck");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "newer");
+}
+
 #[test]
 fn a_panicking_store_is_a_failure_not_a_timeout() {
     let store = TimedStore::with_timeout(Broken::Panicking, Duration::from_secs(5));

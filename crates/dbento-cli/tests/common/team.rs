@@ -1,6 +1,7 @@
 //! Helpers for `dbento team` tests: a per-run token, the CLI with test state, a Potluck stub and git repos.
 use dbento_core::paths::StatePaths;
 use dbento_core::{AccountRecord, ServerUrl, TeamFile};
+pub use dbento_testkit::potluck::GIT_ENV;
 use serde_json::{Value, json};
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
@@ -40,8 +41,7 @@ pub async fn team(
     cmd.env("DBENTO_STATE_DIR", state)
         .env("DBENTO_TEST_TOKEN_STORE", "memory")
         .env_remove("DBENTO_TEST_TEAM_TOKEN")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(GIT_ENV)
         .arg("team")
         .args(args)
         .write_stdin(stdin.to_owned());
@@ -108,8 +108,7 @@ pub async fn hits(s: &MockServer, verb: &str, at: &str) -> usize {
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let o = std::process::Command::new("git")
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(GIT_ENV)
         .args([
             "-c",
             "user.name=Mate",

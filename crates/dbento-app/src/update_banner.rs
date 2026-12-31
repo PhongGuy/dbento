@@ -1,9 +1,9 @@
 //! The update banner under the title bar: the offered release, its links, Later and Skip,
-//! and Download and restart with its progress, or the armed release with Cancel; and the
-//! "What's new" dialog over the offered release's notes.
+//! and Download and restart with its progress, or the armed release with Cancel; an earlier
+//! update that was not installed; and the "What's new" dialog over the offered release's notes.
 
 use dbento_core::update::{
-    RELEASES_URL, ReleaseEntry, ReleaseNotes, plain_text, release_notes_url,
+    DOWNLOAD_PAGE, RELEASES_URL, ReleaseEntry, ReleaseNotes, plain_text, release_notes_url,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -21,14 +21,21 @@ use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
 use crate::theme;
 use crate::ui;
+use crate::update_failure::{FailedUpdate, TEXT_CAP};
 use crate::updates::{self, InstallPhase, NotesState, Updates};
 
-/// The banner while the global updater has an offer; None without one. Its actions sit
-/// beside the text; in a narrow window a toast in the top right corner may cover the last.
+/// The banner while the global updater has an offer or an update that failed earlier; None
+/// without either. Its actions sit beside the text; in a narrow window a toast in the top right
+/// corner may cover the last.
 pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let updates = updates::global(cx)?;
     let u = updates.read(cx);
-    let offer = u.offer()?.clone();
+    let failure = u
+        .failure()
+        .map(|f| label("update-failure", failure_text(f), cx.theme().danger));
+    let Some(offer) = u.offer().cloned() else {
+        return failure.map(|says| failure_row(says, updates, cx));
+    };
     let row = banner_row("update-banner", cx).test_support();
     // Armed, the release only waits for the quit, so Cancel is the one thing left to do.
     if u.armed() {
@@ -58,7 +65,8 @@ pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Opti
             format!("Update failed: {message}"),
             cx.theme().danger,
         )),
-        InstallPhase::Idle | InstallPhase::Ready => None,
+        InstallPhase::Idle => failure,
+        InstallPhase::Ready => None,
     };
     let downloading = matches!(phase, InstallPhase::Downloading { .. });
     let whats_new = match u.notes_state() {
@@ -109,6 +117,34 @@ pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Opti
         )
         .children(install);
     Some(row.into_any_element())
+}
+
+// The failure on a row of its own, for a start that offers nothing.
+fn failure_row(says: AnyElement, updates: Entity<Updates>, cx: &App) -> AnyElement {
+    let dismiss = ui::secondary(Button::new("update-failure-dismiss"))
+        .small()
+        .label("Dismiss")
+        .on_click(move |_, _, cx| updates.update(cx, |u, cx| u.dismiss_failure(cx)));
+    banner_row("update-failure-banner", cx)
+        .test_support()
+        .child(says)
+        .child(link(
+            "update-failure-page",
+            "Download page",
+            DOWNLOAD_PAGE.to_owned(),
+        ))
+        .child(dismiss)
+        .into_any_element()
+}
+
+// The record comes from a file any program could have edited, so it is cleaned and cut here.
+fn failure_text(failed: &FailedUpdate) -> String {
+    let cut = |s: &str| shown(s).chars().take(TEXT_CAP).collect::<String>();
+    let version = cut(&failed.version);
+    match &failed.reason {
+        Some(reason) => format!("Dbento {version} could not be installed: {}", cut(reason)),
+        None => format!("Dbento {version} is not installed here. The update did not finish."),
+    }
 }
 
 /// An empty banner row with a line under it. It centres what it holds; a narrow window wraps that

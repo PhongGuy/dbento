@@ -1,12 +1,13 @@
 //! The shared scroll wrapper: the area keeps its place in its parent, scrolls on its axis and
 //! draws the kit's bar over itself.
 use crate::support;
+pub(crate) use crate::support::rail::bounds;
 use dbento_app::scroll::{ScrollArea as _, scroll_list};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, ElementId,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Div, ElementId,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollDelta,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, TestAppContext,
     TestSupportExt as _, UniformListScrollHandle, Window, div, point, px, uniform_list,
@@ -30,20 +31,6 @@ fn open(cx: &mut TestAppContext, build: impl Fn() -> AnyElement + 'static) -> An
     .unwrap();
     cx.run_until_parked();
     win
-}
-
-pub(crate) fn bounds(
-    cx: &mut TestAppContext,
-    win: AnyWindowHandle,
-    id: impl Into<ElementId>,
-) -> Bounds<Pixels> {
-    let id = id.into();
-    cx.run_until_parked();
-    cx.update_window(win, |_, w, cx| {
-        w.render_frame(cx);
-        w.find(id).bounds()
-    })
-    .unwrap()
 }
 
 /// A wheel over the centre of `id`; negative `dy` brings lower content up.

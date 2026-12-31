@@ -11,6 +11,7 @@ mod conflicts;
 mod deletes;
 mod emptied;
 mod folder;
+mod gone;
 #[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;
@@ -20,12 +21,15 @@ mod landing;
 mod left_out;
 mod live;
 mod merge;
+mod moved;
 #[cfg(unix)]
 mod pinned;
 mod potluck;
 mod private;
 mod pull;
 mod push;
+#[cfg(unix)]
+mod quiet;
 mod refusal;
 mod runner;
 mod session;

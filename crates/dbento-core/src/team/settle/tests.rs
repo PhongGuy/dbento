@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 
+use dbento_testkit::potluck::GIT_CONFIG;
+
 use super::*;
 use crate::team::{Binding, OpenConflict, SyncOutcome, sync_once};
 
@@ -30,7 +32,7 @@ impl Fx {
         };
         let root = fx.dir.path();
         fs::create_dir(root.join("home")).unwrap();
-        fs::write(root.join("gitconfig"), "").unwrap();
+        fs::write(root.join("gitconfig"), GIT_CONFIG).unwrap();
         fx.git(root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
         fx.git(root, &["clone", "-q", "origin.git", "mate"]);
         let mate = root.join("mate");

@@ -30,9 +30,10 @@ impl PilotTeam {
             "DBENTO_STATE_DIR": self.state,
             "DBENTO_TEST_TEAM_TOKEN": self.token,
             "PATH": "/usr/bin:/bin",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
         });
+        for (name, value) in potluck::GIT_ENV {
+            args["env"][name] = value.into();
+        }
         args
     }
     pub fn origin_show(&self, rel: &str) -> Option<String> {

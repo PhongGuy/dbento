@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    Color, Engine, HistoryEntry, HistoryFilter, HistoryOutcome, HistorySource, Workspace,
+    Engine, HistoryEntry, HistoryFilter, HistoryOutcome, HistorySource, Workspace,
     line_comment_ends, line_comment_starts,
 };
 use gpui_kit::assets::IconName;
@@ -26,10 +26,10 @@ use crate::completion::{Tok, TokKind, lex};
 use crate::history::HistoryLog;
 use crate::pick_row::{ConnectionPick, dot_slot, pick_row, pickable_connections};
 use crate::results_pane::format_rows;
-use crate::row_color::tag_mark;
+use crate::row_color::{Tag, tag_dot};
 use crate::run_target::ends_inside_a_line;
 use crate::scroll::scroll_list;
-use crate::sidebar::{Sidebar, color_name};
+use crate::sidebar::Sidebar;
 use crate::status_bar::{first_line, format_elapsed};
 use crate::theme;
 use crate::ui::{self, Icons};
@@ -240,10 +240,7 @@ impl HistoryPanel {
                     || every_line(entry.sql()),
                     |c| one_line(c.engine(), entry.sql()),
                 );
-                // A name that no longer resolves fails closed: its dot reads as production.
-                let tag = conn.map_or(Tag::Unknown, |c| {
-                    c.effective_color().map_or(Tag::None, Tag::Color)
-                });
+                let tag = Tag::of(conn.as_deref());
                 let detail: SharedString = format!(
                     "{} \u{b7} {} \u{b7} {}",
                     entry.connection(),
@@ -281,7 +278,7 @@ impl HistoryPanel {
                             .gap_1p5()
                             .min_w_0()
                             .child(glyph)
-                            .child(tag_dot(ix, tag))
+                            .child(tag_dot("history-dot", ix, tag))
                             .child(
                                 div()
                                     .min_w_0()
@@ -409,28 +406,6 @@ fn comment_starts(engine: Engine, sql: &str) -> Option<Vec<usize>> {
 fn every_line(sql: &str) -> String {
     let lines = sql.lines().map(str::trim).filter(|l| !l.is_empty());
     lines.collect::<Vec<_>>().join(" ")
-}
-
-// A row's connection tag: its colour, none, or a name the workspace no longer resolves.
-#[derive(Clone, Copy)]
-enum Tag {
-    Color(Color),
-    None,
-    Unknown,
-}
-
-// The connection's tag before the SQL; an untagged row keeps the 8 px slot so the SQL aligns.
-fn tag_dot(ix: usize, tag: Tag) -> AnyElement {
-    let (label, color) = match tag {
-        Tag::Color(c) => (color_name(c), c),
-        Tag::Unknown => ("unknown", Color::Red),
-        Tag::None => return tag_mark(None).into_any_element(),
-    };
-    tag_mark(Some(color))
-        .id(("history-dot", ix))
-        .aria_label(label)
-        .test_support()
-        .into_any_element()
 }
 
 // The filter menu: "all connections" at 0, then each connection in workspace order as the

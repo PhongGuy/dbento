@@ -1,5 +1,5 @@
-//! Hermetic git sandboxes: every git call and GitOptions built here reads an empty global
-//! config, no system config and a home inside the sandbox.
+//! Hermetic git sandboxes: every git call and GitOptions built here reads a global config
+//! that only turns background work off, no system config and a home inside the sandbox.
 #![allow(dead_code)]
 
 #[cfg(unix)]
@@ -16,6 +16,7 @@ use dbento_core::{
     BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, OpenConflict, Settle, StatePaths,
     TeamFile, TeamResolveError, team_resolve,
 };
+use dbento_testkit::potluck::GIT_CONFIG;
 use tempfile::TempDir;
 
 pub struct Sandbox {
@@ -26,7 +27,7 @@ impl Sandbox {
     pub fn new() -> Sandbox {
         let dir = TempDir::new().expect("tempdir");
         fs::create_dir(dir.path().join("home")).expect("home");
-        fs::write(dir.path().join("gitconfig"), "").expect("gitconfig");
+        fs::write(dir.path().join("gitconfig"), GIT_CONFIG).expect("gitconfig");
         Sandbox { dir }
     }
 
@@ -37,6 +38,11 @@ impl Sandbox {
     pub fn env(&self) -> Vec<(OsString, OsString)> {
         vec![
             ("HOME".into(), self.path().join("home").into()),
+            // A machine that sets this has its `git/ignore` there, whatever HOME says.
+            (
+                "XDG_CONFIG_HOME".into(),
+                self.path().join("home/.config").into(),
+            ),
             (
                 "GIT_CONFIG_GLOBAL".into(),
                 self.path().join("gitconfig").into(),
@@ -161,7 +167,12 @@ pub fn binding(dir: &Path) -> dbento_core::Binding {
 impl Sandbox {
     /// Give the sandbox's global git config a user identity.
     pub fn set_identity(&self, name: &str, email: &str) {
-        let text = format!("[user]\n\tname = {name}\n\temail = {email}\n");
+        self.configure(&format!("[user]\n\tname = {name}\n\temail = {email}\n"));
+    }
+
+    /// Make `more` all that the sandbox's global git config has beyond [`GIT_CONFIG`].
+    pub fn configure(&self, more: &str) {
+        let text = format!("{GIT_CONFIG}{more}");
         fs::write(self.path().join("gitconfig"), text).expect("gitconfig");
     }
 
@@ -243,7 +254,7 @@ impl Sandbox {
     /// Whether a clone made now would be the first clone of [`Sandbox::origin`].
     #[cfg(unix)]
     fn is_as_seeded(&self) -> bool {
-        fs::read(self.path().join("gitconfig")).expect("gitconfig") == b""
+        fs::read(self.path().join("gitconfig")).expect("gitconfig") == GIT_CONFIG.as_bytes()
             && Tree::read(&self.path().join("origin.git")) == seeded().origin
     }
 
@@ -375,11 +386,11 @@ enum Node {
 /// A folder held in memory, every path in it with its mode.
 #[cfg(unix)]
 #[derive(Clone, PartialEq)]
-struct Tree(BTreeMap<PathBuf, (u32, Node)>);
+pub struct Tree(BTreeMap<PathBuf, (u32, Node)>);
 
 #[cfg(unix)]
 impl Tree {
-    fn read(root: &Path) -> Tree {
+    pub fn read(root: &Path) -> Tree {
         let mut found = BTreeMap::new();
         let mut folders = vec![root.to_owned()];
         while let Some(folder) = folders.pop() {
