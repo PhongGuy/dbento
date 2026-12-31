@@ -1,0 +1,403 @@
+//! Records of the temporary files a [`Landing`](crate::Landing) makes among the user's own files,
+//! so that a later run can remove the ones a cut-off run left behind.
+//!
+//! A record is one small file in Dbento's own folder. It names one temporary file and stays locked
+//! while that file is in use. A lock ends with its process, so an unlocked record means a leftover.
+
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use tempfile::NamedTempFile;
+
+/// How the name of every temporary file starts. The export folder's sweep and quota know it too.
+pub(crate) const PREFIX: &str = ".dbento-export-";
+/// How many random characters follow. They are the proof that a file is the one recorded.
+pub(crate) const RANDOM: usize = 16;
+
+const SUFFIX: &str = ".rec";
+/// The first line of a record. A newer format gets another one, which this version leaves alone.
+const FIRST_LINE: &[u8] = b"dbento-temp 1\n";
+/// The longest record that is written or read.
+const MAX_RECORD: u64 = 64 * 1024;
+/// Covers the moment between making a record and locking it.
+const HALF_MADE: Duration = Duration::from_secs(60);
+/// How long a record waits for a file that is out of reach, as on an unplugged disk.
+const GIVEN_UP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The folder that holds the records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TempRecords {
+    dir: PathBuf,
+}
+
+/// What a [`TempRecords::sweep`] did.
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// How many leftovers were removed.
+    pub removed: usize,
+    /// The leftovers that could not be looked at or removed.
+    pub kept: Vec<KeptTemp>,
+}
+
+/// A leftover the system did not let go. Its path is for the user only, never for a log.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct KeptTemp {
+    /// The temporary file.
+    pub path: PathBuf,
+    /// The operating system's error.
+    pub source: io::Error,
+}
+
+type Lock<'a> = &'a dyn Fn(&File) -> Result<(), TryLockError>;
+
+/// What a sweep asks the system, so a test can answer instead.
+struct System<'a> {
+    now: SystemTime,
+    lock: Lock<'a>,
+    owner: &'a dyn Fn(&Path, &Metadata) -> u32,
+    remove: &'a dyn Fn(&Path) -> io::Result<()>,
+}
+
+impl TempRecords {
+    /// Records in `dir`, which is made when the first one is written.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Removes the temporary files that runs which were cut off left behind, best effort. Whatever
+    /// is in use, is not certainly Dbento's or cannot be checked is kept. Blocks on every disk
+    /// that has a leftover.
+    pub fn sweep(&self) -> Swept {
+        self.sweep_with(&System {
+            now: SystemTime::now(),
+            lock: &File::try_lock,
+            owner: &owner,
+            remove: &|path| fs::remove_file(path),
+        })
+    }
+
+    fn sweep_with(&self, system: &System<'_>) -> Swept {
+        let mut swept = Swept::default();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let stem = name.to_str().and_then(|n| n.strip_suffix(SUFFIX));
+            if stem.is_some_and(is_random) {
+                sweep_one(&entry.path(), system, &mut swept);
+            }
+        }
+        swept
+    }
+
+    /// Makes a temporary file in `folder` with `open`, each name recorded before its file is
+    /// there. The file comes without a record when none can be written.
+    pub(crate) fn make_in(
+        &self,
+        builder: &tempfile::Builder<'_, '_>,
+        folder: &Path,
+        open: impl Fn(&Path) -> io::Result<File>,
+    ) -> io::Result<(NamedTempFile, Option<Record>)> {
+        let mut record = None;
+        let tmp = builder.make_in(folder, |path| {
+            let noted = self.record(path, &File::try_lock);
+            match open(path) {
+                Ok(file) => {
+                    record = noted;
+                    Ok(file)
+                }
+                // What is at the path now may be somebody else's file.
+                Err(e) => {
+                    if let Some(noted) = noted {
+                        noted.discard();
+                    }
+                    Err(e)
+                }
+            }
+        })?;
+        Ok((tmp, record))
+    }
+
+    /// A locked record on the disk for `temp`, a path where nothing is yet.
+    fn record(&self, temp: &Path, lock: Lock<'_>) -> Option<Record> {
+        let temp = fs::canonicalize(temp.parent()?)
+            .ok()?
+            .join(temp.file_name()?);
+        let text = record_text(&temp)?;
+        let mut dir = DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(&self.dir).ok()?;
+
+        let record = self.claim(&temp, lock)?;
+        // The record has to outlive a power cut that the temporary file outlives.
+        let written = (&record.file)
+            .write_all(&text)
+            .and_then(|()| record.file.sync_all())
+            .and_then(|()| sync_folder(&self.dir));
+        if written.is_err() {
+            record.discard();
+            return None;
+        }
+        Some(record)
+    }
+
+    /// A new, empty record that this process holds locked.
+    fn claim(&self, temp: &Path, lock: Lock<'_>) -> Option<Record> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("").suffix(SUFFIX).rand_bytes(RANDOM);
+        builder.disable_cleanup(true);
+        // A sweep may look at the new file before it is locked, or have removed it already.
+        for _ in 0..8 {
+            let made = builder.make_in(&self.dir, |path| {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options.open(path)
+            });
+            let (file, path) = made.ok()?.into_parts();
+            let record = Record {
+                file,
+                path: path.to_path_buf(),
+                temp: temp.to_owned(),
+            };
+            match lock(&record.file) {
+                Ok(()) if is_at(&record.file, &record.path) => return Some(record),
+                Ok(()) | Err(TryLockError::WouldBlock) => record.discard(),
+                Err(TryLockError::Error(_)) => {
+                    record.discard();
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The record of one temporary file, locked while this value lives. Dropped, it is removed if the
+/// temporary file is gone and left for a sweep if not.
+#[derive(Debug)]
+pub(crate) struct Record {
+    file: File,
+    path: PathBuf,
+    temp: PathBuf,
+}
+
+impl Record {
+    /// Gives the record up because its path is not known to be Dbento's file.
+    fn discard(self) {
+        // Emptied first, so it names nothing even if it cannot be removed.
+        let _ = self.file.set_len(0);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        let gone = fs::symlink_metadata(&self.temp);
+        if gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            let _ = fs::remove_file(&self.path);
+        }
+        // By hand, since a program being started at this moment has a copy of the handle until
+        // it runs, and a record that is left would look in use.
+        let _ = self.file.unlock();
+    }
+}
+
+/// Removes the leftover the record at `path` names, and the record, if every rule allows it.
+fn sweep_one(path: &Path, system: &System<'_>, swept: &mut Swept) {
+    // lstat first, so a link or a pipe is not even opened.
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let Ok(file) = open_record(path) else {
+        return;
+    };
+    // A disk without locks cannot say what is in use, so everything there is kept.
+    if (system.lock)(&file).is_err() {
+        return;
+    }
+    // A record that was given up meanwhile may name somebody else's file. The lock is held until
+    // the record is gone, so no other sweep acts on it too.
+    if is_at(&file, path) && is_done(path, &file, system, swept) {
+        let _ = fs::remove_file(path);
+    }
+    let _ = file.unlock();
+}
+
+/// What a record says.
+enum Content {
+    /// It was cut off before it was whole, so no temporary file was made.
+    HalfMade,
+    /// Another version wrote it, or something else did.
+    Unknown,
+    /// It names this file.
+    Temp(PathBuf),
+}
+
+/// Whether the locked record `file` has served, after removing the leftover it names.
+fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    // A time that cannot be read or lies ahead is not trusted, so everything is kept.
+    let written = meta.modified().ok();
+    let Some(age) = written.and_then(|t| system.now.duration_since(t).ok()) else {
+        return false;
+    };
+    let mut text = Vec::new();
+    if file.take(MAX_RECORD + 1).read_to_end(&mut text).is_err() {
+        return false;
+    }
+    match content(&text) {
+        Content::HalfMade => age >= HALF_MADE,
+        Content::Unknown => age >= GIVEN_UP,
+        Content::Temp(temp) => {
+            let owner = (system.owner)(path, &meta);
+            match remove_temp(&temp, owner, system) {
+                Ok(true) => {
+                    swept.removed += 1;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(source) => swept.kept.push(KeptTemp { path: temp, source }),
+            }
+            age >= GIVEN_UP
+        }
+    }
+}
+
+/// Removes the leftover at `temp`; false when a rule keeps it or it is out of reach.
+fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> io::Result<bool> {
+    let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
+        return Ok(false);
+    };
+    if !is_temp_name(name) {
+        return Ok(false);
+    }
+    // The folder must still be the real one that was recorded, with no link on the way. This
+    // refuses a relative path too.
+    if !fs::canonicalize(folder).is_ok_and(|real| real.join(name).as_os_str() == temp.as_os_str()) {
+        return Ok(false);
+    }
+    let removed = fs::symlink_metadata(temp).and_then(|meta| {
+        if !meta.is_file() || (system.owner)(temp, &meta) != owner {
+            return Ok(false);
+        }
+        (system.remove)(temp).map(|()| true)
+    });
+    match removed {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        removed => removed,
+    }
+}
+
+/// Whether `name` is, as a whole, one a landing gives its temporary file.
+fn is_temp_name(name: &OsStr) -> bool {
+    let random = name.to_str().and_then(|n| n.strip_prefix(PREFIX));
+    random.is_some_and(is_random)
+}
+
+fn is_random(text: &str) -> bool {
+    text.len() == RANDOM && text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The whole record for `temp`; none when it could not be read back.
+fn record_text(temp: &Path) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    let path = std::os::unix::ffi::OsStrExt::as_bytes(temp.as_os_str());
+    #[cfg(not(unix))]
+    let path = temp.to_str()?.as_bytes();
+    let text = [FIRST_LINE, path, b"\n"].concat();
+    (text.len() as u64 <= MAX_RECORD).then_some(text)
+}
+
+/// Reads a record's text back. A path may itself have line breaks, so only the last one ends it.
+fn content(text: &[u8]) -> Content {
+    if text.len() as u64 > MAX_RECORD {
+        return Content::Unknown;
+    }
+    let Some(path) = text.strip_prefix(FIRST_LINE) else {
+        let whole_line = text.contains(&b'\n');
+        return if whole_line {
+            Content::Unknown
+        } else {
+            Content::HalfMade
+        };
+    };
+    let Some(path) = path.strip_suffix(b"\n") else {
+        return Content::HalfMade;
+    };
+    #[cfg(unix)]
+    let path = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
+    #[cfg(not(unix))]
+    let Ok(path) = std::str::from_utf8(path) else {
+        return Content::Unknown;
+    };
+    Content::Temp(path.into())
+}
+
+/// Opens a record for a sweep. Never follows a link, nor waits for a pipe that took its place. For
+/// writing too, as a lock on a network disk needs that.
+fn open_record(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn sync_folder(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+// Windows opens no folder as a file.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn sync_folder(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn owner(_: &Path, meta: &Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::uid(meta)
+}
+
+// std tells no owner here, so every file has the same one.
+#[cfg(not(unix))]
+fn owner(_: &Path, _: &Metadata) -> u32 {
+    0
+}
+
+/// Whether `path` still names `file` itself.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |m: Metadata| (m.dev(), m.ino());
+    let now = fs::symlink_metadata(path).map(id).ok();
+    now.is_some() && now == file.metadata().map(id).ok()
+}
+
+#[cfg(not(unix))]
+fn is_at(_: &File, path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(test)]
+mod tests;

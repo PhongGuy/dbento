@@ -20,8 +20,8 @@ pub use file_open::{
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
 pub use dbento_workspace::{
-    FieldKind as LoginFieldKind, LandError, Landing, MASK_VERSION, Over, WITHHELD, busy_hint,
-    refuse_database, shown as shown_field,
+    FieldKind as LoginFieldKind, KeptTemp, LandError, Landing, MASK_VERSION, Over, Swept,
+    TempRecords, WITHHELD, busy_hint, refuse_database, shown as shown_field,
 };
 #[doc(hidden)]
 pub use session::{refuse_login_host, withheld::login_shown};

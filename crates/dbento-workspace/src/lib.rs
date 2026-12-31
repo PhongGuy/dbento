@@ -24,6 +24,7 @@ mod mongo_uri;
 mod secret_key;
 mod secret_pin;
 mod spec;
+mod temp_records;
 mod workspace;
 
 pub use ai::{AiConfig, HiddenColumn};
@@ -48,6 +49,8 @@ pub use secret_key::{BoundId, CaUnbound, SecretKey};
 pub use secret_key::{CaBinding, Slot};
 pub use secret_pin::SecretPin;
 pub use spec::{ConnectionSpec, ProxySpec, SshSpec};
+#[doc(hidden)]
+pub use temp_records::{KeptTemp, Swept, TempRecords};
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, Engine, Folder, InitError, MAX_QUERY_FILE_BYTES,
     OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretSource,

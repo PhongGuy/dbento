@@ -172,6 +172,16 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the look on Unix, which keeps what it opens",
     ),
     (
+        "dbento-workspace/src/landing.rs",
+        1,
+        "a landing's own new temporary file",
+    ),
+    (
+        "dbento-workspace/src/temp_records.rs",
+        3,
+        "Dbento's own records of temporary files, and their folder",
+    ),
+    (
         "dbento-workspace/src/workspace.rs",
         3,
         "dbento.toml and the folder of a saved script",

@@ -1,0 +1,684 @@
+use super::{Record, Swept, System, TempRecords};
+use std::cell::Cell;
+use std::fs::{self, File, Metadata, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const SECOND: Duration = Duration::from_secs(1);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const RECORD: &str = "0123456789abcDEF.rec";
+const TEMP: &str = ".dbento-export-0123456789abcDEF";
+
+/// A records folder and, beside it, a folder of the user's.
+struct Place {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    user: PathBuf,
+    records: TempRecords,
+}
+
+fn place() -> Place {
+    let dir = tempfile::tempdir().unwrap();
+    // macOS has its temporary folder behind a link.
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (state, user) = (root.join("temp-files"), root.join("user"));
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&user).unwrap();
+    Place {
+        records: TempRecords::new(&state),
+        _dir: dir,
+        state,
+        user,
+    }
+}
+
+impl Place {
+    /// A record with `content`, as a run cut off `age` ago left it.
+    fn left(&self, content: &str, age: Duration) -> PathBuf {
+        let path = self.state.join(RECORD);
+        fs::write(&path, content).unwrap();
+        set_time(&path, SystemTime::now() - age);
+        path
+    }
+
+    /// A temporary file and its record, as a run cut off a minute ago left them.
+    fn leftover(&self) -> (PathBuf, PathBuf) {
+        let temp = self.user.join(TEMP);
+        fs::write(&temp, "rows").unwrap();
+        let record = self.left(&content(&temp), 60 * SECOND);
+        (temp, record)
+    }
+}
+
+fn content(temp: &Path) -> String {
+    format!("dbento-temp 1\n{}\n", temp.to_str().unwrap())
+}
+
+fn set_time(path: &Path, time: SystemTime) {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn real() -> System<'static> {
+    System {
+        now: SystemTime::now(),
+        lock: &File::try_lock,
+        owner: &|_, _| 0,
+        remove: &|path| fs::remove_file(path),
+    }
+}
+
+fn is_locked(record: &Path) -> bool {
+    let other = File::options().read(true).write(true).open(record).unwrap();
+    matches!(other.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+#[track_caller]
+fn did_nothing(swept: &Swept) {
+    assert_eq!(swept.removed, 0, "{swept:?}");
+    assert!(swept.kept.is_empty(), "{swept:?}");
+}
+
+fn builder() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(super::PREFIX).rand_bytes(super::RANDOM);
+    builder
+}
+
+fn open_new(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+fn record_of(place: &Place) -> (PathBuf, Record) {
+    let temp = place.user.join(TEMP);
+    let record = place.records.record(&temp, &File::try_lock).unwrap();
+    (temp, record)
+}
+
+// The sweep: what goes.
+
+#[test]
+fn a_leftover_and_its_record_are_removed_and_nothing_else() {
+    let place = place();
+    place.leftover();
+    fs::write(place.user.join("notes.csv"), "mine").unwrap();
+    let swept = place.records.sweep();
+    assert_eq!(swept.removed, 1, "{swept:?}");
+    assert!(swept.kept.is_empty(), "{swept:?}");
+    assert_eq!(names(&place.user), ["notes.csv"]);
+    assert_eq!(names(&place.state), [""; 0]);
+}
+
+#[test]
+fn what_a_cut_off_run_wrote_is_what_a_sweep_reads() {
+    let place = place();
+    let (tmp, record) = place
+        .records
+        .make_in(&builder(), &place.user, open_new)
+        .unwrap();
+    let record = record.unwrap();
+    // As when the process ends: no destructor runs and the system lets go of the lock.
+    record.file.unlock().unwrap();
+    assert_eq!(place.records.sweep().removed, 1);
+    assert!(!tmp.path().exists(), "the leftover stays");
+    assert_eq!(names(&place.state), [""; 0]);
+}
+
+#[test]
+fn a_missing_records_folder_has_nothing_to_sweep() {
+    let place = place();
+    did_nothing(&TempRecords::new(place.state.join("none")).sweep());
+}
+
+#[test]
+fn the_record_is_locked_until_the_leftover_is_gone() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    let seen = Cell::new(false);
+    let remove = |path: &Path| {
+        assert_eq!(path, temp);
+        seen.set(is_locked(&record));
+        fs::remove_file(path)
+    };
+    let swept = place.records.sweep_with(&System {
+        remove: &remove,
+        ..real()
+    });
+    assert_eq!(swept.removed, 1);
+    assert!(seen.get(), "the record was free while its file went");
+    assert!(!record.exists(), "the record stays");
+}
+
+// The sweep: what stays.
+
+#[test]
+fn a_file_in_use_is_kept() {
+    let place = place();
+    let (tmp, record) = place
+        .records
+        .make_in(&builder(), &place.user, open_new)
+        .unwrap();
+    did_nothing(&place.records.sweep());
+    assert!(tmp.path().exists(), "removed a live file");
+    assert!(record.unwrap().path.exists(), "removed a live record");
+}
+
+#[test]
+fn a_disk_without_locks_keeps_everything() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    set_time(&record, SystemTime::now() - 40 * DAY);
+    let lock = |_: &File| Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
+    did_nothing(&place.records.sweep_with(&System {
+        lock: &lock,
+        ..real()
+    }));
+    assert!(temp.exists() && record.exists(), "removed without a lock");
+}
+
+// A record given up between the open and the lock may name a file that is not Dbento's.
+#[test]
+fn a_record_that_went_before_it_was_locked_counts_for_nothing() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    let lock = |file: &File| {
+        fs::remove_file(&record).unwrap();
+        file.try_lock()
+    };
+    did_nothing(&place.records.sweep_with(&System {
+        lock: &lock,
+        ..real()
+    }));
+    assert!(temp.exists(), "removed for a record that is gone");
+}
+
+#[test]
+fn a_record_of_a_newer_version_is_kept_until_it_is_old() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    fs::write(&temp, "rows").unwrap();
+    for first in ["dbento-temp 2", "dbento-temp 1 ", "something"] {
+        let text = format!("{first}\n{}\n", temp.to_str().unwrap());
+        let record = place.left(&text, DAY);
+        did_nothing(&place.records.sweep());
+        assert!(record.exists(), "dropped {first:?}");
+        place.left(&text, 31 * DAY);
+        did_nothing(&place.records.sweep());
+        assert!(!record.exists(), "kept {first:?}");
+        assert!(temp.exists(), "removed the file of {first:?}");
+    }
+}
+
+#[test]
+fn a_record_cut_off_halfway_goes_after_a_minute_and_its_file_stays() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    fs::write(&temp, "rows").unwrap();
+    let whole = content(&temp);
+    for text in [
+        "",
+        "dbento",
+        "dbento-temp 1",
+        "dbento-temp 1\n",
+        whole.trim_end(),
+    ] {
+        let record = place.left(text, 50 * SECOND);
+        did_nothing(&place.records.sweep());
+        assert!(record.exists(), "dropped {text:?} at once");
+        place.left(text, 61 * SECOND);
+        did_nothing(&place.records.sweep());
+        assert!(!record.exists(), "kept {text:?}");
+        assert!(temp.exists(), "removed the file of {text:?}");
+    }
+}
+
+#[test]
+fn a_record_too_long_to_read_is_kept() {
+    let place = place();
+    let long = place.user.join("x".repeat(70 * 1024)).join(TEMP);
+    let record = place.left(&content(&long), DAY);
+    did_nothing(&place.records.sweep());
+    assert!(record.exists(), "taken for one cut off halfway");
+}
+
+#[test]
+fn a_file_without_exactly_our_name_is_kept() {
+    for name in [
+        "notes.csv",
+        ".dbento-export-",
+        ".dbento-export-0123456789abcDE",
+        ".dbento-export-0123456789abcDEFa",
+        ".dbento-export-0123456789abcDE_",
+        ".dbento-export-0123456789abcD\u{e9}",
+        ".dbento-export-0123456789abcDEF.csv",
+        ".Dbento-export-0123456789abcDEF",
+        "a.dbento-export-0123456789abcDEF",
+    ] {
+        let place = place();
+        let temp = place.user.join(name);
+        fs::write(&temp, "mine").unwrap();
+        let record = place.left(&content(&temp), DAY);
+        did_nothing(&place.records.sweep());
+        assert!(temp.exists(), "removed {name}");
+        assert!(record.exists(), "dropped the record of {name}");
+    }
+}
+
+#[test]
+fn a_folder_with_our_name_is_kept() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    fs::create_dir(&temp).unwrap();
+    let record = place.left(&content(&temp), DAY);
+    did_nothing(&place.records.sweep());
+    assert!(temp.exists() && record.exists(), "a folder is no leftover");
+}
+
+#[test]
+fn a_file_of_another_user_is_kept() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
+    did_nothing(&place.records.sweep_with(&System {
+        owner: &owner,
+        ..real()
+    }));
+    assert!(temp.exists() && record.exists(), "removed another user's");
+}
+
+#[test]
+fn a_missing_file_keeps_its_record_for_thirty_days() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    let record = place.left(&content(&temp), 29 * DAY);
+    did_nothing(&place.records.sweep());
+    assert!(record.exists(), "its disk may only be unplugged");
+    place.left(&content(&temp), 31 * DAY);
+    did_nothing(&place.records.sweep());
+    assert!(!record.exists(), "kept for ever");
+}
+
+#[test]
+fn a_record_from_the_future_is_kept_with_its_file() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    set_time(&record, SystemTime::now() + DAY);
+    did_nothing(&place.records.sweep());
+    assert!(temp.exists() && record.exists(), "trusted a wrong clock");
+}
+
+#[test]
+fn other_files_in_the_records_folder_are_kept() {
+    let place = place();
+    let others = ["0123456789abcDEF.txt", "notes.rec", "0123456789abcDEF"];
+    for name in others {
+        let path = place.state.join(name);
+        fs::write(&path, "").unwrap();
+        set_time(&path, SystemTime::now() - 40 * DAY);
+    }
+    did_nothing(&place.records.sweep());
+    assert_eq!(names(&place.state).len(), others.len());
+}
+
+#[test]
+fn a_file_that_cannot_be_removed_is_told_and_keeps_its_record() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    let sweep = |kind: io::ErrorKind| {
+        let remove = move |_: &Path| Err(kind.into());
+        place.records.sweep_with(&System {
+            remove: &remove,
+            ..real()
+        })
+    };
+    let swept = sweep(io::ErrorKind::PermissionDenied);
+    assert_eq!(swept.removed, 0);
+    let [kept] = &swept.kept[..] else {
+        panic!("{swept:?}");
+    };
+    assert_eq!(kept.path, temp);
+    assert_eq!(kept.source.kind(), io::ErrorKind::PermissionDenied);
+    assert!(record.exists(), "the next sweep cannot try again");
+    did_nothing(&sweep(io::ErrorKind::NotFound));
+    did_nothing(&sweep(io::ErrorKind::NotADirectory));
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    #[test]
+    fn a_link_with_our_name_is_kept_and_not_followed() {
+        let place = place();
+        let (own, temp) = (place.user.join("own.csv"), place.user.join(TEMP));
+        fs::write(&own, "mine").unwrap();
+        symlink(&own, &temp).unwrap();
+        let record = place.left(&content(&temp), DAY);
+        did_nothing(&place.records.sweep());
+        assert!(fs::symlink_metadata(&temp).is_ok(), "removed the link");
+        assert!(own.exists() && record.exists(), "followed the link");
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_is_not_followed() {
+        let place = place();
+        let (temp, record) = place.leftover();
+        let moved = place.user.with_file_name("moved");
+        fs::rename(&place.user, &moved).unwrap();
+        symlink(&moved, &place.user).unwrap();
+        did_nothing(&place.records.sweep());
+        assert!(temp.exists() && record.exists(), "went through a link");
+    }
+
+    #[test]
+    fn a_relative_path_is_kept() {
+        let place = place();
+        let (temp, _) = place.leftover();
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let path = Path::new(&"../".repeat(depth)).join(temp.strip_prefix("/").unwrap());
+        assert!(path.exists(), "{path:?}");
+        let record = place.left(&content(&path), DAY);
+        did_nothing(&place.records.sweep());
+        assert!(temp.exists() && record.exists(), "took a relative path");
+    }
+
+    #[test]
+    fn a_link_among_the_records_is_not_read() {
+        let place = place();
+        let (temp, record) = place.leftover();
+        let elsewhere = place.user.join("record");
+        fs::rename(&record, &elsewhere).unwrap();
+        symlink(&elsewhere, &record).unwrap();
+        did_nothing(&place.records.sweep());
+        assert!(temp.exists() && elsewhere.exists(), "read through a link");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_entered_is_told() {
+        let place = place();
+        let (temp, record) = place.leftover();
+        let mode = |mode| fs::set_permissions(&place.user, fs::Permissions::from_mode(mode));
+        mode(0o600).unwrap();
+        let root = fs::symlink_metadata(&temp).is_ok();
+        let swept = (!root).then(|| place.records.sweep());
+        mode(0o700).unwrap();
+        // Root may enter any folder, so there is nothing to see as root.
+        let Some(swept) = swept else { return };
+        assert_eq!(swept.removed, 0);
+        assert_eq!(swept.kept.len(), 1, "{swept:?}");
+        assert_eq!(swept.kept[0].path, temp);
+        assert!(temp.exists() && record.exists(), "removed unseen");
+    }
+
+    #[test]
+    fn a_folder_replaced_by_a_file_is_not_told() {
+        let place = place();
+        let (_, record) = place.leftover();
+        fs::remove_dir_all(&place.user).unwrap();
+        fs::write(&place.user, "a file").unwrap();
+        did_nothing(&place.records.sweep());
+        assert!(record.exists(), "dropped too early");
+    }
+
+    #[test]
+    fn the_real_sweep_asks_the_system_who_owns_a_file() {
+        let place = place();
+        let (temp, _) = place.leftover();
+        let meta = fs::metadata(&temp).unwrap();
+        assert_eq!(super::super::owner(&temp, &meta), meta.uid());
+    }
+
+    #[test]
+    fn records_are_private() {
+        let place = place();
+        let dir = place.state.join("new");
+        let temp = place.user.join(TEMP);
+        let record = TempRecords::new(&dir)
+            .record(&temp, &File::try_lock)
+            .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&record.path), 0o600);
+    }
+
+    #[test]
+    fn a_record_that_may_not_reach_the_disk_is_given_up() {
+        let place = place();
+        let mode = |mode| fs::set_permissions(&place.state, fs::Permissions::from_mode(mode));
+        // Files can be made in it and removed, but it cannot be opened for the sync.
+        mode(0o300).unwrap();
+        let root = fs::read_dir(&place.state).is_ok();
+        let record = place
+            .records
+            .record(&place.user.join(TEMP), &File::try_lock);
+        mode(0o700).unwrap();
+        // Root may open any folder, so there is nothing to see as root.
+        if !root {
+            assert!(record.is_none(), "counted on a record that may be lost");
+            assert_eq!(names(&place.state), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_line_break_in_its_name_is_recorded_whole() {
+        let place = place();
+        let folder = place.user.join("a\nb\n");
+        fs::create_dir(&folder).unwrap();
+        let made = place.records.make_in(&builder(), &folder, open_new);
+        let (tmp, record) = made.unwrap();
+        record.unwrap().file.unlock().unwrap();
+        assert_eq!(place.records.sweep().removed, 1);
+        assert!(!tmp.path().exists(), "the leftover stays");
+    }
+
+    // macOS takes no such name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_name_is_not_unicode_is_recorded_whole() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let place = place();
+        let folder = place.user.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&folder).unwrap();
+        let made = place.records.make_in(&builder(), &folder, open_new);
+        let (tmp, record) = made.unwrap();
+        record.unwrap().file.unlock().unwrap();
+        assert_eq!(place.records.sweep().removed, 1);
+        assert!(!tmp.path().exists(), "the leftover stays");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_whose_name_is_not_unicode_is_not_recorded() {
+    use std::os::windows::ffi::OsStringExt as _;
+    let place = place();
+    let folder = place.user.join(std::ffi::OsString::from_wide(&[0xd800]));
+    fs::create_dir(&folder).unwrap();
+    let made = place.records.make_in(&builder(), &folder, open_new);
+    let (_tmp, record) = made.unwrap();
+    assert!(record.is_none(), "recorded a path that cannot be read back");
+}
+
+// Writing a record.
+
+#[test]
+fn the_record_is_whole_and_locked_before_the_file_is_made() {
+    let place = place();
+    let seen = Cell::new(0);
+    let open = |path: &Path| {
+        assert!(!path.exists(), "the file came first");
+        let [name] = &names(&place.state)[..] else {
+            panic!("no single record");
+        };
+        let record = place.state.join(name);
+        assert!(is_locked(&record), "the record is free");
+        let text = content(&place.user.join(path.file_name().unwrap()));
+        // Windows lets nobody read a locked file.
+        if cfg!(unix) {
+            assert_eq!(fs::read_to_string(&record).unwrap(), text);
+        }
+        assert_eq!(fs::metadata(&record).unwrap().len(), text.len() as u64);
+        seen.set(seen.get() + 1);
+        open_new(path)
+    };
+    let made = place.records.make_in(&builder(), &place.user, open);
+    let (tmp, record) = made.unwrap();
+    assert_eq!(seen.get(), 1);
+    assert!(tmp.path().exists() && record.is_some(), "not made");
+}
+
+#[test]
+fn a_name_that_is_taken_loses_its_record_and_another_is_tried() {
+    let place = place();
+    let stranger = std::cell::RefCell::new(None);
+    let open = |path: &Path| {
+        if stranger.borrow().is_none() {
+            fs::write(path, "mine").unwrap();
+            *stranger.borrow_mut() = Some(path.to_owned());
+        }
+        open_new(path)
+    };
+    let made = place.records.make_in(&builder(), &place.user, open);
+    let (tmp, record) = made.unwrap();
+    let record = record.unwrap();
+    let stranger = stranger.into_inner().unwrap();
+    assert_ne!(tmp.path(), stranger);
+    assert_eq!(names(&place.state).len(), 1, "the first record stays");
+    record.file.unlock().unwrap();
+    place.records.sweep();
+    assert_eq!(fs::read_to_string(&stranger).unwrap(), "mine");
+}
+
+#[test]
+fn a_file_that_cannot_be_made_leaves_no_record() {
+    let place = place();
+    let open = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+    let made = place.records.make_in(&builder(), &place.user, open);
+    assert_eq!(made.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(names(&place.state), [""; 0]);
+}
+
+// Even if the record itself cannot be removed, or a sweep has it open already.
+#[test]
+fn a_record_given_up_no_longer_names_the_file() {
+    let place = place();
+    let (temp, record) = record_of(&place);
+    fs::write(&temp, "mine").unwrap();
+    let copy = record.file.try_clone().unwrap();
+    assert!(copy.metadata().unwrap().len() > 0, "nothing was written");
+    record.discard();
+    assert_eq!(copy.metadata().unwrap().len(), 0);
+    assert_eq!(names(&place.state), [""; 0]);
+    assert!(temp.exists(), "removed a file that is not ours");
+}
+
+#[test]
+fn a_file_is_made_without_a_record_when_none_can_be_written() {
+    let place = place();
+    let blocked = place.state.join("a-file");
+    fs::write(&blocked, "").unwrap();
+    let records = TempRecords::new(&blocked);
+    let made = records.make_in(&builder(), &place.user, open_new);
+    let (tmp, record) = made.unwrap();
+    assert!(record.is_none(), "recorded in a file");
+    assert!(tmp.path().exists(), "the file is not made");
+}
+
+#[test]
+fn a_disk_without_locks_gets_no_record() {
+    let place = place();
+    let lock = |_: &File| Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
+    let temp = place.user.join(TEMP);
+    assert!(place.records.record(&temp, &lock).is_none());
+    assert_eq!(names(&place.state), [""; 0]);
+}
+
+#[test]
+fn a_record_a_sweep_looks_at_is_left_for_another_name() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    for (busy, made) in [(7, true), (8, false)] {
+        let tries = Cell::new(0);
+        let lock = |file: &File| {
+            tries.set(tries.get() + 1);
+            if tries.get() <= busy {
+                return Err(TryLockError::WouldBlock);
+            }
+            file.try_lock()
+        };
+        let record = place.records.record(&temp, &lock);
+        assert_eq!(record.is_some(), made, "after {busy}");
+        assert_eq!(tries.get(), 8);
+        assert_eq!(names(&place.state).len(), usize::from(made));
+    }
+}
+
+// A process that stood still for a minute may find that a sweep took its empty record.
+#[test]
+fn a_record_that_went_before_its_lock_is_made_again() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    let tries = Cell::new(0);
+    let lock = |file: &File| {
+        tries.set(tries.get() + 1);
+        if tries.get() == 1 {
+            let [name] = &names(&place.state)[..] else {
+                panic!("no single record");
+            };
+            fs::remove_file(place.state.join(name)).unwrap();
+        }
+        file.try_lock()
+    };
+    let record = place.records.record(&temp, &lock).unwrap();
+    assert_eq!(tries.get(), 2);
+    assert!(record.path.exists(), "locked a record that is gone");
+}
+
+// Letting go of a record.
+
+#[test]
+fn a_record_goes_once_its_file_is_gone() {
+    let place = place();
+    let (_, record) = record_of(&place);
+    assert_eq!(names(&place.state).len(), 1);
+    drop(record);
+    assert_eq!(names(&place.state), [""; 0]);
+}
+
+#[test]
+fn a_record_whose_file_is_still_there_is_left_for_a_sweep() {
+    let place = place();
+    let (temp, record) = record_of(&place);
+    fs::write(&temp, "rows").unwrap();
+    drop(record);
+    assert_eq!(names(&place.state).len(), 1, "the file is lost track of");
+    assert_eq!(place.records.sweep().removed, 1);
+    assert!(!temp.exists(), "the leftover stays");
+}
+
+// A program being started has a copy of every handle until it runs.
+#[test]
+fn a_copy_of_the_handle_does_not_keep_the_lock() {
+    let place = place();
+    let (temp, record) = record_of(&place);
+    fs::write(&temp, "rows").unwrap();
+    let copy = record.file.try_clone().unwrap();
+    drop(record);
+    assert_eq!(place.records.sweep().removed, 1);
+    drop(copy);
+}
