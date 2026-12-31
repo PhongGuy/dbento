@@ -1,14 +1,38 @@
-use super::{Record, Swept, System, TempRecords};
-use std::cell::Cell;
+use super::{Record, Step, Swept, System, TempRecords};
+use crate::{LandError, Landing, Over};
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, Metadata, TryLockError};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 const SECOND: Duration = Duration::from_secs(1);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RECORD: &str = "0123456789abcDEF.rec";
 const TEMP: &str = ".dbento-export-0123456789abcDEF";
+
+type OnStep = Box<dyn Fn(Step, &Path) -> io::Result<()>>;
+
+thread_local! {
+    static ON_STEP: RefCell<Option<OnStep>> = const { RefCell::new(None) };
+}
+
+/// Called by the product's own code as each step starts; an error makes the step fail.
+pub(crate) fn step(step: Step, path: &Path) -> io::Result<()> {
+    ON_STEP.with_borrow(|on_step| on_step.as_ref().map_or(Ok(()), |f| f(step, path)))
+}
+
+/// Lands `landing` with `f` called at each step.
+fn land_watched(
+    landing: Landing,
+    f: impl Fn(Step, &Path) -> io::Result<()> + 'static,
+) -> Result<(), LandError> {
+    ON_STEP.set(Some(Box::new(f)));
+    let landed = landing.land();
+    ON_STEP.set(None);
+    landed
+}
 
 /// A records folder and, beside it, a folder of the user's.
 struct Place {
@@ -49,6 +73,22 @@ impl Place {
         let record = self.left(&content(&temp), 60 * SECOND);
         (temp, record)
     }
+}
+
+/// A recorded landing at `a.csv` in the user's folder with "rows" written, and that path.
+fn landing(place: &Place, over: Over) -> (Landing, PathBuf) {
+    let to = place.user.join("a.csv");
+    let landing = Landing::begin_recorded(&to, over, false, Some(&place.records)).unwrap();
+    landing.file().write_all(b"rows").unwrap();
+    (landing, to)
+}
+
+/// The path of the only record there is.
+fn only_record(place: &Place) -> PathBuf {
+    let [name] = &names(&place.state)[..] else {
+        panic!("no single record");
+    };
+    place.state.join(name)
 }
 
 fn content(temp: &Path) -> String {
@@ -565,7 +605,7 @@ fn the_record_is_whole_and_locked_before_the_file_is_made() {
 #[test]
 fn a_name_that_is_taken_loses_its_record_and_another_is_tried() {
     let place = place();
-    let stranger = std::cell::RefCell::new(None);
+    let stranger = RefCell::new(None);
     let open = |path: &Path| {
         if stranger.borrow().is_none() {
             fs::write(path, "mine").unwrap();
@@ -696,23 +736,64 @@ fn a_record_goes_when_its_file_is_deleted_or_moved() {
 // then name the finished file.
 #[test]
 fn a_rename_is_synced_before_the_record_goes() {
+    for (over, fails) in [
+        (Over::Nothing, false),
+        (Over::Writable, false),
+        (Over::Nothing, true),
+    ] {
+        let place = place();
+        if over == Over::Writable {
+            fs::write(place.user.join("a.csv"), "old").unwrap();
+        }
+        let (landing, to) = landing(&place, over);
+        let temp = landing.temp_path().to_owned();
+        let record = only_record(&place);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (note, target) = (Rc::clone(&seen), to.clone());
+        let landed = land_watched(landing, move |step, folder| {
+            if step != Step::FolderSync {
+                return Ok(());
+            }
+            let whole = fs::read(&target).is_ok_and(|b| b == b"rows");
+            let held = record.exists() && is_locked(&record);
+            let now = (folder.to_owned(), whole, temp.exists(), held);
+            note.borrow_mut().push(now);
+            if fails {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+        landed.unwrap();
+        // One sync of the user's folder: the file moved, its old name gone, the record held.
+        assert_eq!(*seen.borrow(), [(place.user.clone(), true, false, true)]);
+        assert_eq!(
+            names(&place.state),
+            [""; 0],
+            "{over:?}, sync fails: {fails}"
+        );
+        assert_eq!(fs::read(&to).unwrap(), b"rows");
+    }
+}
+
+#[test]
+fn the_steps_of_a_landing_keep_their_order() {
     let place = place();
-    let to = place.user.join("a.csv");
-    let made = place.records.make_in(&place.user, open_new);
-    let seen = Cell::new(0);
-    let sync = |folder: &Path| {
-        assert_eq!(folder, place.user);
-        assert!(to.exists(), "synced before the rename");
-        let [name] = &names(&place.state)[..] else {
-            panic!("no single record");
-        };
-        assert!(is_locked(&place.state.join(name)), "the record is free");
-        seen.set(seen.get() + 1);
-        Err(io::ErrorKind::PermissionDenied.into())
-    };
-    made.unwrap().persist_with(&to, true, &sync).unwrap();
-    assert_eq!(seen.get(), 1);
-    assert_eq!(names(&place.state), [""; 0], "a failed sync kept it");
+    let (landing, _) = landing(&place, Over::Nothing);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let note = Rc::clone(&seen);
+    let landed = land_watched(landing, move |step, _| {
+        note.borrow_mut().push(step);
+        Ok(())
+    });
+    landed.unwrap();
+    let order = [
+        Step::TempSync,
+        Step::Check,
+        Step::Rename,
+        Step::FolderSync,
+        Step::Release,
+    ];
+    assert_eq!(*seen.borrow(), order);
 }
 
 // An unplugged disk looks just like this, and the file is back when it is.

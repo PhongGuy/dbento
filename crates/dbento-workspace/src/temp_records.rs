@@ -55,6 +55,26 @@ pub struct KeptTemp {
     pub source: io::Error,
 }
 
+/// The steps of a landing whose order keeps a finished file safe from a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    TempSync,
+    Check,
+    Rename,
+    FolderSync,
+    Release,
+}
+
+/// Called as each step starts, for a test to see it or make it fail.
+#[cfg(not(test))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn step(_: Step, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) use tests::step;
+
 type Lock<'a> = &'a dyn Fn(&File) -> Result<(), TryLockError>;
 
 /// What a sweep asks the system, so a test can answer instead.
@@ -218,21 +238,19 @@ impl Temp {
         self.path.as_deref().unwrap_or(Path::new(""))
     }
 
-    /// Renames the file to `to`, over a file there only if `replace` says so. On an error the
-    /// file is removed.
-    pub(crate) fn persist(self, to: &Path, replace: bool) -> io::Result<()> {
-        self.persist_with(to, replace, &sync_folder)
+    /// Syncs what was written.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        step(Step::TempSync, self.path())?;
+        self.file.sync_all()
     }
 
-    fn persist_with(
-        mut self,
-        to: &Path,
-        replace: bool,
-        sync: &dyn Fn(&Path) -> io::Result<()>,
-    ) -> io::Result<()> {
+    /// Renames the file to `to`, over a file there only if `replace` says so. On an error the
+    /// file is removed.
+    pub(crate) fn persist(mut self, to: &Path, replace: bool) -> io::Result<()> {
         let Some(path) = self.path.take() else {
             return Err(io::ErrorKind::NotFound.into());
         };
+        let _ = step(Step::Rename, to);
         let moved = if replace {
             path.persist(to)
         } else {
@@ -243,7 +261,7 @@ impl Temp {
                 if let Some(record) = self.record.take() {
                     // Before the record goes: after a power cut both could be back, and a sweep
                     // would remove the finished file. The file is there, so a failure is no error.
-                    let _ = sync(folder_of(to));
+                    let _ = sync_folder(folder_of(to));
                     record.release();
                 }
                 Ok(())
@@ -276,6 +294,7 @@ pub(crate) struct Record {
 impl Record {
     /// Removes the record, as its file is known to be gone.
     fn release(self) {
+        let _ = step(Step::Release, &self.path);
         let _ = fs::remove_file(&self.path);
     }
 
@@ -457,15 +476,13 @@ fn open_record(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-#[cfg(unix)]
+/// Syncs a folder's entries to the disk. Windows opens no folder as a file, so it does nothing
+/// there.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
 fn sync_folder(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-// Windows opens no folder as a file.
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-fn sync_folder(_: &Path) -> io::Result<()> {
+    step(Step::FolderSync, dir)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
 

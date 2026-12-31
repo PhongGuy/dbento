@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::file_look;
-use crate::temp_records::{PREFIX, Temp, TempRecords};
+use crate::temp_records::{PREFIX, Step, Temp, TempRecords, step};
 
 /// Which existing files a [`Landing`] may replace. A database file never is, whatever this says.
 #[non_exhaustive]
@@ -276,7 +276,7 @@ impl Landing {
             source,
         };
         // A sync can take long, so it comes before the check.
-        self.tmp.file().sync_all().map_err(io)?;
+        self.tmp.sync().map_err(io)?;
         let target = check(&self.given, self.over, self.follow)?;
         self.keep_attributes(&target)?;
         let moved = match fs::rename(&target.path, aside) {
@@ -301,7 +301,7 @@ impl Landing {
             source,
         };
         // A sync can take long, so it comes before the check, not between it and the rename.
-        self.tmp.file().sync_all().map_err(io)?;
+        self.tmp.sync().map_err(io)?;
         let target = check(dest, self.over, self.follow)?;
         self.keep_attributes(&target)?;
         let new = self.over == Over::Nothing;
@@ -380,6 +380,7 @@ const DATABASE_EXTENSIONS: [&str; 5] = ["db", "db3", "sqlite", "sqlite3", "duckd
 
 /// The checks of [`Landing`], which make and change nothing.
 fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
+    let _ = step(Step::Check, dest);
     let given = || dest.to_owned();
     let io = |source| LandError::Io {
         path: given(),
