@@ -11,12 +11,12 @@ use crate::private::renamed::{LITE, SIDE, called, carry, plan_of, rename_from, t
 use crate::private::{NOTE, RULES, bare, held, reads, stays};
 use crate::support::{Sandbox, read, write};
 
-const EXCLUDE: &str = ".git/info/exclude";
+pub(crate) const EXCLUDE: &str = ".git/info/exclude";
 /// Stands for the file that `core.excludesFile` names.
 const GLOBAL: &str = "global";
-const OLD: &str = "queries/pg/a.sql";
-const NEW: &str = "queries/scratch/a.sql";
-const MINE: &str = "edited in private\n";
+pub(crate) const OLD: &str = "queries/pg/a.sql";
+pub(crate) const NEW: &str = "queries/scratch/a.sql";
+pub(crate) const MINE: &str = "edited in private\n";
 
 /// Puts `text` into the rules `at` of `w`.
 fn rule(sb: &Sandbox, w: &Path, at: &str, text: &str) {
@@ -35,7 +35,7 @@ fn rule(sb: &Sandbox, w: &Path, at: &str, text: &str) {
 }
 
 /// Gives the team `path` from `w`, whatever hides it.
-fn force(sb: &Sandbox, w: &Path, path: &str, text: &str) {
+pub(crate) fn force(sb: &Sandbox, w: &Path, path: &str, text: &str) {
     write(w, path, text);
     sb.git(w, &["add", "-f", path]);
     synced(sb, w);
@@ -43,14 +43,14 @@ fn force(sb: &Sandbox, w: &Path, path: &str, text: &str) {
 }
 
 /// A synced workspace of the connection `pg` with the team's file [`OLD`].
-fn shared(sb: &Sandbox, rules: &str) -> PathBuf {
+pub(crate) fn shared(sb: &Sandbox, rules: &str) -> PathBuf {
     let w = called(sb, rules, "pg");
     force(sb, &w, OLD, "the team's\n");
     w
 }
 
 /// The same after `pg` became `scratch`, which a new rule hides, and the file was edited there.
-fn stuck(sb: &Sandbox) -> PathBuf {
+pub(crate) fn stuck(sb: &Sandbox) -> PathBuf {
     let w = shared(sb, "*.tmp\n");
     rename_from(sb, &w, "pg", "scratch");
     write(&w, EXCLUDE, "queries/scratch/\n");
@@ -868,17 +868,23 @@ mod stopped {
 
 /// The question as the app has it, which nothing but its own looks and polls can end.
 #[cfg(unix)]
-mod running {
+pub(crate) mod running {
     use std::time::Duration;
 
-    use dbento_core::{SyncState, TeamSync, team_carry_private};
+    use dbento_core::{SyncConfig, SyncState, SyncStatus, TeamSync, team_carry_private};
 
     use super::*;
+    use crate::gone::GONE;
     use crate::live::{Live, live, unconfirmed};
 
-    const OFTEN: Duration = Duration::from_millis(150);
+    pub(crate) const OFTEN: Duration = Duration::from_millis(150);
 
     fn open(l: &Live) -> (TeamSync, TeamDeletes) {
+        open_with(l, l.config().poll_every(OFTEN).silence(OFTEN))
+    }
+
+    /// A running sync that asks about [`OLD`], which is at [`NEW`] below a rule.
+    pub(crate) fn open_with(l: &Live, config: SyncConfig) -> (TeamSync, TeamDeletes) {
         write(&l.ws, "dbento.toml", &LITE.replace(".lite]", ".pg]"));
         write(&l.ws, OLD, "the team's\n");
         l.sb.git(&l.ws, &["add", "-A"]);
@@ -891,7 +897,7 @@ mod running {
         drop(hold);
         write(&l.ws, EXCLUDE, "queries/scratch/\n");
         write(&l.ws, NEW, MINE);
-        let sync = l.start(l.config().poll_every(OFTEN).silence(OFTEN));
+        let sync = l.start(config);
         let SyncState::Unconfirmed(asked) = l.seen.wait(0, unconfirmed).state else {
             unreachable!()
         };
@@ -930,12 +936,13 @@ mod running {
     fn deleting_the_private_copy_is_no_answer() {
         let l = live("write");
         let (sync, _) = open(&l);
-        fs::remove_file(l.ws.join(NEW)).unwrap();
         let from = l.seen.mark();
-        std::thread::sleep(OFTEN * 6);
-        assert_eq!(l.seen.count(from, |s| !unconfirmed(s)), 0, "it was lost");
-        assert!(l.origin_show(OLD).is_some());
+        fs::remove_file(l.ws.join(NEW)).unwrap();
+        // The question says so once a look has found it gone, and no later look ends it.
+        let told = |s: &SyncStatus| matches!(&s.state, SyncState::Unconfirmed(q) if q.to_string().contains(GONE));
+        crate::gone::running::settles(&l, from, told);
         drop(sync);
+        assert!(l.origin_show(OLD).is_some(), "the last sync deleted it");
     }
 }
 

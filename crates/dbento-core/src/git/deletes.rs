@@ -17,7 +17,7 @@ use super::land::{
     Change, Entry, begin, changes, forget, nobody, recorded, steady, take_back, undo_landing,
 };
 use super::lock::repo_lock;
-use super::private::{Stuck, read};
+use super::private::{At, Stuck, back as note_back, read};
 use super::push::Tips;
 use super::rules::{GITIGNORE, OldRules, is_rules};
 use super::shape::{
@@ -73,14 +73,16 @@ impl TeamDeletes {
         self.deletes.iter().map(|(path, _)| lossy(path)).collect()
     }
 
-    /// The same without those that are at a new name in the folder `dir`, where a rule kept them when
-    /// this was asked. Only the question asked anew tells whether that still holds.
-    pub(crate) fn not_moved(&self, dir: &Path) -> Vec<String> {
-        let is_there = |path: &[u8]| {
-            let mut stuck = self.stuck.iter();
-            stuck.any(|s| s.from == path && is_plain_file(dir, &s.to))
-        };
-        let paths = self.deletes.iter().filter(|(path, _)| !is_there(path));
+    /// Whether any of them moved to where a rule keeps it here. Only the question asked anew tells
+    /// whether that still holds.
+    pub(crate) fn has_moved(&self) -> bool {
+        !self.stuck.is_empty()
+    }
+
+    /// Those of [`paths`](TeamDeletes::paths) that did not move so.
+    pub(crate) fn not_moved(&self) -> Vec<String> {
+        let is_stuck = |path: &[u8]| self.stuck.iter().any(|s| s.from == path);
+        let paths = self.deletes.iter().filter(|(path, _)| !is_stuck(path));
         paths.map(|(path, _)| lossy(path)).collect()
     }
 
@@ -219,12 +221,13 @@ impl TeamDeletes {
         }
     }
 
-    /// The same with files that moved, each from where to where.
+    /// The same with files that moved, each from where to where, and what is there now.
     #[cfg(test)]
-    fn moved(mut self, stuck: &[(&str, &str)]) -> TeamDeletes {
-        let stuck = stuck.iter().map(|(from, to)| Stuck {
+    fn moved(mut self, stuck: &[(&str, &str, At)]) -> TeamDeletes {
+        let stuck = stuck.iter().map(|(from, to, at)| Stuck {
             from: from.as_bytes().to_vec(),
             to: to.as_bytes().to_vec(),
+            at: *at,
         });
         self.stuck = stuck.collect();
         self
@@ -422,28 +425,60 @@ impl TeamDeletes {
 
     /// Says where the files are that a rule keeps here under a new name, and how to share them there.
     fn fmt_stuck(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.stuck[..] {
-            [] => Ok(()),
-            [Stuck { from, to }] => {
-                // Beside other files the word would not say which.
-                let it = if self.missing() == 1 {
-                    "It".to_owned()
-                } else {
-                    few(&[lossy(from)])
-                };
+        let (here, gone): (Vec<&Stuck>, Vec<&Stuck>) =
+            self.stuck.iter().partition(|stuck| stuck.at == At::Copy);
+        // Beside other files the word would not say which.
+        let it = |from: &[u8]| {
+            if self.missing() == 1 {
+                "It".to_owned()
+            } else {
+                few(&[lossy(from)])
+            }
+        };
+        match here[..] {
+            [] => {}
+            [Stuck { from, to, .. }] => {
+                let it = it(from);
                 write!(
                     f,
                     "{it} is now {}, where a rule keeps it on this machine. To share it there, run \
                      git add -f on it, then sync. ",
                     few(&[lossy(to)])
-                )
+                )?;
             }
             [first, ..] => write!(
                 f,
                 "{} of them moved to where a rule keeps them on this machine, such as {}. To share \
                  those there, run git add -f on each, then sync. ",
-                self.stuck.len(),
+                here.len(),
                 few(&[lossy(&first.to)])
+            )?,
+        }
+        // Something else may have taken its place, so only an empty one is told.
+        let nothing = gone.iter().all(|stuck| stuck.at == At::Nothing);
+        match gone[..] {
+            [] => Ok(()),
+            [Stuck { from, to, .. }] => write!(
+                f,
+                "{} had moved to {}, where a rule kept it on this machine{}. ",
+                it(from),
+                few(&[lossy(to)]),
+                if nothing {
+                    ", and is no longer there"
+                } else {
+                    ""
+                }
+            ),
+            [first, ..] => write!(
+                f,
+                "{} of them had moved to where a rule kept them on this machine, such as {}{}. ",
+                gone.len(),
+                few(&[lossy(&first.to)]),
+                if nothing {
+                    ", and are no longer there"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -889,7 +924,7 @@ pub(super) fn before_save(
     let (gone, _) = missing(dir, &since, &now, &theirs, &sends.follows, &stuck);
     let loses = is_much(&counted(gone.iter().copied()), holds)
         && !gone.iter().all(|c| team_deleted(&theirs, &c.path));
-    // However few they are: the file is still here, so its delete is no choice of the user's.
+    // However few they are: the user moved the file and never chose to delete it for the team.
     let hides = gone
         .iter()
         .any(|c| !theirs.contains_key(&c.path) && stuck.iter().any(|stuck| stuck.from == c.path));
@@ -1214,6 +1249,8 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Brought
     }
     let stayed = take_back(dir, opts)?;
     let stayed = stayed.iter().map(|path| lossy(path)).collect();
+    // Their moves have ended, or deleting one of them now would ask again.
+    note_back(dir, opts);
     blocked(dir, &crossed, &HashSet::new(), stayed)?;
     back.extend(texts);
     back.sort_unstable();
@@ -1650,12 +1687,13 @@ mod tests {
 
     #[test]
     fn the_question_says_where_files_are_that_a_rule_keeps_here_and_its_code_does_not() {
+        use At::{Copy, Nothing, Other};
         let to = ["queries/scratch/a.sql", "queries/scratch/b.sql"];
         for (deletes, others, moved, says) in [
             (
                 &["q/a"][..],
                 &[][..],
-                &[("q/a", to[0])][..],
+                &[("q/a", to[0], Copy)][..],
                 "Syncing would delete q/a for the whole team. It is now queries/scratch/a.sql, where \
                  a rule keeps it on this machine. To share it there, run git add -f on it, then \
                  sync. Nothing was sent. Delete it for everyone, or bring it back?",
@@ -1663,7 +1701,7 @@ mod tests {
             (
                 &["q/a", "q/b"],
                 &[],
-                &[("q/a", to[0]), ("q/b", to[1])],
+                &[("q/a", to[0], Copy), ("q/b", to[1], Copy)],
                 "Syncing would delete 2 files for the whole team: q/a, q/b. 2 of them moved to where \
                  a rule keeps them on this machine, such as queries/scratch/a.sql. To share those \
                  there, run git add -f on each, then sync. Nothing was sent. Delete them for \
@@ -1672,7 +1710,7 @@ mod tests {
             (
                 &["q/a", "q/b"],
                 &[],
-                &[("q/b", to[1])],
+                &[("q/b", to[1], Copy)],
                 "Syncing would delete 2 files for the whole team: q/a, q/b. q/b is now \
                  queries/scratch/b.sql, where a rule keeps it on this machine. To share it there, \
                  run git add -f on it, then sync. Nothing was sent. Delete them for everyone, or \
@@ -1681,12 +1719,54 @@ mod tests {
             (
                 &["q/a"],
                 &["q/c"],
-                &[("q/a", to[0])],
+                &[("q/a", to[0], Copy)],
                 "2 files are missing here. Syncing would delete q/a for the whole team. The other \
                  one was changed or deleted by the team and stays as the team has it. q/a is now \
                  queries/scratch/a.sql, where a rule keeps it on this machine. To share it there, \
                  run git add -f on it, then sync. Nothing was sent. Delete it for everyone, or bring \
                  the files back?",
+            ),
+            (
+                &["q/a"],
+                &[],
+                &[("q/a", to[0], Nothing)],
+                "Syncing would delete q/a for the whole team. It had moved to \
+                 queries/scratch/a.sql, where a rule kept it on this machine, and is no longer \
+                 there. Nothing was sent. Delete it for everyone, or bring it back?",
+            ),
+            (
+                &["q/a"],
+                &[],
+                &[("q/a", to[0], Other)],
+                "Syncing would delete q/a for the whole team. It had moved to \
+                 queries/scratch/a.sql, where a rule kept it on this machine. Nothing was sent. \
+                 Delete it for everyone, or bring it back?",
+            ),
+            (
+                &["q/a", "q/b"],
+                &[],
+                &[("q/a", to[0], Nothing), ("q/b", to[1], Nothing)],
+                "Syncing would delete 2 files for the whole team: q/a, q/b. 2 of them had moved to \
+                 where a rule kept them on this machine, such as queries/scratch/a.sql, and are no \
+                 longer there. Nothing was sent. Delete them for everyone, or bring them back?",
+            ),
+            (
+                &["q/a", "q/b"],
+                &[],
+                &[("q/a", to[0], Nothing), ("q/b", to[1], Other)],
+                "Syncing would delete 2 files for the whole team: q/a, q/b. 2 of them had moved to \
+                 where a rule kept them on this machine, such as queries/scratch/a.sql. Nothing was \
+                 sent. Delete them for everyone, or bring them back?",
+            ),
+            (
+                &["q/a", "q/b"],
+                &[],
+                &[("q/a", to[0], Copy), ("q/b", to[1], Nothing)],
+                "Syncing would delete 2 files for the whole team: q/a, q/b. q/a is now \
+                 queries/scratch/a.sql, where a rule keeps it on this machine. To share it there, \
+                 run git add -f on it, then sync. q/b had moved to queries/scratch/b.sql, where a \
+                 rule kept it on this machine, and is no longer there. Nothing was sent. Delete \
+                 them for everyone, or bring them back?",
             ),
         ] {
             let plain = TeamDeletes::for_tests(deletes, others);

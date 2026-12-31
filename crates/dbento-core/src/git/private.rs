@@ -98,12 +98,72 @@ struct Moved {
     is_gone: bool,
 }
 
+/// The question about a file of the team's that left its old name for one where a rule keeps it here.
+/// Unlike [`Moved`] it outlives the copy at the new name, and lets nothing at that name through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    /// Its new name.
+    to: Vec<u8>,
+    /// Whether a rule was seen to keep the copy here. Otherwise that went before anyone looked, and the
+    /// rules of the day decide.
+    sure: bool,
+}
+
+/// Where the note writes a [`Kept`] that is sure, and one that is not: as a move to a path that no file
+/// of git's ever has, which older versions read as a move that never came.
+const SURE: &[u8] = b".git/dbento-kept/";
+const UNSURE: &[u8] = b".git/dbento-gone/";
+
+/// What is at the new name of a file that moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum At {
+    /// The file itself.
+    Copy,
+    Nothing,
+    /// Something else.
+    Other,
+}
+
 /// A file of the team's that moved with its connection to where a rule keeps it here, unlike before:
 /// a save would take it from the team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stuck {
     pub(super) from: Vec<u8>,
     pub(super) to: Vec<u8>,
+    pub(super) at: At,
+}
+
+/// Which moves [`Note::arrived`] is to judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Those {
+    All,
+    /// Those whose file is at its new name.
+    Copies,
+}
+
+/// A file of the team's that is no longer at its old name.
+struct LeftOld<'a> {
+    from: &'a [u8],
+    to: &'a [u8],
+    /// Whether it is at the new one.
+    is_copy: bool,
+    /// Whether a rule was seen to keep it here.
+    sure: bool,
+}
+
+impl LeftOld<'_> {
+    fn stuck(&self, dir: &Path) -> Result<Stuck, SyncError> {
+        let at = match spot(dir, self.to)? {
+            Spot::Missing => At::Nothing,
+            Spot::File if self.is_copy => At::Copy,
+            Spot::File | Spot::Folder | Spot::Other => At::Other,
+        };
+        Ok(Stuck {
+            from: self.from.to_vec(),
+            to: self.to.to_vec(),
+            at,
+        })
+    }
 }
 
 /// The files of the team's that moved to a name under which git does not take them as new.
@@ -112,6 +172,10 @@ pub(super) struct Arrived {
     /// Those that go along for the team, by their new names.
     pub(super) follow: Vec<Vec<u8>>,
     pub(super) stuck: Vec<Stuck>,
+    /// The old names of those that no rule keeps here.
+    free: Vec<Vec<u8>>,
+    /// The old and new names of those that one was seen to.
+    kept: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// How the user sent a file.
@@ -133,6 +197,9 @@ pub(super) struct Note {
     /// The team's files that move with their connection, by their new names. Nothing holds them back,
     /// so they are kept apart from what is private and found by the very bytes of the name.
     moved: BTreeMap<Vec<u8>, Moved>,
+    /// The files of the team's that no sync may delete unasked, by their old names: two of them may
+    /// come to have one new name.
+    kept: BTreeMap<Vec<u8>, Kept>,
     /// The files under an entry that are saved for the team, by their very names, until its branch has
     /// them. Until then the entries stay, and the user can take the files back.
     sent: BTreeMap<Vec<u8>, Sent>,
@@ -197,89 +264,113 @@ impl Note {
 
     /// Whether `path` is where a file of the team's was that has moved with its connection.
     pub(super) fn has_left(&self, path: &[u8]) -> bool {
-        self.moved.values().any(|m| m.is_gone && m.from == path)
+        let mut moved = self.moved.values();
+        self.kept.contains_key(path) || moved.any(|m| m.is_gone && m.from == path)
     }
 
     /// The files of the team's that have moved with their connection to a name under which git does not
     /// take them as new, unlike those of `new`. They count while commit `head` has them under the old
     /// name and the index not yet under the new one. One follows where only its new name keeps it here,
-    /// or one rule of the user's own alone that hid it before too; it is stuck below any other.
+    /// or one rule of the user's own alone that hid it before too; it is stuck below any other. One
+    /// whose copy is gone from the new name is stuck where a rule was seen to keep it here, or would by
+    /// now; with `Those::Copies` it is left out. Goes by the disk as it is now, not as the note was read.
     pub(super) fn arrived(
         &self,
         dir: &Path,
         head: &str,
         new: &[Vec<u8>],
+        those: Those,
         opts: &GitOptions,
     ) -> Result<Arrived, SyncError> {
-        let new: BTreeSet<&Vec<u8>> = new.iter().collect();
-        let came = self
-            .moved
-            .iter()
-            .filter(|(to, moved)| moved.is_gone && !new.contains(to) && is_plain_file(dir, to));
-        let came: Vec<(&Vec<u8>, &Moved)> = came.collect();
-        if came.is_empty() {
+        if self.clone().on(dir)?.left(dir, those).is_empty() {
             return Ok(Arrived::default());
         }
+        let new: BTreeSet<&[u8]> = new.iter().map(Vec::as_slice).collect();
         let team = files_of(dir, head, opts)?;
         let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
         let held: BTreeSet<&[u8]> = paths(&held).collect();
-        let is_due = |to: &[u8], moved: &Moved| team.contains(&moved.from) && !held.contains(to);
-        let due = came.into_iter().filter(|(to, moved)| is_due(to, moved));
-        let due: Vec<(&[u8], &[u8])> = due.map(|(to, m)| (&to[..], &m.from[..])).collect();
-        let to: Vec<&[u8]> = due.iter().map(|(to, _)| *to).collect();
-        let now = own_rules(dir, By::Folder, &to, opts)?;
-        let is_hidden = |to: &[u8]| now.as_ref().is_some_and(|now| now.contains_key(to));
-        let hidden = due.iter().filter(|(to, _)| is_hidden(to));
-        let from: Vec<&[u8]> = hidden.map(|(_, from)| *from).collect();
-        // The rules in the old folder have moved away with it, but the commit still has them.
-        let before = own_rules(dir, By::Commit(head), &from, opts)?;
-        // Those that may follow, by the rule they have in common with their old name.
-        let mut common: BTreeMap<Option<&Rule>, Vec<&[u8]>> = BTreeMap::new();
-        // Where git did not tell the rules, nothing follows.
-        if let (Some(now), Some(before)) = (&now, &before) {
-            for (to, from) in &due {
-                let rule = now.get(*to);
-                let may_follow = match (rule, before.get(*from)) {
-                    (Some(rule), Some(old)) => {
-                        rule.is_after_move(old, connection_folder(from), connection_folder(to))
-                    }
-                    (Some(_), None) => false,
-                    // Without a name of Dbento's there is no telling why git leaves it out.
-                    (None, _) => is_our_name(to),
-                };
-                if may_follow {
-                    common.entry(rule).or_default().push(to);
-                }
-            }
-        }
-        // Git tells one rule about a file, which may cover up another.
-        let mut follow: BTreeSet<&[u8]> = BTreeSet::new();
-        for (rule, files) in common {
-            if let Some(hidden) = own_rules(dir, By::Others(rule), &files, opts)? {
-                follow.extend(files.iter().filter(|to| !hidden.contains_key(**to)));
-            }
-        }
+        // Looked at again, as a copy may have gone during those calls.
+        let now = self.clone().on(dir)?;
+        let mut left = now.left(dir, those);
+        left.retain(|left| team.contains(left.from));
         let mut arrived = Arrived::default();
-        for (to, from) in due {
-            if follow.contains(to) {
-                arrived.follow.push(to.to_vec());
+        let mut due = Vec::new();
+        for left in left {
+            if left.is_copy && (new.contains(left.to) || held.contains(left.to)) {
+                arrived.free.push(left.from.to_vec());
+            } else if !left.is_copy && left.sure {
+                arrived.stuck.push(left.stuck(dir)?);
             } else {
-                let (from, to) = (from.to_vec(), to.to_vec());
-                arrived.stuck.push(Stuck { from, to });
+                due.push(left);
+            }
+        }
+        let follow = follow(dir, head, &due, opts)?;
+        for (left, follows) in due.into_iter().zip(follow) {
+            // One that went meanwhile may have taken the rule along that was seen before.
+            let is_lost = left.sure && !is_plain_file(dir, left.to);
+            if !follows || is_lost {
+                arrived.stuck.push(left.stuck(dir)?);
+                if left.is_copy {
+                    arrived.kept.push((left.from.to_vec(), left.to.to_vec()));
+                }
+            } else if left.is_copy {
+                arrived.follow.push(left.to.to_vec());
+                arrived.free.push(left.from.to_vec());
             }
         }
         Ok(arrived)
     }
 
+    /// The files of the team's that have left their old names: each copy at a new one, and with
+    /// `Those::All` each file without any, once.
+    fn left(&self, dir: &Path, those: Those) -> Vec<LeftOld<'_>> {
+        let (mut left, mut gone) = (Vec::new(), BTreeMap::new());
+        let one = |from, to, is_copy| LeftOld {
+            from,
+            to,
+            is_copy,
+            sure: self.kept.get(from).is_some_and(|k| k.sure),
+        };
+        for (to, moved) in self.moved.iter().filter(|(_, m)| m.is_gone) {
+            if is_plain_file(dir, to) {
+                left.push(one(&moved.from[..], &to[..], true));
+            } else {
+                gone.insert(&moved.from[..], &to[..]);
+            }
+        }
+        if those == Those::All {
+            gone.extend(self.kept.iter().map(|(from, k)| (&from[..], &k.to[..])));
+            gone.retain(|from, _| !left.iter().any(|copy| copy.from == *from));
+            left.extend(gone.into_iter().map(|(from, to)| one(from, to, false)));
+        }
+        left
+    }
+
     /// Goes by the disk as it is: which common folders there are now, and which files have moved. A
     /// move is still to come with the file where it was, and has come with it at its new name alone.
     /// It has ended with one at both or at neither: whatever is at the new name then is another file.
+    /// With one at neither the question about it stays open, and ends with the file back.
     fn on(mut self, dir: &Path) -> Result<Note, SyncError> {
         self.ask_about_common(dir);
+        let mut lost = Vec::new();
         for (to, mut moved) in std::mem::take(&mut self.moved) {
             moved.is_gone = spot(dir, &moved.from)? == Spot::Missing;
             if moved.is_gone != (spot(dir, &to)? == Spot::Missing) {
                 self.moved.insert(to, moved);
+            } else if moved.is_gone {
+                lost.push((moved.from, to));
+            }
+        }
+        for (from, to) in lost {
+            // One that is at another new name goes by that.
+            if !self.has_left(&from) {
+                self.kept.insert(from, Kept { to, sure: false });
+            }
+        }
+        for (from, kept) in std::mem::take(&mut self.kept) {
+            // A folder in its place is no file that is back.
+            if matches!(spot(dir, &from)?, Spot::Missing | Spot::Folder) {
+                self.kept.insert(from, kept);
             }
         }
         Ok(self)
@@ -454,6 +545,10 @@ impl Note {
         let moved = self.moved.iter();
         let moved =
             moved.flat_map(|(to, m)| [[b"m ", &to[..]].concat(), [b"f ", &m.from[..]].concat()]);
+        let kept = self.kept.iter().flat_map(|(from, k)| {
+            let at = if k.sure { SURE } else { UNSURE };
+            [[b"m ", at, &k.to[..]].concat(), [b"f ", &from[..]].concat()]
+        });
         let sent = self.sent.iter().map(|(path, how)| {
             let mark = match how {
                 Sent::Yes => b"s ",
@@ -462,7 +557,7 @@ impl Note {
             [mark.as_slice(), path].concat()
         });
         let all = [VERSION.into()].into_iter().chain(head);
-        let all = all.chain(entries).chain(moved).chain(sent);
+        let all = all.chain(entries).chain(moved).chain(kept).chain(sent);
         let mut out = Vec::new();
         for record in all.chain([END.to_vec()]) {
             out.extend(record);
@@ -500,7 +595,15 @@ impl Note {
                     let from = records.next().and_then(|r| r.strip_prefix(b"f "));
                     let from = from.filter(|from| !from.is_empty());
                     let from = from.ok_or(NoteTrouble::Damaged)?;
-                    note.put_moved(from.to_vec(), rest.to_vec());
+                    let (sure, unsure) = (rest.strip_prefix(SURE), rest.strip_prefix(UNSURE));
+                    match sure.or(unsure) {
+                        Some(b"") => return Err(NoteTrouble::Damaged),
+                        Some(to) => {
+                            let (to, sure) = (to.to_vec(), sure.is_some());
+                            note.kept.insert(from.to_vec(), Kept { to, sure });
+                        }
+                        None => note.put_moved(from.to_vec(), rest.to_vec()),
+                    }
                 }
                 _ => {
                     let id = record.strip_prefix(b"head ");
@@ -1045,11 +1148,14 @@ pub(crate) fn keep_here(
     Ok(Some(kept))
 }
 
-/// Notes what git hides in `dir` now. It never says that anything was judged.
+/// Notes what git hides in `dir` now, the files of the team's that have moved there included. It never
+/// says that anything was judged.
 pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
     let mut book = Notebook::open(dir, opts)?;
     book.look(dir, opts)?;
-    book.save()
+    let seen = book.look_at_copies(dir, opts);
+    book.save()?;
+    seen
 }
 
 /// Holds the note of private files while a connection's saved queries move, so that no sync judges
@@ -1210,6 +1316,12 @@ pub(super) fn judge_landed(dir: &Path, head: &str, opts: &GitOptions) -> Result<
     book.save()
 }
 
+/// Tells the note which files are back in the folder, before they can go again. One that misses this
+/// only asks more.
+pub(super) fn back(dir: &Path, opts: &GitOptions) {
+    let _ = Notebook::open(dir, opts).and_then(|mut book| book.save());
+}
+
 /// Tells the note that the team has what was pushed. The next save does it as well, so a failure is
 /// nothing to tell.
 pub(crate) fn pushed(binding: &Binding, opts: &GitOptions) {
@@ -1267,6 +1379,60 @@ pub(super) fn hidden_since(
         Err(SyncError::Git(GitError::Failed { .. })) if from.is_some() => since(None),
         done => done,
     }
+}
+
+/// Which of `due`, files that commit `head` has under their old names, may go along: no rule of the
+/// user's own hides the new name, or just one that hid the old one too. One without a copy goes where
+/// no rule hides it.
+fn follow(
+    dir: &Path,
+    head: &str,
+    due: &[LeftOld<'_>],
+    opts: &GitOptions,
+) -> Result<Vec<bool>, SyncError> {
+    let mut follow = vec![false; due.len()];
+    let to: Vec<&[u8]> = due.iter().map(|left| left.to).collect();
+    let now = own_rules(dir, By::Folder, &to, opts)?;
+    let is_hidden = |to: &[u8]| now.as_ref().is_some_and(|now| now.contains_key(to));
+    let hidden = due.iter().filter(|left| is_hidden(left.to));
+    let from: Vec<&[u8]> = hidden.map(|left| left.from).collect();
+    // The rules in the old folder have moved away with it, but the commit still has them.
+    let before = own_rules(dir, By::Commit(head), &from, opts)?;
+    // Where git did not tell the rules, nothing follows.
+    let (Some(now), Some(before)) = (&now, &before) else {
+        return Ok(follow);
+    };
+    // Those that may follow, by the rule they have in common with their old name.
+    let mut common: BTreeMap<Option<&Rule>, Vec<usize>> = BTreeMap::new();
+    for (n, left) in due.iter().enumerate() {
+        let rule = now.get(left.to);
+        let may_follow = match (rule, before.get(left.from)) {
+            (Some(rule), Some(old)) => {
+                let (from, to) = (connection_folder(left.from), connection_folder(left.to));
+                rule.is_after_move(old, from, to)
+            }
+            (Some(_), None) => false,
+            // Without a name of Dbento's there is no telling why git leaves it out.
+            (None, _) if left.is_copy => is_our_name(left.to),
+            (None, _) => {
+                follow[n] = true;
+                false
+            }
+        };
+        if may_follow {
+            common.entry(rule).or_default().push(n);
+        }
+    }
+    // Git tells one rule about a file, which may cover up another.
+    for (rule, those) in common {
+        let files: Vec<&[u8]> = those.iter().map(|n| due[*n].to).collect();
+        if let Some(hidden) = own_rules(dir, By::Others(rule), &files, opts)? {
+            for n in those {
+                follow[n] = !hidden.contains_key(due[n].to);
+            }
+        }
+    }
+    Ok(follow)
 }
 
 /// Where the note of the work tree `dir` is. Asks git only where that is not plain, as in a linked
@@ -1371,15 +1537,35 @@ impl Notebook {
         })
     }
 
-    /// [`Note::arrived`].
+    /// [`Note::arrived`], and notes which of the copies a rule keeps here.
     pub(super) fn arrived(
-        &self,
+        &mut self,
         dir: &Path,
         head: &str,
         new: &[Vec<u8>],
+        those: Those,
         opts: &GitOptions,
     ) -> Result<Arrived, SyncError> {
-        self.note.arrived(dir, head, new, opts)
+        let arrived = self.note.arrived(dir, head, new, those, opts)?;
+        let kept = &mut self.note.kept;
+        kept.retain(|from, _| !arrived.free.contains(from));
+        for (from, to) in arrived.kept.iter().cloned() {
+            kept.insert(from, Kept { to, sure: true });
+        }
+        Ok(arrived)
+    }
+
+    /// Notes which of the team's files that have moved a rule keeps here, while they are there to be
+    /// judged. Asks git nothing without such a move.
+    fn look_at_copies(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+        if self.note.left(dir, Those::Copies).is_empty() {
+            return Ok(());
+        }
+        if let Some(head) = rev(dir, "HEAD", opts)? {
+            let new = sendable(dir, opts)?;
+            self.arrived(dir, &head, &new, Those::Copies, opts)?;
+        }
+        Ok(())
     }
 
     /// The files that the user has said go to the team, if those are still exactly the ones here that
@@ -1501,14 +1687,15 @@ impl Notebook {
     }
 
     /// Forgets each move of a file that commit `head` no longer has where it came from: it went with
-    /// the move or without one, and whatever comes to its new name later is another file.
+    /// the move or without one, and whatever comes to its new name later is another file. So ends the
+    /// question about it.
     fn end_moves(
         &mut self,
         dir: &Path,
         head: Option<&str>,
         opts: &GitOptions,
     ) -> Result<(), SyncError> {
-        if self.note.moved.is_empty() {
+        if self.note.moved.is_empty() && self.note.kept.is_empty() {
             return Ok(());
         }
         let mut there = BTreeSet::new();
@@ -1520,6 +1707,7 @@ impl Notebook {
         self.note
             .moved
             .retain(|_, moved| there.contains(&moved.from));
+        self.note.kept.retain(|from, _| there.contains(from));
         Ok(())
     }
 
@@ -1713,6 +1901,112 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_a_moved_file_outlives_its_copy_and_ends_with_the_file_back() {
+        let (old, new) = (b"queries/old/a.sql", b"queries/new/a.sql");
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["queries/new", "queries/old"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        let mut all = Note::default();
+        all.put_moved(old.to_vec(), new.to_vec());
+        for sure in [false, true] {
+            if sure {
+                let to = new.to_vec();
+                all.kept.insert(old.to_vec(), super::Kept { to, sure });
+            }
+            let gone = all.clone().on(dir.path()).unwrap();
+            let kept = super::Kept {
+                to: new.to_vec(),
+                sure,
+            };
+            assert_eq!(gone.kept, BTreeMap::from([(old.to_vec(), kept)]));
+            assert!(gone.moved.is_empty() && gone.has_left(old));
+            assert_eq!(Note::from_bytes(&gone.to_bytes()), Ok(gone.clone()));
+            // A file that comes there later is another one.
+            fs::write(dir.path().join("queries/new/a.sql"), "x").unwrap();
+            let later = gone.clone().on(dir.path()).unwrap();
+            assert!(later == gone && !later.has_moved(new));
+            fs::remove_file(dir.path().join("queries/new/a.sql")).unwrap();
+            fs::write(dir.path().join("queries/old/a.sql"), "x").unwrap();
+            assert_eq!(gone.on(dir.path()).unwrap(), Note::default());
+            fs::remove_file(dir.path().join("queries/old/a.sql")).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_questions_about_one_new_name_are_kept_apart() {
+        let mut all = Note::default();
+        for (from, sure) in [("queries/a/x.sql", true), ("queries/b/x.sql", false)] {
+            let to = b"queries/new/x.sql".to_vec();
+            all.kept.insert(from.into(), super::Kept { to, sure });
+        }
+        assert_eq!(Note::from_bytes(&all.to_bytes()), Ok(all));
+    }
+
+    /// How 0.10.0 reads a note, for the moves in it, and what it makes of them on the disk `dir`.
+    fn read_by_0_10_0(bytes: &[u8], dir: &Path) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let mut records = bytes.split(|&b| b == 0);
+        let version = records.next().and_then(|v| std::str::from_utf8(v).ok());
+        if version.and_then(|v| v.parse::<u32>().ok()) != Some(1) {
+            return None;
+        }
+        let mut moved = BTreeMap::new();
+        while let Some(record) = records.next() {
+            let (mark, rest) = record.split_at(record.len().min(2));
+            match mark {
+                _ if record == END => {
+                    if records.collect::<Vec<_>>() != [b""] {
+                        return None;
+                    }
+                    moved.retain(|to: &Vec<u8>, from: &mut Vec<u8>| {
+                        let is_missing = |path: &[u8]| spot(dir, path).unwrap() == Spot::Missing;
+                        is_missing(from) != is_missing(to)
+                    });
+                    return Some(moved);
+                }
+                b"? " | b"k " | b"s " | b"a " if !rest.is_empty() => {}
+                b"m " if !rest.is_empty() => {
+                    let from = records.next().and_then(|r| r.strip_prefix(b"f "));
+                    let from = from.filter(|from| !from.is_empty())?;
+                    moved.insert(rest.to_vec(), from.to_vec());
+                }
+                _ => {
+                    let id = record.strip_prefix(b"head ")?;
+                    if id.is_empty() || !id.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn version_0_10_0_reads_a_note_with_such_questions_and_lets_nothing_through_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::create_dir_all(dir.path().join("queries/new")).unwrap();
+        let mut all = note(Some("12ab"), &[(b"queries/new/", Kept)]);
+        for (name, sure) in [("a", true), ("b", false)] {
+            let to = format!("queries/new/{name}.sql").into_bytes();
+            let from = format!("queries/old/{name}.sql").into_bytes();
+            all.kept.insert(from, super::Kept { to, sure });
+        }
+        assert_eq!(
+            read_by_0_10_0(&all.to_bytes(), dir.path()),
+            Some(BTreeMap::new())
+        );
+        // A move whose file is there stays the one it is.
+        let (old, new) = (b"queries/old/a.sql".to_vec(), b"queries/new/a.sql".to_vec());
+        all.put_moved(old.clone(), new.clone());
+        fs::write(dir.path().join("queries/new/a.sql"), "x").unwrap();
+        assert_eq!(
+            read_by_0_10_0(&all.to_bytes(), dir.path()),
+            Some(BTreeMap::from([(new, old)]))
+        );
+    }
+
+    #[test]
     fn a_note_cut_anywhere_or_of_another_version_is_refused() {
         let whole = note(Some("12ab"), &[(b"queries/private/", Open), (b"q/x", Kept)]).to_bytes();
         for end in 0..whole.len() {
@@ -1725,6 +2019,10 @@ mod tests {
             (b"1\0? \0end\0", NoteTrouble::Damaged),
             (b"1\0m queries/a\0end\0", NoteTrouble::Damaged),
             (b"1\0m queries/a\0f \0end\0", NoteTrouble::Damaged),
+            (
+                b"1\0m .git/dbento-kept/\0f q/a\0end\0",
+                NoteTrouble::Damaged,
+            ),
             (b"1\0head --all\0end\0", NoteTrouble::Damaged),
             (b"1\0end\0? queries/a\0", NoteTrouble::Damaged),
             (b"\0\0\0\0", NoteTrouble::Damaged),

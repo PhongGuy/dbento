@@ -11,6 +11,7 @@ mod conflicts;
 mod deletes;
 mod emptied;
 mod folder;
+mod gone;
 #[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;

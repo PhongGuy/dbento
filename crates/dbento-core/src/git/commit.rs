@@ -9,7 +9,7 @@ use std::path::Path;
 use super::ahead::{add_known, not_ahead, without_older};
 use super::deletes::{Looked, before_save};
 use super::land::undo_landing;
-use super::private::{Answer, Notebook, Stuck, files_of, hidden_since, look, read};
+use super::private::{Answer, Notebook, Stuck, Those, files_of, hidden_since, look, read};
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
@@ -124,11 +124,15 @@ pub fn commit_pending(
         let mut free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
         book.save()?;
         if let Some(head) = &head {
-            let arrived = book.arrived(dir, head, &new, opts)?;
+            let arrived = book.arrived(dir, head, &new, Those::All, opts)?;
+            // The copy may be gone by the next round, which has to know of the rule.
+            book.save()?;
             exact = arrived.follow;
             // The team would lose one that a rule came to hide since the look, and nobody was asked.
             if let Some(known) = stuck {
-                let late = arrived.stuck.into_iter().filter(|s| !known.contains(s));
+                // By the old name alone, as the copy may have gone since.
+                let is_known = |late: &Stuck| known.iter().any(|known| known.from == late.from);
+                let late = arrived.stuck.into_iter().filter(|late| !is_known(late));
                 unasked.extend(late.map(|stuck| stuck.from));
             }
         }
@@ -316,7 +320,8 @@ pub(super) struct OnDisk {
     /// The new files that only the lost rules kept here, but for those the user keeps here: a yes
     /// would send them, and the tree is without them.
     pub(super) freed: Vec<Vec<u8>>,
-    /// The team's files that moved to where a rule keeps them here. The tree lacks them.
+    /// The team's files that moved to where a rule keeps them here, gone from there by now or not. The
+    /// tree lacks them.
     pub(super) stuck: Vec<Stuck>,
 }
 
@@ -361,7 +366,7 @@ pub(super) fn on_disk_now(
     let mut new = new_files(dir, &usable, aside)?;
     // The team's files that go along to where a rule hides them are none that are missing.
     let note = read(dir, opts)?;
-    let arrived = note.arrived(dir, head, &new, aside)?;
+    let arrived = note.arrived(dir, head, &new, Those::All, aside)?;
     add_exactly(dir, &arrived.follow, aside)?;
     let mut freed = Vec::new();
     if let Some(rules) = rules {
