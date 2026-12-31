@@ -495,3 +495,163 @@ fn a_start_sweeps_an_unfinished_update_by_itself(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(s.begun.get(), 1);
 }
+
+const HERE: &str = "/apps/Dbento.AppImage";
+const ELSEWHERE: &str = "/other/Dbento.AppImage";
+const RUNNING: &str = env!("CARGO_PKG_VERSION");
+
+/// The record of an update that failed, as the state file holds it.
+fn record(version: &str, install: &str, reason: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"version": version, "install": install, "reason": reason, "at": "1-a"})
+}
+
+fn write_record(dir: &Path, record: &serde_json::Value) {
+    let state = serde_json::json!({"last_check": T0, "failed": record});
+    std::fs::write(state_path(dir), state.to_string()).unwrap();
+}
+
+/// The next start of the app at HERE, which checks for nothing.
+fn start_here(cx: &mut TestAppContext, dir: &Path) -> Entity<Updates> {
+    model(cx, dir, UpdateHooks::none().with_install(HERE.into()))
+}
+
+fn shown(cx: &mut TestAppContext, u: &Entity<Updates>) -> Option<(String, Option<String>)> {
+    u.read_with(cx, |u, _| {
+        u.failure().map(|f| (f.version.clone(), f.reason.clone()))
+    })
+}
+
+#[gpui_kit::test]
+fn a_failed_update_is_told_at_each_start_until_dismissed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_record(
+        dir.path(),
+        &record("99.0.0", HERE, Some("the disk is full")),
+    );
+    for _ in 0..2 {
+        let u = start_here(cx, dir.path());
+        let told = Some(("99.0.0".into(), Some("the disk is full".into())));
+        assert_eq!(shown(cx, &u), told);
+    }
+    let u = start_here(cx, dir.path());
+    u.update(cx, |u, cx| u.dismiss_failure(cx));
+    assert_eq!(shown(cx, &u), None);
+    assert!(saved(dir.path())["failed"].is_null(), "it comes back");
+    assert_eq!(saved(dir.path())["last_check"], T0, "the rest is lost");
+    let next = start_here(cx, dir.path());
+    assert_eq!(shown(cx, &next), None);
+}
+
+#[gpui_kit::test]
+fn a_failed_update_is_forgotten_once_its_version_or_a_newer_one_runs(cx: &mut TestAppContext) {
+    for version in [RUNNING, "0.0.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), &record(version, HERE, Some("the disk is full")));
+        let u = start_here(cx, dir.path());
+        assert_eq!(shown(cx, &u), None, "{version}");
+        assert!(saved(dir.path())["failed"].is_null(), "{version}");
+    }
+}
+
+#[gpui_kit::test]
+fn another_installs_failure_is_neither_told_nor_forgotten(cx: &mut TestAppContext) {
+    let why = Some("the disk is full");
+    // The last one is an update this version has reached, which says nothing of the other.
+    for (version, reason) in [("99.0.0", why), ("99.0.0", None), (RUNNING, why)] {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = record(version, ELSEWHERE, reason);
+        write_record(dir.path(), &theirs);
+        let u = start_here(cx, dir.path());
+        assert_eq!(shown(cx, &u), None);
+        u.update(cx, |u, cx| {
+            u.dismiss_failure(cx);
+            u.later(cx);
+        });
+        assert_eq!(saved(dir.path())["failed"], theirs, "{version} {reason:?}");
+    }
+}
+
+// An installer may put the new version in another folder than the one it was started from.
+#[gpui_kit::test]
+fn an_unreported_update_is_forgotten_wherever_its_version_runs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_record(dir.path(), &record(RUNNING, ELSEWHERE, None));
+    let u = start_here(cx, dir.path());
+    assert_eq!(shown(cx, &u), None);
+    assert!(saved(dir.path())["failed"].is_null());
+}
+
+#[gpui_kit::test]
+fn a_record_that_names_no_version_is_dropped(cx: &mut TestAppContext) {
+    let unnamed = serde_json::json!({});
+    for bad in [
+        record("soon", HERE, None),
+        record("", ELSEWHERE, None),
+        unnamed,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), &bad);
+        let u = start_here(cx, dir.path());
+        assert_eq!(shown(cx, &u), None, "{bad}");
+        assert!(saved(dir.path())["failed"].is_null(), "{bad}");
+        assert_eq!(saved(dir.path())["last_check"], T0, "{bad}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_build_that_does_not_install_leaves_a_failure_alone(cx: &mut TestAppContext) {
+    for version in ["99.0.0", RUNNING, "soon"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = record(version, HERE, None);
+        write_record(dir.path(), &kept);
+        let u = model(cx, dir.path(), UpdateHooks::none());
+        assert_eq!(shown(cx, &u), None, "{version}");
+        assert_eq!(saved(dir.path())["failed"], kept, "{version}");
+    }
+}
+
+// Two copies share the file: what one shows may no longer be what the file holds.
+#[gpui_kit::test]
+fn dismissing_a_failure_keeps_a_newer_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_record(
+        dir.path(),
+        &record("99.0.0", HERE, Some("the disk is full")),
+    );
+    let u = start_here(cx, dir.path());
+    let mut newer = record("99.0.0", HERE, Some("the disk is full"));
+    newer["at"] = "2-b".into();
+    write_record(dir.path(), &newer);
+    u.update(cx, |u, cx| u.dismiss_failure(cx));
+    assert_eq!(shown(cx, &u), None);
+    assert_eq!(saved(dir.path())["failed"], newer);
+}
+
+#[gpui_kit::test]
+fn answering_the_offer_answers_the_failure_too(cx: &mut TestAppContext) {
+    type Answer = fn(&mut Updates, &mut gpui_kit::Context<Updates>);
+    let answers: [(&str, Answer); 3] = [
+        ("Later", Updates::later),
+        ("Skip", Updates::skip),
+        ("Download and restart", |u, cx| u.prepare(|_, _| {}, cx)),
+    ];
+    for (name, answer) in answers {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(
+            dir.path(),
+            &record("99.0.0", HERE, Some("the disk is full")),
+        );
+        let (c, _) = checker(Ok(CheckResult::Available(offer("99.0.0"))));
+        let (s, _go) = stepped();
+        let hooks = UpdateHooks::checking(c)
+            .with_stager(s)
+            .with_install(HERE.into());
+        let u = model(cx, dir.path(), hooks);
+        due(cx, &u, true, T0 + DAY + 1);
+        assert!(offered(cx, &u).is_some());
+        assert!(shown(cx, &u).is_some(), "the offer hides the failure");
+        u.update(cx, answer);
+        assert_eq!(shown(cx, &u), None, "{name}");
+        assert!(saved(dir.path())["failed"].is_null(), "{name}");
+    }
+}

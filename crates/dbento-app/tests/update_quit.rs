@@ -1,9 +1,11 @@
 //! The quit that installs an armed release and relaunches, and the relaunch command.
 use crate::support::{self, LONG, Opened, click_id, present, wait_real};
 use crate::update_arm::{IMAGE, Rig, armed, prepare, rig_with};
+use dbento_app::update_failure::FailedUpdate;
 use dbento_app::updates::{self, Launcher, Prepared, Stager};
 use dbento_core::update::{Available, InstallKind, InstallStamp, Os, Product, Relaunch};
 use gpui_kit::{AppContext as _, Task, TestAppContext, VisualTestContext};
+use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -45,24 +47,42 @@ struct Recorder {
     calls: RefCell<Vec<String>>,
     /// The system refuses to start the installer.
     refuses: Cell<bool>,
+    /// What it says then, if not that permission is denied.
+    says: RefCell<Option<String>>,
+    /// The state file, and what it held about a failure at each call.
+    state: RefCell<Option<PathBuf>>,
+    noted: RefCell<Vec<Value>>,
+}
+impl Recorder {
+    fn note(&self) {
+        if let Some(state) = &*self.state.borrow() {
+            self.noted.borrow_mut().push(record_in(state));
+        }
+    }
 }
 impl Launcher for Recorder {
     fn restart(&self, path: &Path) -> std::io::Result<()> {
+        self.note();
         self.calls
             .borrow_mut()
             .push(format!("restart {}", path.display()));
         Ok(())
     }
     fn start_installer(&self, program: &Path, args: &[OsString]) -> std::io::Result<()> {
+        self.note();
         self.calls
             .borrow_mut()
             .push(format!("installer {} {args:?}", program.display()));
         if self.refuses.get() {
+            if let Some(says) = self.says.take() {
+                return Err(std::io::Error::other(says));
+            }
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         Ok(())
     }
     fn start_again(&self) -> std::io::Result<()> {
+        self.note();
         self.calls.borrow_mut().push("the running app".into());
         Ok(())
     }
@@ -76,6 +96,12 @@ fn rig(cx: &mut TestAppContext, then: Relaunch) -> (Rig, Rc<Recorder>) {
     });
     (r, launched)
 }
+/// What the state file at `state` says about a failed update.
+fn record_in(state: &Path) -> Value {
+    let text = std::fs::read_to_string(state).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["failed"].clone()
+}
+
 fn calls(l: &Recorder) -> Vec<String> {
     l.calls.borrow().clone()
 }
@@ -317,6 +343,10 @@ pub(crate) fn stages(kind: InstallKind, format: &str, dir: &Path) -> Stager {
     Rc::new(move |_, _, _| Task::ready(Ok(release.take().unwrap())))
 }
 
+fn state_of(rig: &Rig) -> PathBuf {
+    rig._dir.path().join("update-state.json")
+}
+
 /// An install folder with 99.0.0 armed for the quit.
 struct ArmedApp {
     dir: tempfile::TempDir,
@@ -336,9 +366,13 @@ impl ArmedApp {
     fn over(cx: &mut TestAppContext, dir: tempfile::TempDir, s: Stager) -> ArmedApp {
         let launched = Rc::new(Recorder::default());
         let l = Rc::clone(&launched);
+        let install = dir.path().join("Dbento.AppImage");
         let rig = rig_with(cx, Relaunch::Nothing, None, false, move |h| {
-            h.with_stager(s).with_launcher(l as Rc<dyn Launcher>)
+            h.with_stager(s)
+                .with_launcher(l as Rc<dyn Launcher>)
+                .with_install(install)
         });
+        *launched.state.borrow_mut() = Some(state_of(&rig));
         prepare(cx, &rig);
         rig.updates.update(cx, |u, cx| u.arm(cx));
         assert!(armed(cx, &rig), "the release is not armed");
@@ -347,6 +381,20 @@ impl ArmedApp {
 
     fn installed(&self) -> Vec<u8> {
         std::fs::read(self.dir.path().join("Dbento.AppImage")).unwrap()
+    }
+
+    /// What the state file says about a failed update.
+    fn record(&self) -> Value {
+        record_in(&state_of(&self.rig))
+    }
+
+    /// The failure the next start of the app at this place knows of, with no check at all.
+    fn next_start(&self, cx: &mut TestAppContext) -> Option<FailedUpdate> {
+        let hooks =
+            updates::UpdateHooks::none().with_install(self.dir.path().join("Dbento.AppImage"));
+        let state = state_of(&self.rig);
+        let next = cx.new(|_| updates::Updates::new(Some(state), hooks));
+        next.read_with(cx, |u, _| u.failure().cloned())
     }
 
     fn files(&self) -> usize {
@@ -694,6 +742,110 @@ fn an_installer_discarded_at_a_sign_out_is_reported() {
     let line = "dbento: update 99.0.0 was not installed, since the window was still open; \
                 the next check offers it again";
     assert!(out.contains(line), "{out}");
+}
+
+#[gpui_kit::test]
+fn a_failed_install_says_why_at_the_next_start(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    spoil(&old);
+    close_window(cx);
+    cx.quit();
+    let known = old.next_start(cx).expect("the next start knows nothing");
+    assert_eq!(known.version, "99.0.0");
+    let gone = "the downloaded update is no longer there";
+    assert_eq!(known.reason.as_deref(), Some(gone));
+    // It was there already when the old app was started again.
+    let noted = old.launched.noted.borrow();
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0]["reason"], gone);
+}
+
+#[gpui_kit::test]
+fn an_app_another_copy_updated_says_so_in_the_record(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    std::fs::write(old.dir.path().join("Dbento.AppImage"), "newer still").unwrap();
+    cx.quit();
+    assert_eq!(
+        old.record()["reason"],
+        "it was changed while the update waited"
+    );
+}
+
+// The app starts again at once, so what it is to say must be on disk before that.
+#[gpui_kit::test]
+fn a_refused_installer_is_recorded_before_the_app_starts_again(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    old.launched.refuses.set(true);
+    close_window(cx);
+    cx.quit();
+    assert_eq!(calls(&old.launched).len(), 2);
+    let noted = old.launched.noted.borrow();
+    assert_eq!(noted[0]["version"], "99.0.0", "{noted:?}");
+    assert!(noted[0]["reason"].is_null(), "{noted:?}");
+    let why = "the installer could not be started: permission denied";
+    assert_eq!(noted[1]["reason"], why, "{noted:?}");
+}
+
+#[gpui_kit::test]
+fn a_missing_installer_is_recorded_before_the_app_starts_again(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    spoil(&old);
+    close_window(cx);
+    cx.quit();
+    assert_eq!(calls(&old.launched), ["the running app"]);
+    let noted = old.launched.noted.borrow();
+    let gone = "the downloaded update is no longer there";
+    assert_eq!(noted[0]["reason"], gone, "{noted:?}");
+}
+
+// The installer never reports back, so all a next start of the old version can say is that.
+#[gpui_kit::test]
+fn an_installer_that_never_reports_back_did_not_finish(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    close_window(cx);
+    cx.quit();
+    let known = old.next_start(cx).expect("the next start knows nothing");
+    assert_eq!((known.version.as_str(), known.reason), ("99.0.0", None));
+}
+
+#[gpui_kit::test]
+fn a_sign_out_with_an_armed_installer_leaves_no_record(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    let _open = show_window(cx);
+    cx.quit();
+    assert!(calls(&old.launched).is_empty());
+    assert!(old.record().is_null(), "{}", old.record());
+}
+
+#[gpui_kit::test]
+fn a_very_long_reason_is_cut_before_it_is_saved(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    old.launched.refuses.set(true);
+    *old.launched.says.borrow_mut() = Some("\u{e9}".repeat(5000));
+    close_window(cx);
+    cx.quit();
+    let reason = old.record()["reason"].as_str().map(|r| r.chars().count());
+    assert_eq!(reason, Some(300));
+}
+
+// The file is JSON, which holds only Unicode; the rest of the state must be saved all the same.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn an_install_whose_path_is_no_unicode_is_recorded(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+    let install = PathBuf::from(OsString::from_vec(b"/apps/\xff/Dbento.AppImage".to_vec()));
+    let same = install.clone();
+    let rig = rig_with(cx, Relaunch::Nothing, None, false, move |h| {
+        h.with_install(same)
+    });
+    prepare(cx, &rig);
+    rig.updates.update(cx, |u, cx| u.arm(cx));
+    cx.quit();
+    let state = state_of(&rig);
+    assert_eq!(record_in(&state)["version"], "99.0.0");
+    let hooks = updates::UpdateHooks::none().with_install(install);
+    let next = cx.new(|_| updates::Updates::new(Some(state), hooks));
+    assert!(next.read_with(cx, |u, _| u.failure().is_some()));
 }
 
 fn closed(cx: &mut TestAppContext) -> bool {

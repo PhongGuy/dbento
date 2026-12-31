@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use crate::persist::{self, ChangeQueue};
 use crate::quit_save::report;
 use crate::shell::Shell;
+use crate::update_failure::{self, AtStart, FailedUpdate};
 use crate::{exit, settings_store, ui};
 
 /// When updates were last checked and which release the user chose to skip.
@@ -36,6 +37,8 @@ pub struct UpdateState {
     /// Set while an update may have left files behind: a mark of the copy that last began one.
     /// It never says what to install.
     pub unfinished: Option<String>,
+    /// The last update that was tried and, as far as is known, not installed.
+    pub failed: Option<FailedUpdate>,
 }
 
 /// A newer release, as the banner presents it.
@@ -319,6 +322,7 @@ pub struct UpdateHooks {
     notes: Option<Notes>,
     sweeper: Option<Sweeper>,
     launcher: Rc<dyn Launcher>,
+    install: Option<PathBuf>,
 }
 
 impl UpdateHooks {
@@ -330,6 +334,7 @@ impl UpdateHooks {
             notes: None,
             sweeper: None,
             launcher: Rc::new(NoLauncher),
+            install: None,
         }
     }
 
@@ -341,6 +346,7 @@ impl UpdateHooks {
             notes: None,
             sweeper: None,
             launcher: Rc::new(NoLauncher),
+            install: None,
         }
     }
 
@@ -376,6 +382,14 @@ impl UpdateHooks {
         }
     }
 
+    /// Updates the install at `path`, whose failed updates this copy then notes and tells.
+    pub fn with_install(self, path: PathBuf) -> Self {
+        UpdateHooks {
+            install: Some(path),
+            ..self
+        }
+    }
+
     /// The checker over `build_config(Product::App)`; none when this build is not configured.
     /// A configuration that is present but invalid gives a checker that reports why. The
     /// stager and the sweeper are added only when the app owns its install (AppImage, `.app`
@@ -392,14 +406,11 @@ impl UpdateHooks {
         let kind = local_kind();
         // Taken before the first check, so an update another copy installs later is told apart.
         let stamp = InstallStamp::of(&kind);
-        let owned = matches!(
-            kind,
-            InstallKind::AppImage(_) | InstallKind::MacApp(_) | InstallKind::WindowsNsis
-        );
-        let stager = owned.then(|| {
+        let owned = installed_at(&kind).map(|path| {
             (
                 real_stager(cfg.clone(), kind.clone(), stamp),
                 real_sweeper(kind),
+                path,
             )
         });
         // The notes hook reads the release the last check found, so it needs no check of its own.
@@ -427,10 +438,26 @@ impl UpdateHooks {
         let hooks = UpdateHooks::checking(checker)
             .with_notes(notes)
             .with_launcher(Rc::new(SystemLauncher));
-        match stager {
-            Some((stager, sweeper)) => hooks.with_stager(stager).with_sweeper(sweeper),
+        match owned {
+            Some((stager, sweeper, path)) => hooks
+                .with_stager(stager)
+                .with_sweeper(sweeper)
+                .with_install(path),
             None => hooks,
         }
+    }
+}
+
+// Where the install is that the app itself updates; none for any other kind.
+fn installed_at(kind: &InstallKind) -> Option<PathBuf> {
+    match kind {
+        InstallKind::AppImage(path) | InstallKind::MacApp(path) => Some(path.clone()),
+        // Every start must give the same text, however the program was started.
+        InstallKind::WindowsNsis => {
+            let exe = std::env::current_exe().ok()?;
+            Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+        }
+        InstallKind::Standalone(_) | InstallKind::NotOwned(_) | _ => None,
     }
 }
 
@@ -592,6 +619,9 @@ pub struct Updates {
     sweeper: Option<Sweeper>,
     sweeping: Option<Task<()>>,
     launcher: Rc<dyn Launcher>,
+    install: Option<PathBuf>,
+    /// This install's failed update, as it was when this copy started.
+    failure: Option<FailedUpdate>,
     phase: InstallPhase,
     prepared: Option<Prepared>,
     armed: bool,
@@ -613,7 +643,7 @@ impl Updates {
             .as_deref()
             .map(|p| persist::load_json::<UpdateState>(p).value)
             .unwrap_or_default();
-        Updates {
+        let mut updates = Updates {
             file: state_path.map(ChangeQueue::new),
             // Without a sweeper the mark would stay for good and bring every check forward.
             check_early: state.unfinished.is_some() && hooks.sweeper.is_some(),
@@ -627,6 +657,8 @@ impl Updates {
             sweeper: hooks.sweeper,
             sweeping: None,
             launcher: hooks.launcher,
+            install: hooks.install,
+            failure: None,
             phase: InstallPhase::Idle,
             prepared: None,
             armed: false,
@@ -636,12 +668,67 @@ impl Updates {
             notes: hooks.notes,
             notes_state: NotesState::Unavailable,
             notes_job: None,
+        };
+        updates.settle_failure();
+        updates
+    }
+
+    // Takes up the failure an earlier run of this install left, or drops one that is over.
+    fn settle_failure(&mut self) {
+        let (Some(install), Some(failed)) = (&self.install, self.state.failed.clone()) else {
+            return;
+        };
+        match failed.at_start(env!("CARGO_PKG_VERSION"), install) {
+            AtStart::Tell => self.failure = Some(failed),
+            AtStart::Forget => self.drop_record(failed),
+            AtStart::Leave => {}
+        }
+    }
+
+    // Another record belongs to an update that was tried after this one was read.
+    fn drop_record(&mut self, failed: FailedUpdate) {
+        self.change(move |s| {
+            if s.failed.as_ref() == Some(&failed) {
+                s.failed = None;
+            }
+        });
+    }
+
+    fn forget_failure(&mut self) {
+        if let Some(failed) = self.failure.take() {
+            self.drop_record(failed);
+        }
+    }
+
+    // Saves that `version` is about to be installed. `None` when it isn't known where.
+    fn note_attempt(&mut self, version: &str) -> Option<FailedUpdate> {
+        let attempt = FailedUpdate::begun(version, self.install.as_deref()?);
+        self.note(attempt.clone());
+        Some(attempt)
+    }
+
+    // Only for the quit: a state file that cannot be written is told on stderr.
+    fn note(&mut self, failed: FailedUpdate) {
+        let saved = self.try_change(move |s| s.failed = Some(failed.clone()));
+        if let Err(e) = saved {
+            report(&format!("update state not saved: {e}"));
         }
     }
 
     /// The offer the banner shows, if any.
     pub fn offer(&self) -> Option<&Offer> {
         self.offer.as_ref()
+    }
+
+    /// The update of this install that failed earlier, until the user has answered it.
+    pub fn failure(&self) -> Option<&FailedUpdate> {
+        self.failure.as_ref()
+    }
+
+    /// Forgets the failure that is shown.
+    pub fn dismiss_failure(&mut self, cx: &mut Context<Self>) {
+        self.forget_failure();
+        cx.notify();
     }
 
     /// Where the offered release's notes stand.
@@ -709,6 +796,7 @@ impl Updates {
     /// Hides the offer for this run and cancels its download; a prepared release is kept.
     pub fn later(&mut self, cx: &mut Context<Self>) {
         self.offer = None;
+        self.forget_failure();
         self.clear_notes();
         self.cancel_download();
         cx.notify();
@@ -720,6 +808,7 @@ impl Updates {
         if let Some(offer) = self.offer.take() {
             self.change(move |s| s.skipped_version = Some(offer.version.clone()));
         }
+        self.forget_failure();
         self.clear_notes();
         self.drop_release(cx);
         cx.notify();
@@ -751,6 +840,7 @@ impl Updates {
             return;
         }
         let version = offer.version.clone();
+        self.forget_failure();
         if self.prepared.as_ref().is_some_and(|p| p.holds(&version)) {
             self.phase = InstallPhase::Ready;
             cx.notify();
@@ -1009,23 +1099,28 @@ impl Updates {
     // Saved before the first file is written, so whatever cuts the update off, the next start
     // knows to look. The mark is new each time, which tells one update from the next.
     fn mark_unfinished(&mut self) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mark = format!("{}-{nanos:x}", std::process::id());
+        let mark = update_failure::mark();
         self.change(move |s| s.unfinished = Some(mark.clone()));
     }
 
     // Applies `change` here and to the file as it is now. A file that cannot be written only
     // costs an extra check or a leftover file.
     fn change(&mut self, change: impl Fn(&mut UpdateState) + Send + 'static) {
-        change(&mut self.state);
-        if let Some(file) = &self.file {
-            file.push(Box::new(change));
-            if let Err(e) = file.write() {
-                log::warn!("update state not saved: {e}");
-            }
+        if let Err(e) = self.try_change(change) {
+            log::warn!("update state not saved: {e}");
         }
+    }
+
+    fn try_change(
+        &mut self,
+        change: impl Fn(&mut UpdateState) + Send + 'static,
+    ) -> std::io::Result<()> {
+        change(&mut self.state);
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        file.push(Box::new(change));
+        file.write()
     }
 }
 
@@ -1096,9 +1191,9 @@ fn unix_secs(time: SystemTime) -> u64 {
 /// close that [`download_and_restart`] began. A signal, or a quit around an open window such as
 /// a logout's, installs without a restart, but discards a release that needs the Windows
 /// installer. If the install fails, or that installer does not start, where Dbento would have
-/// started again, the app that is still there starts instead; it offers the release anew and
-/// installs nothing by itself. This runs while the app quits, so it touches no window and works
-/// synchronously.
+/// started again, the app that is still there starts instead; it says what went wrong, offers
+/// the release anew and installs nothing by itself. This runs while the app quits, so it touches
+/// no window and works synchronously.
 pub fn quit_install(cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
@@ -1122,6 +1217,13 @@ pub fn quit_install(cx: &mut App) {
         return;
     }
     let (old, runs_installer) = (prepared.installed_app(), prepared.runs_installer());
+    // Saved first: what cuts the attempt off, or an installer that fails, never reports back.
+    let attempt = updates.update(cx, |u, _| u.note_attempt(prepared.version()));
+    let failed = |cx: &mut App, reason: &str| {
+        if let Some(attempt) = attempt.clone() {
+            updates.update(cx, |u, _| u.note(attempt.because(reason)));
+        }
+    };
     let installed = prepared.install();
     // Asked anew each time: a signal ends the session the app would start in.
     let again = || restart && closed && exit::signalled().is_none();
@@ -1138,6 +1240,7 @@ pub fn quit_install(cx: &mut App) {
         Ok(relaunch) => relaunch.without_restart(),
         Err(e) => {
             report(&format!("update install: {e}"));
+            failed(cx, &update_failure::why(&e));
             if runs_installer {
                 return start_again();
             }
@@ -1147,9 +1250,13 @@ pub fn quit_install(cx: &mut App) {
     };
     let launched = match relaunch {
         Relaunch::Restart(path) => launcher.restart(&path),
-        Relaunch::Installer { program, args } => launcher
-            .start_installer(&program, &args)
-            .inspect_err(|_| start_again()),
+        Relaunch::Installer { program, args } => {
+            launcher.start_installer(&program, &args).inspect_err(|e| {
+                // The app that starts again reads this at once.
+                failed(cx, &format!("the installer could not be started: {e}"));
+                start_again();
+            })
+        }
         Relaunch::Nothing => Ok(()),
         _ => Ok(()),
     };
