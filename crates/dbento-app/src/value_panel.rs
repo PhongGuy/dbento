@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dbento_core::{CellRef, EditValue, display_key};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
@@ -188,8 +188,8 @@ struct Draft {
     opening: String,
     editor: Entity<EditorState>,
     dirty: bool,
-    // Whether an input method was still composing in the editor when it last notified.
-    composing: bool,
+    // The text last checked while an input method was composing in it; None once that ended.
+    composed: Option<Rope>,
     // Its rows went while it was parked: it only waits to say so in the panel.
     lost: bool,
     check: DraftCheck,
@@ -1157,7 +1157,7 @@ impl ValuePanel {
             opening,
             editor,
             dirty: false,
-            composing: false,
+            composed: None,
             lost: false,
             check: DraftCheck::Fine,
             _changes: [changes, preedits],
@@ -1165,14 +1165,18 @@ impl ValuePanel {
     }
 
     // Follows text an input method has not committed, which the editor reports only by notifying.
-    // The notify after a composition counts too: a cancelled one takes its text back in silence.
+    // The end of a composition counts too: a cancelled one takes its text back in silence. The
+    // blinking cursor notifies as well, so the same text again is no change.
     fn preedit_changed(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
         // A parked draft's editor still notifies, and is not the live one.
         let Some(d) = self.draft.as_mut().filter(|d| d.editor == *editor) else {
             return;
         };
-        let composing = editor.read(cx).is_composing();
-        if std::mem::replace(&mut d.composing, composing) || composing {
+        // Cloning a rope shares its text, so this copies nothing however large the draft is.
+        let editor = editor.read(cx);
+        let composed = editor.is_composing().then(|| editor.text().clone());
+        if d.composed != composed {
+            d.composed = composed;
             self.draft_changed(cx);
         }
     }

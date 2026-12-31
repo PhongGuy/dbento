@@ -10,13 +10,16 @@ use dbento_app::results_pane::CloseResults;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
 use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence, ROWS_BEFORE_COMMIT};
+use dbento_app::value_view::TOO_DEEP_TO_FORMAT;
 use dbento_core::{ExplainMode, RelationKind, RelationRef, Sort};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::{TestInput, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityId, TestAppContext, Window,
 };
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 const TITLE: &str = "Discard an unapplied value panel draft?";
@@ -430,6 +433,34 @@ fn a_cancelled_composition_asks_nothing(cx: &mut TestAppContext) {
     assert!(texts(cx, &o).is_empty(), "nothing is left of it");
     assert!(request_run(cx, &o), "it runs");
     assert_eq!(question(cx, &o), None);
+}
+
+/// The blinking cursor notifies the editor too, which is no change to the text.
+#[gpui_kit::test]
+fn a_refused_format_stays_while_composing(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    select(cx, &o, 0, 4);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    type_draft(cx, &o, &deep);
+    let e = draft(cx, &o).expect("a draft editor");
+    compose(cx, &o, &e, Some(deep.len()..deep.len()), " ");
+    press(cx, &o, "value-panel-format");
+    assert!(e.read_with(cx, |e, _| e.is_composing()), "still composing");
+    let says = |cx: &mut TestAppContext| label_of(cx, o.win, "value-panel-error");
+    assert_eq!(says(cx).as_deref(), Some(TOO_DEEP_TO_FORMAT));
+    let blinks = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&blinks);
+    let _seen = cx.update(|cx| cx.observe(&e, move |_, _| seen.set(seen.get() + 1)));
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+    }
+    assert!(blinks.get() > 0, "the cursor blinked");
+    assert_eq!(says(cx).as_deref(), Some(TOO_DEEP_TO_FORMAT), "blinked");
+    compose(cx, &o, &e, None, "  ");
+    assert_eq!(says(cx), None, "a changed text is checked again");
 }
 
 #[gpui_kit::test]
