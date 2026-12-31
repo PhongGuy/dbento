@@ -100,7 +100,7 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
-use crate::queries_panel::{QueriesPanel, QueriesPanelEvent};
+use crate::queries_panel::{QueriesPanel, QueriesPanelEvent, unread_note};
 use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
@@ -3193,13 +3193,21 @@ impl Shell {
         let (Some(ws), Some(sidebar)) = (self.workspace.clone(), self.sidebar.clone()) else {
             return;
         };
-        let queries = match ws.saved_queries() {
-            Ok(saved) => saved.queries,
+        let saved = match ws.saved_queries() {
+            Ok(saved) => saved,
             Err(e) => return show_error("Cannot open", e.to_string(), window, cx),
         };
+        // The gap is told only when the palette opens on the saved queries themselves.
+        let unread = unread_note(&saved.unread);
+        let incomplete = unread.is_some();
+        if let Some(text) = unread.filter(|_| mode == Mode::Queries) {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
         let init = PaletteInit {
             sidebar,
-            queries,
+            queries: saved.queries,
+            incomplete,
             recent: self.recent_tables.clone(),
         };
         let dir = ws.dir().to_path_buf();

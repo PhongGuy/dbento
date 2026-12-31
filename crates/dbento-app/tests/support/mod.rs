@@ -1612,3 +1612,30 @@ pub fn centred_banner(
     }
     row.1 - row.0
 }
+
+/// A folder nobody may open, opened again when dropped so the test's files can be deleted.
+#[cfg(unix)]
+pub struct Shut(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Shut {
+    /// Shuts `folder`; None when permissions do not hold this user back, as for root.
+    pub fn new(folder: std::path::PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let shut = Self(folder);
+        if std::fs::read_dir(&shut.0).is_ok() {
+            eprintln!("skipped: folder permissions do not hold this user back");
+            return None;
+        }
+        Some(shut)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
