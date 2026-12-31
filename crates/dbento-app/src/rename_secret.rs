@@ -13,8 +13,8 @@ use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
     Workspace, adopt_secret, ai_password_env_var, ai_password_move, bind_key_from_disk,
     closed_renames, key_passphrase_env_var, login_shown, proxy_password_env_var,
-    proxy_password_move, resolve_ssh, secret_env_var, secret_renames, ssh_key_passphrase_env_var,
-    ssh_password_env_var,
+    proxy_password_move, resolve_ssh, secret_env_var, secret_renames, seen_text,
+    ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -201,6 +201,7 @@ pub fn withheld_keys(new: &Workspace, r: &SecretRename, home: Option<&SshHome>) 
 }
 
 /// The connection list a workspace had before its dbento.toml changed.
+#[derive(Clone)]
 pub enum OldList {
     /// The one that was installed, with its real values.
     Installed(Arc<Workspace>),
@@ -218,6 +219,14 @@ pub struct Listed {
 }
 
 impl OldList {
+    /// This list as a session keeps it; None when it is too long.
+    pub fn to_keep(&self) -> Option<String> {
+        match self {
+            OldList::Installed(ws) => seen_text(ws),
+            OldList::Stored(seen) => Some(seen.clone()),
+        }
+    }
+
     /// The renames from this list to `new`. Reads `~/.ssh/config`: off the UI thread.
     pub fn renames(&self, new: &Workspace, home: Option<&SshHome>) -> Listed {
         let paired = |old: &Workspace, renames: Vec<SecretRename>| {
@@ -337,17 +346,18 @@ fn ssh_password_keys(
     }
 }
 
-/// Reads both names of every carried slot; an unavailable keychain reads as empty, as
-/// secret resolution treats it, and any other failure is returned.
+/// Reads both names of every carried slot; any failure is returned.
 pub fn probe(store: &dyn SecretStore, keys: &RenameKeys) -> Result<Held, SecretError> {
     probe_with(&ReadOnce::new(store), keys)
 }
 
 /// Whether entries are held, each read from the keychain at most once, since look-alikes share
-/// most of their keys. Keeps no secret, only whether there was one.
+/// most of their keys. Keeps no secret, only whether there was one. Once the keychain can't be
+/// reached it is left alone, since every read may put up another unlock prompt.
 struct ReadOnce<'a> {
     store: &'a dyn SecretStore,
     read: RefCell<Vec<(SecretKey, Result<bool, SecretError>)>>,
+    unavailable: RefCell<Option<SecretError>>,
 }
 
 impl<'a> ReadOnce<'a> {
@@ -355,6 +365,7 @@ impl<'a> ReadOnce<'a> {
         Self {
             store,
             read: RefCell::default(),
+            unavailable: RefCell::default(),
         }
     }
 
@@ -363,11 +374,13 @@ impl<'a> ReadOnce<'a> {
         if let Some((_, known)) = read.iter().find(|(k, _)| k == key) {
             return known.clone();
         }
-        let held = match self.store.get(key) {
-            Ok(found) => Ok(found.is_some()),
-            Err(SecretError::Unavailable { .. }) => Ok(false),
-            Err(e) => Err(e),
-        };
+        if let Some(e) = &*self.unavailable.borrow() {
+            return Err(e.clone());
+        }
+        let held = self.store.get(key).map(|found| found.is_some());
+        if let Err(e @ SecretError::Unavailable { .. }) = &held {
+            *self.unavailable.borrow_mut() = Some(e.clone());
+        }
         read.push((key.clone(), held.clone()));
         held
     }
@@ -425,6 +438,13 @@ pub struct Probed {
     pub keys: RenameKeys,
     /// What was found, or why it could not be read.
     pub held: Result<Probe, SecretError>,
+}
+
+impl Probed {
+    /// Whether the old name may hold something that has not moved.
+    pub fn may_move(&self) -> bool {
+        self.held.as_ref().map_or(true, |h| h.found.movable())
+    }
 }
 
 /// What was found, and how it is split: `silent` moves at once, `ask` only on a yes.
@@ -485,6 +505,18 @@ pub struct Checked {
     pub left: Vec<String>,
     /// The look-alikes whose secrets could not be read.
     pub unchecked: Option<Unchecked>,
+    /// Set when the keychain could not be reached: then no move is safe to start, since each
+    /// could prompt again, and the other fields are left empty.
+    pub waits: Option<Waits>,
+}
+
+/// The renames a check could not finish, since the keychain could not be reached.
+#[derive(Debug)]
+pub struct Waits {
+    /// The renames that may still have something to move, in name order.
+    pub renames: Vec<SecretRename>,
+    /// Why.
+    pub why: SecretError,
 }
 
 /// Old names, sorted, that may hold secrets, and the first reason they could not be read.
@@ -515,6 +547,18 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
             Probed { rename, keys, held }
         })
         .collect();
+    if let Some(why) = entries.unavailable.take() {
+        let waiting = probed.into_iter().filter(Probed::may_move);
+        return Checked {
+            moves: Vec::new(),
+            left: Vec::new(),
+            unchecked: None,
+            waits: Some(Waits {
+                renames: waiting.map(|p| p.rename).collect(),
+                why,
+            }),
+        };
+    }
     let shared = |p: &Probed, other: &Probed| {
         (p.rename.from == other.rename.from) != (p.rename.to == other.rename.to)
     };
@@ -527,6 +571,7 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
             moves: probed,
             left: Vec::new(),
             unchecked: None,
+            waits: None,
         };
     }
     let proven = proven(&entries, &probed);
@@ -546,6 +591,7 @@ pub fn probe_all(store: &dyn SecretStore, pairs: Vec<(SecretRename, RenameKeys)>
         moves,
         left,
         unchecked,
+        waits: None,
     }
 }
 
@@ -778,6 +824,63 @@ pub fn move_ask(r: &SecretRename, held: Held) -> Ask {
                 label: "Move".into(),
                 danger: false,
             },
+        ],
+        default: 0,
+        cancel: 0,
+    }
+}
+
+/// The question for `renames` that wait for a keychain which failed with `why`: Not now (0, default
+/// and cancel), Try again (1) or Leave it there (2). `late` are renames Try again can't look for.
+pub fn waits_ask(renames: &[SecretRename], late: &[SecretRename], why: &SecretError) -> Ask {
+    // An old name with several candidates is one of the look-alikes, which could be any of them.
+    let mut told: Vec<(&str, &str)> = Vec::new();
+    for r in renames {
+        match told.iter_mut().find(|(from, _)| *from == r.from) {
+            Some((_, to)) if *to != r.to => *to = "another name",
+            Some(_) => {}
+            None => told.push((&r.from, &r.to)),
+        }
+    }
+    let changes: Vec<String> = (told.iter().enumerate())
+        .map(|(i, (from, to))| match i {
+            0 => format!("{from} was renamed to {to}"),
+            _ => format!("{from} to {to}"),
+        })
+        .collect();
+    let stays = match told.as_slice() {
+        [(from, _)] => format!("it is still under {from}"),
+        _ => "them is still under the old names".to_owned(),
+    };
+    let mut detail = format!(
+        "{} in dbento.toml, but the keychain could not be read, so anything saved for {stays}. \
+         Unlock the keychain, then choose Try again. Not now checks again the next time this \
+         workspace opens.",
+        some_names(&changes)
+    );
+    if !late.is_empty() {
+        let late = late.iter().map(|r| format!("{} (now {})", r.from, r.to));
+        detail.push_str(&format!(
+            " Try again does not look under {}: enter anything saved there again in Edit \
+             connection.",
+            some_names(&late.collect::<Vec<_>>())
+        ));
+    }
+    detail.push_str(&format!("\n{why}"));
+    let choice = |id, label: &'static str| Choice {
+        id,
+        label: label.into(),
+        danger: false,
+    };
+    Ask {
+        title: "Saved passwords not moved yet".into(),
+        detail: Some(detail.into()),
+        sql: None,
+        language: "text",
+        choices: vec![
+            choice("rename-waits-later", "Not now"),
+            choice("rename-waits-retry", "Try again"),
+            choice("rename-waits-leave", "Leave it there"),
         ],
         default: 0,
         cancel: 0,

@@ -106,7 +106,7 @@ use crate::query_tab::{
 };
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
-    Listed, OldList, Probed, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
+    Listed, OldList, Probed, Waits, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
     not_moved_text, probe_all, stays_line, still_renamed,
 };
 use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
@@ -152,12 +152,14 @@ mod left_tabs;
 mod quit;
 mod replace;
 mod shared_tabs;
+mod unsettled;
 use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
 use hop_ask::HopRoom;
 use replace::{Exit, OPENING, Open, openable, script_text};
 use shared_tabs::Mine;
+use unsettled::{Ended, Unsettled};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -770,6 +772,8 @@ pub struct Shell {
     unlocking: bool,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
+    // The older list the session keeps instead, while its renames are not all checked.
+    unsettled: Option<Unsettled>,
     sidebar: Option<Entity<Sidebar>>,
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
@@ -1128,6 +1132,7 @@ impl Shell {
             workspace: None,
             file: None,
             seen: None,
+            unsettled: None,
             sidebar: None,
             tabs: Vec::new(),
             tab_observes: Vec::new(),
@@ -1554,6 +1559,7 @@ impl Shell {
                 }
             })
             .collect();
+        let seen = self.list_to_save();
         let session = WorkspaceSession {
             workspace: ws.dir().to_path_buf(),
             tabs,
@@ -1564,8 +1570,8 @@ impl Shell {
                 .as_ref()
                 .map(|s| s.read(cx).collapsed_paths())
                 .unwrap_or_default(),
-            seen: self.seen.clone(),
-            seen_masked: self.seen.as_ref().map(|_| MASK_VERSION),
+            seen_masked: seen.as_ref().map(|_| MASK_VERSION),
+            seen,
             pin_epoch: PIN_EPOCH,
         };
         self.put_shared_session(session, cx);
@@ -4150,6 +4156,7 @@ impl Shell {
             self.dock = Dock::Closed;
         }
         self.definition_panel.update(cx, |p, cx| p.clear(cx));
+        self.close_waiting(window, cx);
         self.watch = None;
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.watch_problem = None;
@@ -4164,6 +4171,7 @@ impl Shell {
         self.workspace = None;
         self.file = None;
         self.seen = None;
+        self.unsettled = None;
         self.left_out = Vec::new();
         self.sidebar = None;
         self._sidebar_events = None;
@@ -4657,6 +4665,11 @@ impl Shell {
         // Recent entries name the real folder, so a link or `..` path adds no duplicate.
         let real = ws.dir().to_path_buf();
         self.seen = seen_text(&ws);
+        // Kept before anything saves the session, so an old list outlives a check that a locked
+        // keychain or a quit cuts short.
+        self.unsettled = None;
+        let kept = previous.filter(|p| Some(p) != self.seen.as_ref());
+        self.keep_list(kept.clone());
         self.workspace = Some(ws);
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.error = None;
@@ -4682,7 +4695,7 @@ impl Shell {
         // A rename made while this folder was not open moves its secrets now, unless
         // the window is closing or the list is the one last installed.
         if !self.closing
-            && let Some(seen) = previous.filter(|p| Some(p) != self.seen.as_ref())
+            && let Some(seen) = kept
         {
             self.carry_renamed_secrets(OldList::Stored(seen), window, cx);
         }
@@ -5462,25 +5475,37 @@ impl Shell {
         let Some(new) = self.workspace.clone() else {
             return;
         };
+        let Some(generation) = self.begin_check() else {
+            return self.tell_new_renames(old, window, cx);
+        };
         let home = self.services.ssh.home().cloned();
         let store = Arc::clone(&self.services.store);
         let env = Arc::clone(&self.services.env);
+        let in_memory = self.services.secrets_in_memory;
         cx.spawn_in(window, async move |this, cx| {
             let (probing, listed) = (Arc::clone(&store), Arc::clone(&new));
-            let (checked, crowded) = cx
+            let from = old.clone();
+            let (checked, mut crowded, nothing) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Listed { pairs, crowded } = old.renames(&listed, home.as_ref());
-                    (probe_all(&*probing, pairs), crowded)
+                    let Listed { pairs, crowded } = from.renames(&listed, home.as_ref());
+                    let nothing = pairs.is_empty() && crowded.is_empty();
+                    (probe_all(&*probing, pairs), crowded, nothing)
                 })
                 .await;
+            // A check that could not read the keychain, or had none, comes again: said then.
+            if in_memory || checked.waits.is_some() {
+                crowded.clear();
+            }
             if let Some(detail) =
                 left_behind_text(&checked.left, checked.unchecked.as_ref(), &crowded)
             {
                 let _ = cx.update(|w, cx| show_error("Passwords not moved", detail, w, cx));
             }
             let mut lines = Vec::new();
-            for Probed { rename, keys, held } in checked.moves {
+            let mut waits = checked.waits;
+            let mut moves = checked.moves.into_iter();
+            'moves: while let Some(Probed { rename, keys, held }) = moves.next() {
                 let held = match held {
                     Ok(held) => held,
                     Err(e) => {
@@ -5528,16 +5553,26 @@ impl Shell {
                         .spawn(async move { adopt_held(&*store, &keys, slots) })
                         .await;
                     if let Err(e) = moved {
+                        // The rest would only prompt again, so it waits with this one.
+                        if matches!(e, SecretError::Unavailable { .. }) {
+                            let rest = moves.filter(Probed::may_move).map(|p| p.rename);
+                            waits = Some(Waits {
+                                renames: std::iter::once(rename).chain(rest).collect(),
+                                why: e,
+                            });
+                            break 'moves;
+                        }
                         let detail = not_moved_text(&e, &rename.to, Some(slots));
                         let _ = cx.update(|w, cx| show_error("Password not moved", detail, w, cx));
                     }
                 }
             }
-            if !lines.is_empty() {
-                let _ = cx.update(|w, cx| {
-                    let _ = ask(env_notice(&lines), w, cx);
-                });
-            }
+            let ended = Ended {
+                nothing,
+                waits,
+                lines,
+            };
+            let _ = this.update_in(cx, |s, w, cx| s.end_check(generation, old, ended, w, cx));
         })
         .detach();
     }
@@ -5572,6 +5607,7 @@ impl Shell {
                 match Workspace::from_text(current.dir().to_path_buf(), &file, &text) {
                     Ok(ws) => {
                         self.toml_problem = None;
+                        self.keep_list(self.seen.clone());
                         self.install_workspace(ws, window, cx);
                         let old = OldList::Installed(Arc::clone(&current));
                         self.carry_renamed_secrets(old, window, cx);
