@@ -187,14 +187,18 @@ fn a_panic_inside_the_hook_aborts() {
     assert!(!left(f.path()), "{}", ended.out);
 }
 
-fn aborted(status: &std::process::ExitStatus, out: &str) {
+/// Fails unless `status` is that of an abort: no success, and not the 101 of a failed libtest run.
+pub(crate) fn aborted(status: &std::process::ExitStatus, out: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{out}");
     }
     #[cfg(not(unix))]
-    assert!(!status.success() && status.code() != Some(101), "{out}");
+    assert!(
+        !status.success() && status.code() != Some(101),
+        "{status}: {out}"
+    );
 }
 
 #[cfg(unix)]

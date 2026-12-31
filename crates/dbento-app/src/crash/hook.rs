@@ -28,8 +28,10 @@ const QUIT_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(5);
 
 /// The texts std panics with when it aborts the process afterwards, whatever thread it is on.
+/// MSVC code never sends the second.
 const ABORTS: [&str; 2] = ["panic in a function that cannot unwind", IN_CLEANUP];
 /// The one after a panic that came while its thread was unwinding from another.
+/// MSVC code never sends it, so the hook cannot tell there that the second panic was fatal.
 const IN_CLEANUP: &str = "panic in a destructor during cleanup";
 
 /// The thread whose panic ends the app; the first install wins.

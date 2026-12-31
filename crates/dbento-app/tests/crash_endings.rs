@@ -1,6 +1,8 @@
 //! The other ways a run ends: which of them leave a crash report, and that none of them hangs.
 use std::time::Duration;
 
+#[cfg(target_env = "msvc")]
+use crate::crash_exit::aborted;
 #[cfg(unix)]
 use crate::crash_hook::ENDS;
 use crate::crash_hook::{ABORTED, installed};
@@ -135,6 +137,7 @@ fn child_background_panics_while_unwinding() {
     let _ = std::thread::spawn(panic_twice).join();
 }
 
+#[cfg(not(target_env = "msvc"))]
 #[test]
 fn a_background_panic_while_unwinding_is_told_with_the_one_that_began_it() {
     let f = Folders::new();
@@ -143,6 +146,62 @@ fn a_background_panic_while_unwinding_is_told_with_the_one_that_began_it() {
     let text = f.report(&ended.out).text();
     let cause = "\nShortly before: crates/dbento-app/tests/support/crash_child.rs:";
     assert!(text.contains(cause), "{text}");
+}
+
+// MSVC code ends the process without the panic that says the second one was fatal, so the hook
+// cannot tell it from one the app survives. A compiler that starts to report this case turns the
+// test red on purpose.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_background_panic_while_unwinding_ends_the_app_without_a_report() {
+    let f = Folders::new();
+    let ended = f.run("crash_endings", "child_background_panics_while_unwinding");
+    aborted(&ended.status, &ended.out);
+    for payload in ["canary-first", "canary-second"] {
+        assert!(ended.out.contains(payload), "{payload}: {}", ended.out);
+    }
+    for kind in ["json", "tmp"] {
+        assert!(f.crash_files(kind).is_empty(), "{kind}: {}", ended.out);
+    }
+}
+
+/// Panics when dropped and catches it, so an unwinding thread goes on unwinding.
+struct CaughtPanic;
+impl Drop for CaughtPanic {
+    fn drop(&mut self) {
+        let caught = std::panic::catch_unwind(|| panic!("canary-second"));
+        assert!(caught.is_err(), "it panicked");
+    }
+}
+
+#[test]
+fn child_background_catches_a_panic_while_unwinding() {
+    let Some((_, paths)) = child("child_background_catches_a_panic_while_unwinding") else {
+        return;
+    };
+    installed(&paths);
+    let thread = std::thread::spawn(|| {
+        let _second = CaughtPanic;
+        first_panic();
+    });
+    assert!(thread.join().is_err(), "the thread panicked");
+    crash::hook::quit();
+}
+
+// Why the hook does not call every second panic of an unwinding thread fatal.
+#[test]
+fn a_panic_caught_while_unwinding_ends_nothing_and_leaves_nothing() {
+    let f = Folders::new();
+    let ended = f.run(
+        "crash_endings",
+        "child_background_catches_a_panic_while_unwinding",
+    );
+    assert!(ended.status.success(), "{}", ended.out);
+    for payload in ["canary-first", "canary-second"] {
+        assert!(ended.out.contains(payload), "{payload}: {}", ended.out);
+    }
+    let left = std::fs::read_dir(f.paths().crashes).unwrap().count();
+    assert_eq!(left, 0, "no report and no lock: {}", ended.out);
 }
 
 #[test]
