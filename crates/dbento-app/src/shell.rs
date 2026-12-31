@@ -73,7 +73,7 @@ use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
     DownloadId, DownloadRequest, Downloads, download_dir, downloads_strip, replace_existing,
 };
-use crate::drafts::{DraftSlot, Drafts};
+use crate::drafts::{Draft, DraftSlot, Drafts};
 use crate::history::HistoryLog;
 use crate::history_panel::{HistoryPanel, HistoryPanelEvent};
 use crate::host_keys::{HostKeyAnswer, HostKeyPrompt, host_key_ask, serve_prompts};
@@ -153,11 +153,13 @@ mod import_commit;
 mod left_tabs;
 mod quit;
 mod replace;
+mod shared_tabs;
 use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
 use hop_ask::HopRoom;
 use replace::{Exit, OPENING, Open, openable, script_text};
+use shared_tabs::Mine;
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -845,6 +847,8 @@ pub struct Shell {
     next_query: usize,
     // The open workspace's saved tabs whose connection is gone, carried by every session save.
     left_out: Vec<LeftOutTab>,
+    // Which saved tabs are this window's and which another window has.
+    sharing: shared_tabs::Sharing,
     // The explorer's selection serial as the last tab activation left it, so `new_tab` can
     // tell a selection the user made since.
     activated_serial: u64,
@@ -1185,6 +1189,7 @@ impl Shell {
             restoring: false,
             next_query: 1,
             left_out: Vec::new(),
+            sharing: shared_tabs::Sharing::default(),
             activated_serial: 0,
             shown_serial: 0,
             tab_menu_target: None,
@@ -1237,6 +1242,7 @@ impl Shell {
         // The OS close goes through `request_close`; a shell already gone lets it close.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            updates::closing_by_hand(cx);
             this.update(cx, |shell, cx| shell.request_close(window, cx))
                 .unwrap_or(true)
         });
@@ -1531,7 +1537,10 @@ impl Shell {
                 let file = Arc::clone(&file);
                 cx.background_spawn(async move { save_state(&file) }).await;
             }
-            let _ = this.update(cx, |s, _| s.saving = false);
+            let _ = this.update(cx, |s, _| {
+                s.saving = false;
+                s.sharing.session_written();
+            });
         })
         .detach();
     }
@@ -1589,11 +1598,7 @@ impl Shell {
             seen_masked: self.seen.as_ref().map(|_| MASK_VERSION),
             pin_epoch: PIN_EPOCH,
         };
-        if self.file.is_some() {
-            self.update_saved(move |s| s.put_file_session(session.clone()), cx);
-        } else {
-            self.update_saved(move |s| s.put_session(session.clone()), cx);
-        }
+        self.put_shared_session(session, cx);
     }
 
     /// The open workspace, if any.
@@ -2318,7 +2323,8 @@ impl Shell {
         if !self.may_open_on(name, window, cx) {
             return None;
         }
-        let tab = self.push_tab(name, Drafts::new_id(), window, cx)?;
+        let draft = self.draft_store().new_slot();
+        let tab = self.push_tab(name, draft, window, cx)?;
         self.activate(self.tabs.len() - 1, window, cx);
         Some(tab)
     }
@@ -2339,11 +2345,11 @@ impl Shell {
     }
 
     // Appends an unconnected tab on connection `name`, declared or derived, that keeps its
-    // edited text as draft `draft_id`; None without that connection or while the window closes.
+    // edited text in `draft`; None without that connection or while the window closes.
     fn push_tab(
         &mut self,
         name: &str,
-        draft_id: String,
+        draft: DraftSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<QueryTab>> {
@@ -2384,7 +2390,7 @@ impl Shell {
             model
         });
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);
-        let draft = DraftSlot::new(Drafts::new(self.services.paths.drafts.clone()), draft_id);
+        self.sharing.claimed.insert(draft.id().to_owned());
         let height = self.editor_height.map(px);
         let snippets = self.snippet_store.clone();
         let focus = window.focused(cx);
@@ -2474,6 +2480,10 @@ impl Shell {
                 this.download_object(&name, key.clone(), window, cx);
             }
             QueryTabEvent::DiscardSettled => this.open_waiting(window, cx),
+            QueryTabEvent::DraftMoved => {
+                this.follow_drafts(cx);
+                this.tell_moved(window, cx);
+            }
         });
         // A filter, a sort or leaving the browse changes what the session restores.
         let weak = tab.downgrade();
@@ -3852,7 +3862,7 @@ impl Shell {
         if tab.read(cx).apply_dialog_open() {
             window.close_dialog(cx);
         }
-        tab.update(cx, |t, cx| t.discard_draft(cx));
+        self.leave_draft(&tab, window, cx);
         drop(self.tab_observes.remove(ix));
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.close(cx));
@@ -4210,6 +4220,7 @@ impl Shell {
     fn shut_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shut_connection_form(window, cx);
         self.close_all_tabs(cx);
+        self.sharing.reset();
         if let Some(sidebar) = &self.sidebar {
             for closing in sidebar.update(cx, |s, _| s.close_catalogs()) {
                 self.keep_closing(closing.wait(), cx);
@@ -7942,17 +7953,19 @@ impl Shell {
         .detach();
     }
 
-    // Reopens the workspace's saved tabs and its unclaimed drafts without running anything;
-    // only the activated tab connects. A saved query that no longer reads leaves its tab
-    // unbound, keeping the draft text.
-    fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // Opens the saved tabs and drafts of `mine` behind the open ones, and carries on those whose
+    // connection is gone. A saved query that no longer reads leaves its tab unbound, keeping the
+    // draft text. The saved active tab is activated only when no tab is yet.
+    fn open_mine(&mut self, mine: Mine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
-        let drafts = Drafts::new(self.services.paths.drafts.clone()).load(ws.dir());
+        let store = self.draft_store();
+        let (session, drafts, claims) = (mine.session.as_ref(), mine.drafts, mine.claims);
+        let mut read: HashMap<String, Draft> =
+            (drafts.iter()).map(|d| (d.id.clone(), d.clone())).collect();
         // A child is not declared, so every saved, left-out or drafted name that resolves now
         // joins the declared ones; a child the parent no longer lists stays out.
-        let session = self.saved.session(ws.dir());
         let mut owned: Vec<String> = ws
             .connections()
             .iter()
@@ -7978,7 +7991,7 @@ impl Shell {
             ui::notice(window, cx, ui::Notice { text, kind });
         }
         left.iter_mut().for_each(|l| l.told = true);
-        self.left_out = left;
+        self.left_out.extend(left);
         // The folder is listed only when some tab edits a saved query.
         let queries = if plan.iter().any(|t| t.file.is_some()) {
             ws.saved_queries().unwrap_or_default()
@@ -7990,11 +8003,16 @@ impl Shell {
         // ones left closed included.
         let closed = self.left_out.iter().filter_map(|l| l.tab.number);
         let numbers = plan.iter().filter_map(|t| t.number).chain(closed);
-        self.next_query = numbers.max().unwrap_or(0) + 1;
+        self.next_query = self.next_query.max(numbers.max().unwrap_or(0) + 1);
         // A tab the closing window refuses must not drop out of the saved session.
         let mut refused = false;
+        let first = self.tabs.len();
         for restored in plan {
-            let Some(tab) = self.push_tab(&restored.connection, restored.draft, window, cx) else {
+            let claim = claims.get(&restored.draft).cloned().flatten();
+            let (id, base) = (restored.draft.clone(), read.remove(&restored.draft));
+            let draft = DraftSlot::read(store.clone(), id, claim, base);
+            let Some(tab) = self.push_tab(&restored.connection, draft, window, cx) else {
+                self.sharing.claimed.remove(&restored.draft);
                 refused = true;
                 continue;
             };
@@ -8059,8 +8077,8 @@ impl Shell {
             });
             self.number_untitled(&tab, cx);
         }
-        if let Some(active) = active {
-            self.activate(active, window, cx);
+        if let Some(active) = active.filter(|_| self.active.is_none()) {
+            self.activate(first + active, window, cx);
         }
         // Only the activated tab connects here, which keeps a large session within the cap.
         debug_assert!(
@@ -9217,6 +9235,7 @@ impl Shell {
         // named copy drawn over it, and above an open dialog, closes the same way.
         let this = cx.weak_entity();
         let close: crate::window_controls::CloseAction = Rc::new(move |window, cx| {
+            updates::closing_by_hand(cx);
             let _ = this.update(cx, |shell, cx| shell.title_close(window, cx));
         });
         let kit_close = Rc::clone(&close);

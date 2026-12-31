@@ -1,6 +1,7 @@
-//! The app's update check: at most one automatic check a day over a state file, a manual
-//! check that reports its result, the offer the banner shows, and the release prepared from
-//! that offer and armed for install when the app quits.
+//! The app's update check: one automatic check a day over a state file and one at each start
+//! that finds an update left unfinished, a manual check that reports its result, the offer the
+//! banner shows, and the release prepared from that offer and armed for install when the app
+//! quits.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,10 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::persist::{self, ChangeQueue};
+use crate::quit_save::report;
 use crate::shell::Shell;
-use crate::{persist, settings_store, ui};
+use crate::{exit, settings_store, ui};
 
 /// When updates were last checked and which release the user chose to skip.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -30,6 +33,9 @@ pub struct UpdateState {
     pub last_check: Option<u64>,
     /// The release version the user skipped.
     pub skipped_version: Option<String>,
+    /// Set while an update may have left files behind: a mark of the copy that last began one.
+    /// It never says what to install.
+    pub unfinished: Option<String>,
 }
 
 /// A newer release, as the banner presents it.
@@ -82,6 +88,9 @@ pub type Stager = Rc<dyn Fn(&mut App, String, Progress) -> Task<Result<Prepared,
 /// Fetches the release notes for the offered version: Ok(None) when the release lists none.
 pub type Notes = Rc<dyn Fn(&mut App, String) -> Task<Result<Option<ReleaseNotes>, String>>>;
 
+/// Removes what earlier updates left behind; true when something was kept for a later sweep.
+pub type Sweeper = Rc<dyn Fn(&mut App) -> Task<bool>>;
+
 /// Where the offered release's notes stand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotesState {
@@ -123,24 +132,39 @@ pub struct Prepared {
 #[derive(Debug)]
 enum Install {
     Staged(InstallKind, Staged),
-    Only(Relaunch),
+    Only(Relaunch, fn()),
 }
 
 impl Prepared {
-    /// The release `staged` for the install `kind`.
-    pub fn new(version: String, kind: InstallKind, staged: Staged) -> Self {
-        Prepared {
+    /// The release `staged` for the install `kind`, unpacked first where that is the slow part,
+    /// so the quit never has to. It needs a tokio runtime.
+    pub async fn new(
+        version: String,
+        kind: InstallKind,
+        staged: Staged,
+    ) -> Result<Self, InstallError> {
+        let staged = update::unpack(&kind, staged).await?;
+        Ok(Prepared {
             version,
             how: Install::Staged(kind, staged),
-        }
+        })
     }
 
     /// Installs nothing and relaunches as given; for tests.
     pub fn relaunch_only(version: impl Into<String>, relaunch: Relaunch) -> Self {
         Prepared {
             version: version.into(),
-            how: Install::Only(relaunch),
+            how: Install::Only(relaunch, || {}),
         }
+    }
+
+    /// Runs `step` as the install of a [`Self::relaunch_only`] release; for tests.
+    #[must_use]
+    pub fn with_install_step(mut self, step: fn()) -> Self {
+        if let Install::Only(_, during) = &mut self.how {
+            *during = step;
+        }
+        self
     }
 
     /// The release version.
@@ -152,7 +176,29 @@ impl Prepared {
     pub fn install(self) -> Result<Relaunch, InstallError> {
         match self.how {
             Install::Staged(kind, staged) => update::install(&kind, staged),
-            Install::Only(relaunch) => Ok(relaunch),
+            Install::Only(relaunch, step) => {
+                step();
+                Ok(relaunch)
+            }
+        }
+    }
+
+    // A separate program does the install after this process, so the session must go on.
+    fn runs_installer(&self) -> bool {
+        matches!(
+            &self.how,
+            Install::Staged(InstallKind::WindowsNsis, _)
+                | Install::Only(Relaunch::Installer { .. }, _)
+        )
+    }
+
+    // The installed app this release would replace, if the app itself does the installing.
+    fn installed_app(&self) -> Option<PathBuf> {
+        match &self.how {
+            Install::Staged(InstallKind::AppImage(app) | InstallKind::MacApp(app), _) => {
+                Some(app.clone())
+            }
+            Install::Staged(..) | Install::Only(..) => None,
         }
     }
 
@@ -161,18 +207,20 @@ impl Prepared {
         self.version == version
             && match &self.how {
                 Install::Staged(_, staged) => staged.version() == version,
-                Install::Only(_) => true,
+                Install::Only(..) => true,
             }
     }
 
-    // A release that will not be installed leaves no staged file behind; failure is harmless.
+    // A release that will not be installed leaves nothing behind; failure is harmless.
     fn discard(self) {
         if let Install::Staged(_, staged) = self.how {
-            // Release the lock first, so no platform refuses to delete a file it still holds.
-            let path = staged.path().to_path_buf();
-            drop(staged);
-            let _ = std::fs::remove_file(path);
+            staged.discard();
         }
+    }
+
+    // As `discard`, off the main thread: an unpacked app is a large folder.
+    fn discard_apart(self, cx: &App) {
+        cx.background_spawn(async move { self.discard() }).detach();
     }
 }
 
@@ -182,6 +230,8 @@ pub trait Launcher {
     fn restart(&self, path: &Path) -> std::io::Result<()>;
     /// Starts the installer `program` with `args` now.
     fn start_installer(&self, program: &Path, args: &[OsString]) -> std::io::Result<()>;
+    /// Starts the program this process runs from again, now.
+    fn start_again(&self) -> std::io::Result<()>;
 }
 
 /// The launcher that starts real processes.
@@ -208,6 +258,10 @@ impl Launcher for SystemLauncher {
     fn start_installer(&self, program: &Path, args: &[OsString]) -> std::io::Result<()> {
         Command::new(program).args(args).spawn().map(drop)
     }
+
+    fn start_again(&self) -> std::io::Result<()> {
+        Command::new(std::env::current_exe()?).spawn().map(drop)
+    }
 }
 
 // The launcher of a build that never installs: nothing is started.
@@ -218,6 +272,9 @@ impl Launcher for NoLauncher {
         Ok(())
     }
     fn start_installer(&self, _: &Path, _: &[OsString]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn start_again(&self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -258,6 +315,7 @@ pub struct UpdateHooks {
     checker: Option<Checker>,
     stager: Option<Stager>,
     notes: Option<Notes>,
+    sweeper: Option<Sweeper>,
     launcher: Rc<dyn Launcher>,
 }
 
@@ -268,6 +326,7 @@ impl UpdateHooks {
             checker: None,
             stager: None,
             notes: None,
+            sweeper: None,
             launcher: Rc::new(NoLauncher),
         }
     }
@@ -278,6 +337,7 @@ impl UpdateHooks {
             checker: Some(checker),
             stager: None,
             notes: None,
+            sweeper: None,
             launcher: Rc::new(NoLauncher),
         }
     }
@@ -298,6 +358,14 @@ impl UpdateHooks {
         }
     }
 
+    /// Clears up after an unfinished update with `s`.
+    pub fn with_sweeper(self, s: Sweeper) -> Self {
+        UpdateHooks {
+            sweeper: Some(s),
+            ..self
+        }
+    }
+
     /// Starts processes with `l`.
     pub fn with_launcher(self, l: Rc<dyn Launcher>) -> Self {
         UpdateHooks {
@@ -308,7 +376,8 @@ impl UpdateHooks {
 
     /// The checker over `build_config(Product::App)`; none when this build is not configured.
     /// A configuration that is present but invalid gives a checker that reports why. The
-    /// stager is added only when the app owns its install (AppImage, `.app` or NSIS).
+    /// stager and the sweeper are added only when the app owns its install (AppImage, `.app`
+    /// or NSIS).
     pub fn real() -> Self {
         let cfg = match update::build_config(Product::App) {
             Ok(cfg) => cfg,
@@ -323,7 +392,7 @@ impl UpdateHooks {
             kind,
             InstallKind::AppImage(_) | InstallKind::MacApp(_) | InstallKind::WindowsNsis
         );
-        let stager = owned.then(|| real_stager(cfg.clone(), kind));
+        let stager = owned.then(|| (real_stager(cfg.clone(), kind.clone()), real_sweeper(kind)));
         // The notes hook reads the release the last check found, so it needs no check of its own.
         let found: Arc<Mutex<Option<Available>>> = Arc::default();
         let notes = real_notes(Arc::clone(&found));
@@ -350,20 +419,17 @@ impl UpdateHooks {
             .with_notes(notes)
             .with_launcher(Rc::new(SystemLauncher));
         match stager {
-            Some(s) => hooks.with_stager(s),
+            Some((stager, sweeper)) => hooks.with_stager(stager).with_sweeper(sweeper),
             None => hooks,
         }
     }
 }
 
-// Sweeps stale staged files, checks again so only the release still offered for this install
-// is fetched, then downloads and verifies it beside the target.
+// Checks again, so only the release still offered for this install is fetched, then prepares it.
 fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
     Rc::new(move |cx: &mut App, version: String, progress: Progress| {
         let (cfg, kind) = (cfg.clone(), kind.clone());
         let job = crate::tokio_bridge::spawn(cx, async move {
-            let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
-            update::sweep_staged(&dir);
             let a = match update::check(&cfg).await {
                 Ok(Some(a)) => a,
                 Ok(None) => return Err("no newer release is available".to_string()),
@@ -372,16 +438,41 @@ fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
             if a.version() != version {
                 return Err(format!("the newest release is now {}", a.version()));
             }
-            if !kind.accepts(a.format()) {
-                return Err("the release is not packaged for this install".to_string());
-            }
-            let staged = update::download(&a, &dir, progress)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(Prepared::new(version, kind, staged))
+            stage(kind, a, progress).await
         });
         cx.background_spawn(async move { job.await.map_err(|e| e.to_string())? })
     })
+}
+
+fn real_sweeper(kind: InstallKind) -> Sweeper {
+    Rc::new(move |cx: &mut App| {
+        let kind = kind.clone();
+        cx.background_spawn(async move { update::sweep(&kind) })
+    })
+}
+
+/// Downloads and verifies the release `a` beside the install `kind` and gets it ready, so the
+/// quit has little left to do; the error is a message for the user. An install that cannot be
+/// replaced is refused before the download. It needs a tokio runtime.
+pub async fn stage(
+    kind: InstallKind,
+    a: Available,
+    progress: Progress,
+) -> Result<Prepared, String> {
+    if !kind.accepts(a.format()) {
+        return Err("the release is not packaged for this install".to_string());
+    }
+    let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
+    update::check_replaceable(&kind).map_err(|e| e.to_string())?;
+    // Best effort, and what it had to keep is swept at a later start.
+    let leftovers = kind.clone();
+    let _ = tokio::task::spawn_blocking(move || update::sweep(&leftovers)).await;
+    let staged = update::download(&a, &dir, progress)
+        .await
+        .map_err(|e| e.to_string())?;
+    Prepared::new(a.version().to_owned(), kind, staged)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // Fetches the notes of the release the checker stored and refuses any other version, so the
@@ -469,18 +560,25 @@ pub fn check_result(
 
 /// The update check's state, its checker and the offer currently shown.
 pub struct Updates {
-    path: Option<PathBuf>,
+    // Other copies of the app write the same file, so only changes go into it.
+    file: Option<ChangeQueue<UpdateState>>,
     state: UpdateState,
+    /// The next automatic check does not wait for its day.
+    check_early: bool,
     checker: Option<Checker>,
     offer: Option<Offer>,
     report: Option<Report>,
     in_flight: Option<Task<()>>,
     manual_pending: bool,
     stager: Option<Stager>,
+    sweeper: Option<Sweeper>,
+    sweeping: Option<Task<()>>,
     launcher: Rc<dyn Launcher>,
     phase: InstallPhase,
     prepared: Option<Prepared>,
     armed: bool,
+    /// The close that Download and restart began is still the one going on.
+    restart: bool,
     preparing: Option<Task<()>>,
     progress: Option<Task<()>>,
     notes: Option<Notes>,
@@ -498,7 +596,9 @@ impl Updates {
             .map(|p| persist::load_json::<UpdateState>(p).value)
             .unwrap_or_default();
         Updates {
-            path: state_path,
+            file: state_path.map(ChangeQueue::new),
+            // Without a sweeper the mark would stay for good and bring every check forward.
+            check_early: state.unfinished.is_some() && hooks.sweeper.is_some(),
             state,
             checker: hooks.checker,
             offer: None,
@@ -506,10 +606,13 @@ impl Updates {
             in_flight: None,
             manual_pending: false,
             stager: hooks.stager,
+            sweeper: hooks.sweeper,
+            sweeping: None,
             launcher: hooks.launcher,
             phase: InstallPhase::Idle,
             prepared: None,
             armed: false,
+            restart: false,
             preparing: None,
             progress: None,
             notes: hooks.notes,
@@ -534,20 +637,46 @@ impl Updates {
     }
 
     /// Automatic: only when `enabled`, a checker exists, and the last check is more than
-    /// CHECK_INTERVAL before `now`. Hides a skipped release and only logs an error.
+    /// CHECK_INTERVAL before `now` or an earlier run left an update unfinished, which brings one
+    /// check forward where updates are installed. Hides a skipped release and only logs an error.
     pub fn check_if_due(&mut self, enabled: bool, now: SystemTime, cx: &mut Context<Self>) {
         if !enabled || self.checker.is_none() {
             return;
         }
         let now = unix_secs(now);
         // A last check in the future means the clock moved back, so it does not block one now.
-        let due = self.state.last_check.is_none_or(|last| {
-            now.checked_sub(last)
-                .is_none_or(|since| since > CHECK_INTERVAL.as_secs())
-        });
+        let due = self.check_early
+            || self.state.last_check.is_none_or(|last| {
+                now.checked_sub(last)
+                    .is_none_or(|since| since > CHECK_INTERVAL.as_secs())
+            });
         if due {
             self.start(false, now, cx);
         }
+    }
+
+    /// Removes in the background what an unfinished update of an earlier run left behind; a
+    /// no-op without one, since looking through the app's folder unasked may raise a privacy
+    /// prompt on macOS. What had to be kept is swept again at the next start.
+    pub fn sweep_unfinished(&mut self, cx: &mut Context<Self>) {
+        let (Some(mark), Some(sweeper)) = (self.state.unfinished.clone(), self.sweeper.clone())
+        else {
+            return;
+        };
+        let job = sweeper(cx);
+        self.sweeping = Some(cx.spawn(async move |this, cx| {
+            if job.await {
+                return;
+            }
+            // Another mark belongs to an update that began after this sweep did.
+            let _ = this.update(cx, |u, _| {
+                u.change(move |s| {
+                    if s.unfinished.as_ref() == Some(&mark) {
+                        s.unfinished = None;
+                    }
+                });
+            });
+        }));
     }
 
     /// Manual: ignores the setting and the skip, and reports its result.
@@ -571,11 +700,10 @@ impl Updates {
     /// disarmed and discarded, so the quit never installs a skipped release.
     pub fn skip(&mut self, cx: &mut Context<Self>) {
         if let Some(offer) = self.offer.take() {
-            self.state.skipped_version = Some(offer.version);
-            self.save();
+            self.change(move |s| s.skipped_version = Some(offer.version.clone()));
         }
         self.clear_notes();
-        self.drop_release();
+        self.drop_release(cx);
         cx.notify();
     }
 
@@ -614,8 +742,9 @@ impl Updates {
         // A release prepared for an older offer is stale; the new offer is fetched afresh.
         self.armed = false;
         if let Some(stale) = self.prepared.take() {
-            stale.discard();
+            stale.discard_apart(cx);
         }
+        self.mark_unfinished();
         self.phase = InstallPhase::Downloading {
             received: 0,
             total: 0,
@@ -625,10 +754,16 @@ impl Updates {
         // task mirrors it into the phase until the sender drops or the preparation ends.
         let (tx, mut rx) = watch::channel((0u64, 0u64));
         self.progress = Some(cx.spawn(async move |this, cx| {
+            let mut begun = false;
             while rx.changed().await.is_ok() {
                 let (received, total) = *rx.borrow_and_update();
                 let shown = this.update(cx, |u, cx| {
                     if matches!(u.phase, InstallPhase::Downloading { .. }) {
+                        // Another copy's sweep may have found no file yet and dropped the mark;
+                        // from here on it finds the locked download.
+                        if !std::mem::replace(&mut begun, true) {
+                            u.mark_unfinished();
+                        }
                         u.phase = InstallPhase::Downloading { received, total };
                         cx.notify();
                     }
@@ -654,9 +789,11 @@ impl Updates {
         }));
     }
 
-    /// Marks the prepared release for install at the next quit; ignored without one.
+    /// Marks the prepared release for install at the next quit, with a restart unless
+    /// [`closing_by_hand`] is called first; ignored without one.
     pub fn arm(&mut self, cx: &mut Context<Self>) {
         self.armed = self.prepared.is_some();
+        self.restart = self.armed;
         cx.notify();
     }
 
@@ -694,7 +831,7 @@ impl Updates {
         let offered = self.offer.as_ref().map(|o| o.version.as_str());
         let ok = match result {
             Ok(prepared) if !prepared.holds(requested) || offered != Some(requested) => {
-                prepared.discard();
+                prepared.discard_apart(cx);
                 self.phase = InstallPhase::Failed(format!(
                     "the downloaded release is not version {}",
                     offered.unwrap_or(requested)
@@ -721,7 +858,7 @@ impl Updates {
         match &offer {
             None => {
                 self.clear_notes();
-                self.drop_release();
+                self.drop_release(cx);
             }
             Some(new) => {
                 let fresh = self.offer.as_ref().is_none_or(|o| o.version != new.version);
@@ -735,7 +872,7 @@ impl Updates {
                 {
                     self.armed = false;
                     if let Some(stale) = self.prepared.take() {
-                        stale.discard();
+                        stale.discard_apart(cx);
                     }
                     self.phase = InstallPhase::Idle;
                 }
@@ -786,11 +923,11 @@ impl Updates {
     }
 
     // The release the user turned down: no download, nothing prepared, nothing armed.
-    fn drop_release(&mut self) {
+    fn drop_release(&mut self, cx: &App) {
         self.cancel_download();
         self.armed = false;
         if let Some(dropped) = self.prepared.take() {
-            dropped.discard();
+            dropped.discard_apart(cx);
         }
         self.phase = InstallPhase::Idle;
     }
@@ -806,8 +943,8 @@ impl Updates {
             self.manual_pending |= manual;
             return;
         }
-        self.state.last_check = Some(now);
-        self.save();
+        self.check_early = false;
+        self.change(move |s| s.last_check = Some(now));
         let job = checker(cx);
         self.in_flight = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -851,12 +988,25 @@ impl Updates {
         cx.notify();
     }
 
-    // A state file that cannot be written only costs an extra check next run.
-    fn save(&self) {
-        if let Some(path) = &self.path
-            && let Err(e) = persist::save_json(path, &self.state)
-        {
-            log::warn!("update state not saved to {}: {e}", path.display());
+    // Saved before the first file is written, so whatever cuts the update off, the next start
+    // knows to look. The mark is new each time, which tells one update from the next.
+    fn mark_unfinished(&mut self) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mark = format!("{}-{nanos:x}", std::process::id());
+        self.change(move |s| s.unfinished = Some(mark.clone()));
+    }
+
+    // Applies `change` here and to the file as it is now. A file that cannot be written only
+    // costs an extra check or a leftover file.
+    fn change(&mut self, change: impl Fn(&mut UpdateState) + Send + 'static) {
+        change(&mut self.state);
+        if let Some(file) = &self.file {
+            file.push(Box::new(change));
+            if let Err(e) = file.write() {
+                log::warn!("update state not saved: {e}");
+            }
         }
     }
 }
@@ -868,14 +1018,16 @@ struct Installed {
 }
 impl Global for Installed {}
 
-/// Creates the global [`Updates`] and its schedule: every POLL_INTERVAL, starting at once, a
-/// check runs if due. A tick before the settings store exists is skipped, so no check goes
-/// out before the user's `check_for_updates` is read. A second call returns the installed one.
+/// Creates the global [`Updates`], sweeps after an unfinished update, and starts the schedule:
+/// every POLL_INTERVAL, starting at once, a check runs if due. A tick before the settings store
+/// exists is skipped, so no check goes out before the user's `check_for_updates` is read. A
+/// second call returns the installed one.
 pub fn install(state_path: Option<PathBuf>, hooks: UpdateHooks, cx: &mut App) -> Entity<Updates> {
     if let Some(updates) = global(cx) {
         return updates;
     }
     let updates = cx.new(|_| Updates::new(state_path, hooks));
+    updates.update(cx, |u, cx| u.sweep_unfinished(cx));
     let weak = updates.downgrade();
     let schedule = cx.spawn(async move |cx| {
         loop {
@@ -922,36 +1074,84 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Installs the armed release and starts what it hands over to; nothing when none is armed.
-/// It runs while the app quits, so it touches no window and does its work synchronously.
+/// Installs the armed release; nothing when none is armed. Dbento starts again only after the
+/// close that [`download_and_restart`] began. A signal, or a quit around an open window such as
+/// a logout's, installs without a restart, but discards a release that needs the Windows
+/// installer. If the install fails, or that installer does not start, where Dbento would have
+/// started again, the app that is still there starts instead; it offers the release anew and
+/// installs nothing by itself. This runs while the app quits, so it touches no window and works
+/// synchronously.
 pub fn quit_install(cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
     };
-    let Some((prepared, launcher)) = updates.update(cx, |u, _| {
-        u.take_armed().map(|p| (p, Rc::clone(&u.launcher)))
+    let Some((prepared, launcher, restart)) = updates.update(cx, |u, _| {
+        u.take_armed()
+            .map(|p| (p, Rc::clone(&u.launcher), u.restart))
     }) else {
         return;
     };
-    let launched = prepared
-        .install()
-        .map_err(|e| e.to_string())
-        .and_then(|relaunch| {
-            match relaunch {
-                Relaunch::Restart(path) => launcher.restart(&path),
-                Relaunch::Installer { program, args } => launcher.start_installer(&program, &args),
-                Relaunch::Nothing => Ok(()),
-                _ => Ok(()),
+    let closed = cx.windows().is_empty() && exit::signalled().is_none();
+    // Windows ends an installer that is still running when the user signs out, which leaves a
+    // broken app.
+    if !closed && prepared.runs_installer() {
+        report(&format!(
+            "update {} was not installed, since the window was still open; the next check \
+             offers it again",
+            prepared.version()
+        ));
+        prepared.discard();
+        return;
+    }
+    let (old, runs_installer) = (prepared.installed_app(), prepared.runs_installer());
+    let installed = prepared.install();
+    // Asked anew each time: a signal ends the session the app would start in.
+    let again = || restart && closed && exit::signalled().is_none();
+    // The old program was not touched, and with no installer there is nothing to wait for.
+    let start_again = || {
+        if again()
+            && let Err(e) = launcher.start_again()
+        {
+            report(&format!("update relaunch: {e}"));
+        }
+    };
+    let relaunch = match installed {
+        Ok(relaunch) if again() => relaunch,
+        Ok(relaunch) => relaunch.without_restart(),
+        Err(e) => {
+            report(&format!("update install: {e}"));
+            if runs_installer {
+                return start_again();
             }
-            .map_err(|e| e.to_string())
-        });
+            old.filter(|app| again() && app.exists())
+                .map_or(Relaunch::Nothing, Relaunch::Restart)
+        }
+    };
+    let launched = match relaunch {
+        Relaunch::Restart(path) => launcher.restart(&path),
+        Relaunch::Installer { program, args } => launcher
+            .start_installer(&program, &args)
+            .inspect_err(|_| start_again()),
+        Relaunch::Nothing => Ok(()),
+        _ => Ok(()),
+    };
     if let Err(e) = launched {
-        log::error!("update install: {e}");
+        report(&format!("update relaunch: {e}"));
+    }
+}
+
+/// Notes that the user, or the system for them, closes the window: an armed release then
+/// installs without starting Dbento again.
+pub fn closing_by_hand(cx: &mut App) {
+    if let Some(updates) = global(cx) {
+        updates.update(cx, |u, _| u.restart = false);
     }
 }
 
 /// Prepares the offered release and, once it is ready, arms it and closes the window the way
-/// the title bar does. A close the user keeps open leaves the release armed for a later quit.
+/// the title bar does. A close the user keeps open leaves the release armed for a later quit,
+/// which then installs without a restart. So does a close the user began during the download,
+/// which goes on by itself.
 pub fn download_and_restart(shell: &Entity<Shell>, window: &mut Window, cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
@@ -964,9 +1164,18 @@ pub fn download_and_restart(shell: &Entity<Shell>, window: &mut Window, cx: &mut
                     return;
                 }
                 armer.update(cx, |u, cx| u.arm(cx));
-                let _ = handle.update(cx, |_, window, cx| {
-                    shell.update(cx, |s, cx| s.title_close(window, cx));
+                let closes = handle.update(cx, |_, window, cx| {
+                    shell.update(cx, |s, cx| {
+                        let begins = !s.close_under_way();
+                        if begins {
+                            s.title_close(window, cx);
+                        }
+                        begins
+                    })
                 });
+                if !matches!(closes, Ok(true)) {
+                    closing_by_hand(cx);
+                }
             },
             cx,
         );

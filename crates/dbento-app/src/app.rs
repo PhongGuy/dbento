@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, APP_ID};
 use crate::launch::Target;
-use crate::persist::load_json;
+use crate::persist::{LOCK_WAIT, load_shared_json};
 use crate::settings_store;
 use crate::shell::Shell;
 use crate::theme::Appearance;
@@ -501,7 +501,7 @@ pub fn start(
     crate::quit_save::install(cx);
     // Looked at before the load, which moves an unreadable file away.
     let existed = matches!(services.paths.state.try_exists(), Ok(true));
-    let saved = load_json::<SavedState>(&services.paths.state);
+    let saved = load_shared_json::<SavedState>(&services.paths.state, LOCK_WAIT);
     let loaded = existed && saved.recovered.is_none();
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");

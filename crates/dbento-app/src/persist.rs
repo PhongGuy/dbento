@@ -6,6 +6,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use crate::file_lock::WriteLock;
 
 /// A loaded value and, when the file could not be used, a message for the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,44 +23,72 @@ pub struct Loaded<T> {
 /// moved to `<name>.bad` and gives defaults with a message; another read error gives
 /// defaults with a message and leaves the file alone.
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
-    try_load_json(path).unwrap_or_else(|_| Loaded {
+    try_load_json(path).unwrap_or_else(|_| unread(path))
+}
+
+/// As `load_json`, for a file other processes write under a `ChangeQueue`'s lock: one that does
+/// not parse is moved only while that lock is held, which it waits for up to `wait`, and only
+/// if it still does not. Without the lock the file stays.
+pub fn load_shared_json<T: DeserializeOwned + Default>(path: &Path, wait: Duration) -> Loaded<T> {
+    match read_json(path) {
+        Ok(Some(value)) => Loaded {
+            value,
+            recovered: None,
+        },
+        Ok(None) => match WriteLock::new(wait).hold(path) {
+            Some(_held) => load_json(path),
+            None => unread(path),
+        },
+        Err(_) => unread(path),
+    }
+}
+
+// The defaults, for a file that stays where it is.
+fn unread<T: Default>(path: &Path) -> Loaded<T> {
+    let name = file_name(path);
+    Loaded {
+        value: T::default(),
+        recovered: Some(format!("{name} could not be read; defaults are in use")),
+    }
+}
+
+// The file's value, the default without a file, None when it does not parse.
+fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(T::default())),
+        Err(e) => Err(e),
+    }
+}
+
+/// As `load_json`, giving back any read error but a missing file, and an unparsable file that
+/// could not be moved, for a caller about to write.
+fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loaded<T>> {
+    if let Some(value) = read_json(path)? {
+        return Ok(Loaded {
+            value,
+            recovered: None,
+        });
+    }
+    // Set the corrupt file aside so the next save does not destroy what the user may want to
+    // recover; an older `.bad` is replaced.
+    set_aside(path)?;
+    let name = file_name(path);
+    Ok(Loaded {
         value: T::default(),
         recovered: Some(format!(
-            "{} could not be read; defaults are in use",
-            file_name(path)
+            "{name} could not be read and was moved to {name}.bad; defaults are in use"
         )),
     })
 }
 
-/// As `load_json`, giving any read error but a missing file back, for a caller about to write.
-fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loaded<T>> {
-    let name = file_name(path);
-    let defaults = |recovered| Loaded {
-        value: T::default(),
-        recovered,
-    };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(defaults(None)),
-        Err(e) => return Err(e),
-    };
-    Ok(match serde_json::from_slice(&bytes) {
-        Ok(value) => Loaded {
-            value,
-            recovered: None,
-        },
-        Err(_) => {
-            // Set the corrupt file aside so the next save does not destroy what the
-            // user may want to recover; an older `.bad` is replaced.
-            let message = match std::fs::rename(path, bad_path(path)) {
-                Ok(()) => format!(
-                    "{name} could not be read and was moved to {name}.bad; defaults are in use"
-                ),
-                Err(_) => format!("{name} could not be read; defaults are in use"),
-            };
-            defaults(Some(message))
-        }
-    })
+// Moves the unparsable file at `path` to its `.bad`; one that is gone was moved by another
+// process first.
+fn set_aside(path: &Path) -> io::Result<()> {
+    match std::fs::rename(path, bad_path(path)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        moved => moved,
+    }
 }
 
 /// Writes `value` as pretty JSON to `path`, creating the parent directory. The write
@@ -90,6 +121,9 @@ pub fn save_json_with<T: Serialize>(
     Ok(())
 }
 
+// How long a write waits for another process's, well within the second a quit has.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(250);
+
 /// A change to the value of a `ChangeQueue`'s file.
 pub type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 
@@ -97,6 +131,7 @@ pub type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 /// is now, so another process's edits to fields these changes leave alone survive.
 pub struct ChangeQueue<T> {
     path: PathBuf,
+    other_writers: WriteLock,
     queued: Mutex<Vec<Change<T>>>,
     // Held through each load, replay and save, so batches reach the file in queue order; it
     // counts the writes.
@@ -109,9 +144,18 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            other_writers: WriteLock::new(LOCK_WAIT),
             queued: Mutex::default(),
             writing: Mutex::default(),
             drop_bad: AtomicBool::new(false),
+        }
+    }
+
+    /// As `new`, waiting up to `wait` for another process that writes the file.
+    pub fn with_wait(path: PathBuf, wait: Duration) -> Self {
+        Self {
+            other_writers: WriteLock::new(wait),
+            ..Self::new(path)
         }
     }
 
@@ -139,6 +183,8 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         if batch.is_empty() {
             return Ok(());
         }
+        // From before the load until after the save, so no other process saves in between.
+        let _held = self.other_writers.hold(&self.path);
         if self.drop_bad.swap(false, Ordering::Relaxed) {
             let _ = std::fs::remove_file(bad_path(&self.path));
         }
@@ -171,4 +217,24 @@ fn file_name(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_corrupt_file_another_process_moved_first_counts_as_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "not json").unwrap();
+        set_aside(&path).unwrap();
+        set_aside(&path).unwrap();
+        assert_eq!(std::fs::read(bad_path(&path)).unwrap(), b"not json");
+        // One that cannot be moved is still an error.
+        std::fs::remove_file(bad_path(&path)).unwrap();
+        std::fs::create_dir(bad_path(&path)).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        assert!(set_aside(&path).is_err());
+    }
 }

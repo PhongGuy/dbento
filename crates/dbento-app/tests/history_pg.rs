@@ -78,7 +78,9 @@ fn no_secret_reaches_the_app_files(cx: &mut TestAppContext) {
     cx.executor().advance_clock(DRAFT_DEBOUNCE);
     let drafts = AppPaths::in_dir(files.path()).drafts;
     wait_real(cx, "the draft", |_| {
-        drafts.is_dir() && std::fs::read_dir(&drafts).unwrap().count() == 1
+        let files = std::fs::read_dir(&drafts).into_iter().flatten().flatten();
+        let json = files.filter(|e| e.path().extension().is_some_and(|x| x == "json"));
+        json.count() == 1
     });
     // A connect error must not reach the files either: `zbad` names a missing database.
     support::open_connection_row(cx, win, "zbad");

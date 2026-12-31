@@ -11,6 +11,7 @@ use dbento_app::shell::Shell;
 use dbento_app::tab_model::CUT_WRITE;
 use dbento_app::{exit, quit_save};
 use dbento_core::HistoryOutcome;
+use dbento_core::update::InstallKind;
 use gpui_kit::{AnyWindowHandle, AppContext as _, AsyncApp, Entity};
 use std::path::Path;
 use std::process::Command;
@@ -188,4 +189,109 @@ fn a_signal_leaves_one_entry_for_a_running_write() {
         let in_doubt = HistoryOutcome::Failed { message };
         assert_eq!(entry.outcome(), &in_doubt, "{signals:?}");
     }
+}
+
+/// Writes each launch to a file instead of starting anything.
+struct Noted(std::path::PathBuf);
+impl dbento_app::updates::Launcher for Noted {
+    fn restart(&self, _: &Path) -> std::io::Result<()> {
+        std::fs::write(&self.0, "restart")
+    }
+    fn start_installer(&self, _: &Path, _: &[std::ffi::OsString]) -> std::io::Result<()> {
+        std::fs::write(&self.0, "installer")
+    }
+    fn start_again(&self) -> std::io::Result<()> {
+        std::fs::write(&self.0, "again")
+    }
+}
+
+/// The app with a release armed over the AppImage in its folder; with a file `close` there it
+/// then closes its window.
+#[test]
+fn child_with_an_armed_release() {
+    use dbento_app::updates::{self, Checker, UpdateHooks};
+    let Some(dir) = child_dir("child_with_an_armed_release") else {
+        return;
+    };
+    let kind = InstallKind::AppImage(dir.join("apps/Dbento.AppImage"));
+    let stager = crate::update_quit::stages(kind, "appimage", &dir.join("apps"));
+    app_until_a_signal(&dir.clone(), async move |win, shell, cx| {
+        let offer = crate::update_arm::available("99.0.0");
+        let checker: Checker = std::rc::Rc::new(move |_| gpui_kit::Task::ready(Ok(offer.clone())));
+        let hooks = UpdateHooks::checking(checker)
+            .with_stager(stager)
+            .with_launcher(std::rc::Rc::new(Noted(dir.join("launched"))));
+        let updates = cx.update(|cx| {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            updates::install(Some(dir.join("update-state.json")), hooks, cx)
+        });
+        updates.update(cx, |u, cx| u.check_now(cx));
+        while updates.read_with(cx, |u, _| u.offer().is_none()) {
+            pause(cx).await;
+        }
+        updates.update(cx, |u, cx| u.prepare(|_, _| {}, cx));
+        while !updates.update(cx, |u, cx| {
+            u.arm(cx);
+            u.armed()
+        }) {
+            pause(cx).await;
+        }
+        std::fs::write(dir.join("ready"), "").unwrap();
+        if dir.join("close").exists() {
+            cx.update_window(win, |_, w, cx| {
+                shell.update(cx, |s, cx| s.close_unasked(w, cx))
+            })
+            .unwrap();
+        }
+    });
+}
+
+/// Runs the armed child until `signals` or, without any, its own close end it; gives its exit
+/// code, the bytes of its AppImage and what it launched.
+fn armed_until(signals: &[&str]) -> (Option<i32>, Vec<u8>, Option<String>) {
+    let dir = prepared();
+    let image = dir.path().join("apps/Dbento.AppImage");
+    std::fs::create_dir(dir.path().join("apps")).unwrap();
+    std::fs::write(&image, "old image").unwrap();
+    if signals.is_empty() {
+        std::fs::write(dir.path().join("close"), "").unwrap();
+    }
+    let mut child = spawn_child_of("quit_signals", "child_with_an_armed_release", dir.path());
+    wait_ready(dir.path());
+    if !signals.is_empty() {
+        send(&child, signals);
+    }
+    let (status, _) = finish(&mut child, Duration::from_secs(20));
+    let launched = std::fs::read_to_string(dir.path().join("launched")).ok();
+    (status.code(), std::fs::read(&image).unwrap(), launched)
+}
+
+#[test]
+fn a_signal_installs_an_armed_release_and_starts_nothing() {
+    let new = crate::update_quit::NEW.to_vec();
+    // Two signals sent together may arrive in either order, and the first gives the code.
+    for (signals, codes) in [
+        (&["TERM"][..], &[143][..]),
+        (&["HUP"], &[129]),
+        (&["TERM", "HUP"], &[143, 129]),
+    ] {
+        let (code, installed, launched) = armed_until(signals);
+        assert!(
+            code.is_some_and(|c| codes.contains(&c)),
+            "{signals:?}: {code:?}"
+        );
+        assert_eq!((installed, launched), (new.clone(), None), "{signals:?}");
+    }
+}
+
+#[test]
+fn a_real_close_installs_an_armed_release_and_restarts() {
+    let new = crate::update_quit::NEW.to_vec();
+    let expected = (Some(0), new, Some("restart".to_owned()));
+    assert_eq!(armed_until(&[]), expected);
 }

@@ -1,5 +1,5 @@
 //! What a quit writes before the process ends, however the quit was asked for: typed SQL as
-//! drafts, the window's layout and state, and the history still queued. Nothing is asked.
+//! drafts, the history still queued, and the window's layout and state. Nothing is asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
