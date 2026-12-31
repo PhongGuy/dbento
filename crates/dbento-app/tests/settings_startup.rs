@@ -45,7 +45,10 @@ fn a_failed_save_shows_a_warning_toast(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let text = support::label_of(cx, win, "notice").unwrap_or_default();
     assert!(
-        text.starts_with("settings.json could not be saved"),
+        text.starts_with("settings.json could not be saved (")
+            && text.ends_with(
+                "). The changes are not saved yet; Dbento tries again with the next change."
+            ),
         "{text:?}"
     );
 }

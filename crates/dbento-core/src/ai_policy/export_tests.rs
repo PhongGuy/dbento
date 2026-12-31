@@ -1,11 +1,11 @@
 //! The `export` section of a workspace's AI policy: defaults, clamps, a lenient parse that
-//! never switches tuning off, and a save that keeps the user's text.
+//! never switches tuning off, and an edit that keeps the user's text.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{AiTuningPolicy, Limit, WorkspacePolicy};
+use super::{AiTuningPolicy, Limit, PolicyEdit, WorkspacePolicy, edit_ai_policy};
 
 const WS: &str = "/srv/ws";
 
@@ -97,27 +97,23 @@ fn a_malformed_section_turns_export_off_and_leaves_tuning_as_it_reads() {
 }
 
 #[test]
-fn save_writes_the_section_back_as_it_read_it() {
+fn an_edit_leaves_the_section_as_the_file_has_it() {
+    let edit = |dir: &tempfile::TempDir, seen: &WorkspacePolicy, edit| -> Value {
+        let path = dir.path().join("ai_policy.json");
+        edit_ai_policy(&path, Path::new(WS), seen, edit).unwrap();
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    };
     let odd = json!({"enabled": "yes", "later": [1, 2]});
     let (dir, p) = load(json!({"enabled": true, "export": odd.clone()}));
-    let out = dir.path().join("saved.json");
-    p.save(&out).unwrap();
-    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let saved = edit(&dir, &ws(&p), PolicyEdit::Enabled(false));
     assert_eq!(saved["workspaces"][WS]["export"], odd);
     // A settings change elsewhere in the workspace keeps a good section too.
     let good = json!({"enabled": true, "max_rows": 7});
-    let (dir, mut p) = load(json!({"export": good.clone()}));
-    let mut w = ws(&p);
-    w.set_enabled(true);
-    p.set_workspace(Path::new(WS), w);
-    let out = dir.path().join("saved.json");
-    p.save(&out).unwrap();
-    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let (dir, p) = load(json!({"export": good.clone()}));
+    let saved = edit(&dir, &ws(&p), PolicyEdit::Enabled(true));
     assert_eq!(saved["workspaces"][WS]["export"], good);
     // No section read, none written.
-    let mut fresh = AiTuningPolicy::default();
-    fresh.set_workspace(Path::new(WS), WorkspacePolicy::default());
-    fresh.save(&out).unwrap();
-    let saved: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let (dir, p) = load(json!({}));
+    let saved = edit(&dir, &ws(&p), PolicyEdit::Enabled(true));
     assert!(saved["workspaces"][WS].get("export").is_none(), "{saved}");
 }

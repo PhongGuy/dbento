@@ -12,6 +12,8 @@ mod add_to_workspace;
 mod ai_check;
 mod ai_hide;
 mod ai_settings;
+#[cfg(target_os = "linux")]
+mod ai_settings_processes;
 mod animator;
 mod appearance;
 mod approvals;
@@ -333,6 +335,8 @@ mod segmented_look;
 mod session;
 mod session_count;
 mod settings_ai;
+mod settings_ai_leave;
+mod settings_ai_stale;
 mod settings_apply;
 mod settings_density;
 mod settings_dialog;
@@ -341,7 +345,10 @@ mod settings_index;
 mod settings_keyboard;
 mod settings_lifetime;
 mod settings_open;
+#[cfg(target_os = "linux")]
+mod settings_processes;
 mod settings_scroll;
+mod settings_shared;
 mod settings_startup;
 mod settings_store;
 mod shared_drafts;

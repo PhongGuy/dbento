@@ -4,7 +4,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Pilot, bounds, find_node, launch_args};
+use common::{Pilot, find_node, launch_args, name, open_row, seek};
 use dbento_app::query_tab::{READ_ONLY_MSSQL_BEST_EFFORT_TOOLTIP, READ_ONLY_MSSQL_READER_TOOLTIP};
 use serde_json::{Value, json};
 
@@ -23,45 +23,6 @@ async fn until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> Valu
         }
         assert!(Instant::now() < deadline, "{what} never happened: {tree}");
         pilot.ok("wait", json!({ "ms": 50 })).await;
-    }
-}
-fn name<'a>(tree: &'a Value, id: &str) -> Option<&'a str> {
-    find_node(tree, id).and_then(|n| n["name"].as_str())
-}
-fn row_named(tree: &Value, aria: &str) -> Option<usize> {
-    (0..500).find(|i| name(tree, &format!("tree-row-{i}")) == Some(aria))
-}
-/// Scrolls the explorer until the row labelled `aria` lies wholly inside the list.
-async fn seek(pilot: &Pilot, aria: &str) -> (Value, usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let tree = pilot.ok("tree", json!({})).await;
-        assert!(Instant::now() < deadline, "row {aria} never showed: {tree}");
-        if find_node(&tree, "schema-tree").is_none() {
-            pilot.ok("wait", json!({ "ms": 50 })).await;
-            continue;
-        }
-        let list = bounds(&tree, "schema-tree");
-        let notches = match row_named(&tree, aria) {
-            None => 2,
-            Some(ix) => {
-                let row = bounds(&tree, &format!("tree-row-{ix}"));
-                if row.y < list.y - 0.5 {
-                    -1
-                } else if row.y + row.h > list.y + list.h + 0.5 {
-                    1
-                } else {
-                    return (tree, ix);
-                }
-            }
-        };
-        let at = json!({ "x": list.x + list.w / 2.0, "y": list.y + list.h / 2.0 });
-        pilot
-            .ok(
-                "scroll",
-                json!({ "target": at, "notches": notches, "notch_ms": 1, "settle_ms": 50 }),
-            )
-            .await;
     }
 }
 async fn click(pilot: &Pilot, id: &str, extra: Value) {
@@ -174,10 +135,7 @@ async fn a_sql_server_connection_made_in_the_dialog_tests_saves_opens_and_browse
     // Opened: a query runs; the tree lists dbo's table and Open data reads both rows.
     run(&pilot, "ms", "SELECT name FROM dbo.t WHERE id = 1").await;
     click(&pilot, "connection-toggle-ms", json!({})).await;
-    let (tree, ix) = seek(&pilot, "ms.dbo").await;
-    if row_named(&tree, "ms.dbo.t").is_none() {
-        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
-    }
+    open_row(&pilot, "ms.dbo").await;
     let (_, ix) = seek(&pilot, "ms.dbo.t").await;
     click(
         &pilot,
