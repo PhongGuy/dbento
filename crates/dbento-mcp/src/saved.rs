@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ToolError;
 use crate::server::DbentoServer;
 
-/// The most saved queries one listing returns.
+/// The most saved queries, and the most unreadable folders, one listing returns.
 const MAX_LISTED: usize = 1000;
 
 /// `read_saved_query` input.
@@ -34,6 +34,10 @@ pub(crate) struct SavedList {
     queries: Vec<SavedEntry>,
     /// More saved queries exist than were listed.
     truncated: bool,
+    /// The folders under `queries/` that could not be read in full, sorted by path. Their
+    /// queries may be missing from the list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable_folders: Vec<String>,
 }
 
 /// One saved query file.
@@ -61,19 +65,28 @@ pub(crate) struct SavedText {
 }
 
 /// Every exposed `.sql`, `.js`, `.surql`, `.redis`, `.partiql` or `.s3` file under `queries/`,
-/// sorted by path.
+/// sorted by path, and the folders there that could not be read. A folder of an unexposed
+/// connection is left out without a word.
 pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> {
     let ws = server.workspace().await?;
-    let found = blocking(move || {
+    let (found, unread) = blocking(move || {
         queries_inside(&ws)?;
-        let queries = ws.saved_queries().map_err(|_| unreadable())?.queries;
-        Ok(queries
+        let saved = ws.saved_queries().map_err(|_| unreadable())?;
+        let found: Vec<_> = saved
+            .queries
             .into_iter()
             .map(|q| {
                 let gates = [gate(&ws, q.path()), target_connection(&ws, q.path())];
                 (q, gates)
             })
-            .collect::<Vec<_>>())
+            .collect();
+        // A folder is judged as a query directly in it would be.
+        let unread: Vec<_> = saved
+            .unread
+            .into_iter()
+            .map(|folder| (gate(&ws, &folder.path.join("x.sql")), folder.path))
+            .collect();
+        Ok((found, unread))
     })
     .await?;
     let mut queries: Vec<SavedEntry> = found
@@ -86,7 +99,18 @@ pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> 
         .collect();
     let truncated = queries.len() > MAX_LISTED;
     queries.truncate(MAX_LISTED);
-    Ok(SavedList { queries, truncated })
+    // Only paths go out: the reason is the system's own text.
+    let unreadable_folders = unread
+        .iter()
+        .filter(|(gate, _)| gate.as_ref().is_none_or(|c| server.exposed(c)))
+        .map(|(_, path)| slashed(path))
+        .take(MAX_LISTED)
+        .collect();
+    Ok(SavedList {
+        queries,
+        truncated,
+        unreadable_folders,
+    })
 }
 
 /// The text of one saved query, cut to the byte budget.

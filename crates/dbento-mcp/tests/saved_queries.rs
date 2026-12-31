@@ -336,3 +336,115 @@ async fn a_parents_database_folders_bind_to_its_children() {
         .await;
     assert_eq!(read["connection"], "stayzy/booking");
 }
+
+/// Folders nobody may open, opened again when dropped so the workspace can be deleted.
+#[cfg(unix)]
+struct Shut(Vec<std::path::PathBuf>);
+
+#[cfg(unix)]
+impl Shut {
+    /// None when permissions do not hold this user back, as for root.
+    fn new(root: &Path, folders: &[&str]) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = Self(folders.iter().map(|f| root.join(f)).collect());
+        for folder in &shut.0 {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::read_dir(&shut.0[0]).is_ok() {
+            eprintln!("skipped: folder permissions do not hold this user back");
+            return None;
+        }
+        Some(shut)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in &self.0 {
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_folders_are_named_by_path_alone_beside_the_queries_that_were_read() {
+    let server = TestServer::start(TWO).await;
+    put(server.root(), "queries/lite/a.sql", "SELECT 1");
+    let folders = ["queries/reports", "queries/lite/old"];
+    let Some(_shut) = Shut::new(server.root(), &folders) else {
+        return;
+    };
+    let r = server.ok("list_saved_queries", json!({})).await;
+    assert_eq!(
+        r,
+        json!({
+            "queries": [{"path": "queries/lite/a.sql", "connection": "lite"}],
+            "truncated": false,
+            "unreadable_folders": ["queries/lite/old", "queries/reports"],
+        })
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_folder_of_an_unexposed_connection_leaves_no_trace() {
+    let toml = format!(
+        "{TWO}[connections.srv]\nengine = \"postgres\"\nhost = \"db.invalid\"\ndatabase = \"d\"\nuser = \"u\"\ndatabases = [\"app\", \"pay\"]\n"
+    );
+    let server = TestServer::start_with(&toml, |o| o.expose(["lite", "srv/app"])).await;
+    put(server.root(), "queries/lite/a.sql", "SELECT 1");
+    let queries = json!([{"path": "queries/lite/a.sql", "connection": "lite"}]);
+    let unexposed = [
+        "queries/hidden/deep",
+        "queries/srv/pay",
+        "queries/srv/unknown",
+    ];
+    {
+        let Some(_shut) = Shut::new(server.root(), &unexposed) else {
+            return;
+        };
+        let r = server.ok("list_saved_queries", json!({})).await;
+        assert_eq!(r, json!({"queries": queries, "truncated": false}));
+    }
+    let Some(_shut) = Shut::new(server.root(), &["queries/hidden", "queries/srv/app"]) else {
+        return;
+    };
+    let r = server.ok("list_saved_queries", json!({})).await;
+    assert_eq!(
+        r,
+        json!({
+            "queries": queries,
+            "truncated": false,
+            "unreadable_folders": ["queries/srv/app"],
+        })
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn at_most_a_thousand_unreadable_folders_are_named() {
+    let server = TestServer::start(TWO).await;
+    let names: Vec<String> = (0..1001).map(|n| format!("queries/f{n:04}")).collect();
+    let folders: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Some(_shut) = Shut::new(server.root(), &folders) else {
+        return;
+    };
+    let r = server.ok("list_saved_queries", json!({})).await;
+    assert_eq!(r["unreadable_folders"], json!(folders[..1000]));
+}
+
+#[tokio::test]
+async fn the_list_tool_says_what_unreadable_folders_mean() {
+    let server = TestServer::start(TWO).await;
+    let tools = server.tools().await;
+    let tool = tools.iter().find(|t| t.name == "list_saved_queries");
+    let description = tool.unwrap().description.as_deref().unwrap_or_default();
+    assert!(
+        description.contains("`unreadable_folders`") && description.contains("incomplete"),
+        "{description}"
+    );
+}
