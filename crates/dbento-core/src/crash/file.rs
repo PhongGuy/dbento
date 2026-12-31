@@ -3,6 +3,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -14,10 +15,16 @@ const MAX_FILE: usize = 16 * 1024;
 /// The longest version a report shows, in bytes.
 const MAX_VERSION: usize = 40;
 
-/// Whether `run` can name a run's files: 1 to 64 of `[0-9a-z-]`, so it never leaves the folder.
+/// Whether `run` is a name that a run of Dbento gives its files: the nanoseconds since 1970, the
+/// process and a counter in lowercase hex, joined by dashes. No path and no other program's file.
 pub fn valid_run(run: &str) -> bool {
-    let plain = |b: u8| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-';
-    (1..=64).contains(&run.len()) && run.bytes().all(plain)
+    // Nine digits is a clock four seconds past 1970, and more than a date like 2026-12-31 has.
+    const DIGITS: [RangeInclusive<usize>; 3] = [9..=32, 1..=8, 1..=16];
+    let hex = |part: &str| part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let parts: Vec<_> = run.split('-').collect();
+    parts.len() == DIGITS.len()
+        && (parts.iter().zip(&DIGITS))
+            .all(|(part, digits)| digits.contains(&part.len()) && hex(part))
 }
 
 /// Writes `report` to `<run>.json` in `dir` in one step, over an older one of the same run. The

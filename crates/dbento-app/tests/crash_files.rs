@@ -7,6 +7,10 @@ use dbento_app::crash::files::{claim, lock_path, new_run, prune, report_path};
 use dbento_app::file_lock::try_take;
 use dbento_core::crash::{Place, Report, ThreadKind, valid_run, write};
 
+/// The name of the `n`th run, as a run makes it.
+fn run(n: u32) -> String {
+    format!("18d5a0b1c2d3e4f5-1f-{n:x}")
+}
 /// A report of a run that ended `age` seconds ago, told apart by its line.
 fn seed(dir: &Path, run: &str, line: u32, age: u64) {
     let place = Place::new("crates/a.rs", line, 1);
@@ -41,32 +45,30 @@ fn every_run_has_a_name_of_its_own() {
 fn a_start_keeps_the_newest_three_reports() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=5u32 {
-        seed(dir.path(), &format!("r{n}"), n, u64::from(n) * 100);
+        seed(dir.path(), &run(n), n, u64::from(n) * 100);
     }
-    std::fs::write(dir.path().join("r4.tmp"), "half a report").unwrap();
+    std::fs::write(dir.path().join(format!("{}.tmp", run(4))), "half a report").unwrap();
     prune(dir.path(), SystemTime::now());
-    let kept = [
-        "r1.json", "r1.lock", "r2.json", "r2.lock", "r3.json", "r3.lock",
-    ];
+    let kept: Vec<_> = (1..=3)
+        .flat_map(|n| ["json", "lock"].map(|kind| format!("{}.{kind}", run(n))))
+        .collect();
     assert_eq!(names(dir.path()), kept);
 }
 
 #[test]
 fn a_start_removes_only_old_locks_no_one_holds() {
     let dir = tempfile::tempdir().unwrap();
-    let live = try_take(&lock_path(dir.path(), "live")).unwrap().unwrap();
-    aged(&lock_path(dir.path(), "live"), 3600);
-    for (run, age) in [("old", 61), ("new", 30)] {
-        File::create(lock_path(dir.path(), run)).unwrap();
-        aged(&lock_path(dir.path(), run), age);
+    let live = try_take(&lock_path(dir.path(), &run(1))).unwrap().unwrap();
+    aged(&lock_path(dir.path(), &run(1)), 3600);
+    for (n, age) in [(2, 61), (3, 30)] {
+        File::create(lock_path(dir.path(), &run(n))).unwrap();
+        aged(&lock_path(dir.path(), &run(n)), age);
     }
     std::fs::write(dir.path().join("Not ours.lock"), "").unwrap();
     aged(&dir.path().join("Not ours.lock"), 3600);
     prune(dir.path(), SystemTime::now());
-    assert_eq!(
-        names(dir.path()),
-        ["Not ours.lock", "live.lock", "new.lock"]
-    );
+    let (live_lock, new) = (format!("{}.lock", run(1)), format!("{}.lock", run(3)));
+    assert_eq!(names(dir.path()), [live_lock, new, "Not ours.lock".into()]);
     drop(live);
 }
 
@@ -74,11 +76,11 @@ fn a_start_removes_only_old_locks_no_one_holds() {
 fn a_live_runs_report_is_neither_pruned_nor_claimed() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=4u32 {
-        seed(dir.path(), &format!("r{n}"), n, u64::from(n) * 100);
+        seed(dir.path(), &run(n), n, u64::from(n) * 100);
     }
-    let live = try_take(&lock_path(dir.path(), "r4")).unwrap().unwrap();
+    let live = try_take(&lock_path(dir.path(), &run(4))).unwrap().unwrap();
     prune(dir.path(), SystemTime::now());
-    assert!(report_path(dir.path(), "r4").exists());
+    assert!(report_path(dir.path(), &run(4)).exists());
     assert_eq!(claim(dir.path()).len(), 3);
     drop(live);
 }
@@ -86,8 +88,8 @@ fn a_live_runs_report_is_neither_pruned_nor_claimed() {
 #[test]
 fn a_claim_gives_the_newest_first_and_no_one_else_gets_them() {
     let dir = tempfile::tempdir().unwrap();
-    seed(dir.path(), "a", 1, 50);
-    seed(dir.path(), "b", 2, 5);
+    seed(dir.path(), &run(1), 1, 50);
+    seed(dir.path(), &run(2), 2, 5);
     let first = claim(dir.path());
     let lines: Vec<_> = first.iter().map(|c| c.report().text()).collect();
     assert!(lines[0].contains("a.rs:2:1") && lines[1].contains("a.rs:1:1"));
@@ -102,8 +104,8 @@ fn a_claim_gives_the_newest_first_and_no_one_else_gets_them() {
 #[test]
 fn a_claim_waits_for_a_run_that_is_still_ending() {
     let dir = tempfile::tempdir().unwrap();
-    seed(dir.path(), "a", 1, 0);
-    let ending = try_take(&lock_path(dir.path(), "a")).unwrap().unwrap();
+    seed(dir.path(), &run(1), 1, 0);
+    let ending = try_take(&lock_path(dir.path(), &run(1))).unwrap().unwrap();
     std::thread::scope(|s| {
         s.spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
@@ -116,7 +118,7 @@ fn a_claim_waits_for_a_run_that_is_still_ending() {
 #[test]
 fn a_file_that_is_no_report_is_removed_and_no_folder_is_no_report() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.json"), "{}").unwrap();
+    std::fs::write(report_path(dir.path(), &run(1)), "{}").unwrap();
     assert!(claim(dir.path()).is_empty());
     assert!(names(dir.path()).is_empty());
     assert!(claim(&dir.path().join("none")).is_empty());
@@ -128,8 +130,8 @@ fn a_file_that_is_no_report_is_removed_and_no_folder_is_no_report() {
 fn a_report_that_cannot_be_read_now_waits_for_a_later_start() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    seed(dir.path(), "a", 1, 3600);
-    let at = report_path(dir.path(), "a");
+    seed(dir.path(), &run(1), 1, 3600);
+    let at = report_path(dir.path(), &run(1));
     let mode = |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
     mode(0o000);
     assert!(claim(dir.path()).is_empty());
@@ -143,9 +145,9 @@ fn a_report_that_cannot_be_read_now_waits_for_a_later_start() {
 #[test]
 fn a_stale_lock_beside_a_link_to_nothing_leaves_the_link() {
     let dir = tempfile::tempdir().unwrap();
-    File::create(lock_path(dir.path(), "a")).unwrap();
-    aged(&lock_path(dir.path(), "a"), 3600);
-    let link = report_path(dir.path(), "a");
+    File::create(lock_path(dir.path(), &run(1))).unwrap();
+    aged(&lock_path(dir.path(), &run(1)), 3600);
+    let link = report_path(dir.path(), &run(1));
     std::os::unix::fs::symlink("nowhere", &link).unwrap();
     prune(dir.path(), SystemTime::now());
     assert!(claim(dir.path()).is_empty());
@@ -156,15 +158,39 @@ fn a_stale_lock_beside_a_link_to_nothing_leaves_the_link() {
 fn only_reports_take_the_places_a_start_keeps() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=4u32 {
-        seed(dir.path(), &format!("r{n}"), n, u64::from(n) * 100);
+        seed(dir.path(), &run(n), n, u64::from(n) * 100);
     }
     // All newer than the reports.
-    std::fs::write(dir.path().join("x1.json"), "{").unwrap();
-    std::fs::create_dir(dir.path().join("x2.json")).unwrap();
+    std::fs::write(report_path(dir.path(), &run(5)), "{").unwrap();
+    std::fs::create_dir(report_path(dir.path(), &run(6))).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("nowhere", dir.path().join("x3.json")).unwrap();
+    std::os::unix::fs::symlink("nowhere", report_path(dir.path(), &run(7))).unwrap();
     prune(dir.path(), SystemTime::now());
-    let kept = |run| report_path(dir.path(), run).exists();
-    assert!(kept("r1") && kept("r2") && kept("r3"));
-    assert!(!kept("r4"), "the oldest of four");
+    let kept = |n| report_path(dir.path(), &run(n)).exists();
+    assert!(kept(1) && kept(2) && kept(3));
+    assert!(!kept(4), "the oldest of four");
+}
+
+// The folder may be a link to one that other programs use.
+#[test]
+fn files_that_no_run_made_are_neither_read_nor_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::new("crates/a.rs", 1, 1);
+    let report = Report::new(ThreadKind::Main, place);
+    write(dir.path(), &run(1), &report).unwrap();
+    let foreign = ["2026-12-31.json", "package.json", "tsconfig.json"];
+    // One even reads as a report, so only its name can say that it is not ours.
+    std::fs::rename(
+        report_path(dir.path(), &run(1)),
+        dir.path().join(foreign[0]),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(foreign[1]), "{}").unwrap();
+    std::fs::write(dir.path().join(foreign[2]), "{").unwrap();
+    std::fs::write(dir.path().join("yarn.lock"), "").unwrap();
+    aged(&dir.path().join("yarn.lock"), 3600);
+    prune(dir.path(), SystemTime::now());
+    assert!(claim(dir.path()).is_empty());
+    let [date, package, config] = foreign;
+    assert_eq!(names(dir.path()), [date, package, config, "yarn.lock"]);
 }

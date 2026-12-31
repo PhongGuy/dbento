@@ -47,7 +47,9 @@ async fn a_seeded_report_is_shown_and_the_switch_takes_it_away() {
         .collect();
     let place = Place::new("crates/dbento-app/src/export.rs", 212, 18);
     let report = Report::new(ThreadKind::Main, place).with_stack(stack);
-    write(&state.path().join("crashes"), "a", &report).unwrap();
+    // Named as a run names its own.
+    let run = "18d5a0b1c2d3e4f5-1f-0";
+    write(&state.path().join("crashes"), run, &report).unwrap();
     let expected = report.text();
 
     let pilot = Pilot::start().await;

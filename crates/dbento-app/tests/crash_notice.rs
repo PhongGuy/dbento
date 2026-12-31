@@ -13,6 +13,10 @@ use dbento_core::crash::{Place, Report, ThreadKind, write};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 
+/// Names as runs have them.
+pub(crate) const RUN: &str = "18d5a0b1c2d3e4f5-1f-0";
+const OTHER: &str = "18d5a0b1c2d3e4f5-1f-1";
+
 pub(crate) fn report(line: u32) -> Report {
     Report::new(ThreadKind::Main, Place::new("crates/a.rs", line, 1))
 }
@@ -49,7 +53,7 @@ fn a_start_without_a_report_says_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_report_is_offered_until_it_is_dismissed(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     let win = window(cx, files.path());
     let says = "Dbento crashed earlier. A report is ready.";
     assert_eq!(label_of(cx, win, "crash-banner").as_deref(), Some(says));
@@ -74,7 +78,7 @@ fn a_report_is_offered_until_it_is_dismissed(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn copying_takes_the_files_and_leaves_the_row(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(7));
+    seed(files.path(), RUN, &report(7));
     let win = window(cx, files.path());
     click_id(cx, win, "crash-copy");
     assert_eq!(copied(cx), Some(report(7).text()));
@@ -93,8 +97,8 @@ fn copying_takes_the_files_and_leaves_the_row(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_quit_right_after_an_answer_still_removes_the_reports(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
-    seed(files.path(), "b", &report(2));
+    seed(files.path(), RUN, &report(1));
+    seed(files.path(), OTHER, &report(2));
     let win = window(cx, files.path());
     // No job runs between the click and the quit.
     cx.update_window(win, |_, w, cx| w.click("crash-dismiss", cx))
@@ -107,18 +111,18 @@ fn a_quit_right_after_an_answer_still_removes_the_reports(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn a_quit_without_an_answer_keeps_the_report(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     let win = window(cx, files.path());
     assert!(present(cx, win, "crash-banner"));
     cx.quit();
-    assert!(report_path(&AppPaths::in_dir(files.path()).crashes, "a").exists());
+    assert!(report_path(&AppPaths::in_dir(files.path()).crashes, RUN).exists());
 }
 
 #[gpui_kit::test]
 fn dont_show_again_turns_the_setting_off_and_saves_it(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
-    seed(files.path(), "b", &report(2));
+    seed(files.path(), RUN, &report(1));
+    seed(files.path(), OTHER, &report(2));
     let win = window(cx, files.path());
     assert!(present(cx, win, "crash-banner"));
     click_id(cx, win, "crash-never");
@@ -135,7 +139,7 @@ fn dont_show_again_turns_the_setting_off_and_saves_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn dont_show_again_says_when_it_cannot_be_saved(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     support::init(cx);
     cx.update(|cx| settings_store::ensure(Appearance::System, cx));
     let win = window(cx, files.path());
@@ -149,7 +153,7 @@ fn dont_show_again_says_when_it_cannot_be_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_switch_in_settings_does_the_same(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     let win = window(cx, files.path());
     assert!(present(cx, win, "crash-banner"));
     let store = cx.update(|cx| settings_store::store(cx)).unwrap();
@@ -161,7 +165,7 @@ fn the_switch_in_settings_does_the_same(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_report_found_while_they_are_off_is_removed_unseen(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     let settings = AppPaths::in_dir(files.path()).settings;
     std::fs::write(settings, r#"{"crash_reports":false}"#).unwrap();
     let win = window(cx, files.path());
@@ -172,7 +176,7 @@ fn a_report_found_while_they_are_off_is_removed_unseen(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn a_second_window_shows_nothing_while_the_first_has_the_reports(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     // The first window is another process: here, the locks a claim holds.
     let first = claim(&AppPaths::in_dir(files.path()).crashes);
     assert_eq!(first.len(), 1);
@@ -180,13 +184,13 @@ fn a_second_window_shows_nothing_while_the_first_has_the_reports(cx: &mut TestAp
     assert!(!present(cx, win, "crash-banner"));
     // It quit without an answer, so the report waits for the next start.
     drop(first);
-    assert!(report_path(&AppPaths::in_dir(files.path()).crashes, "a").exists());
+    assert!(report_path(&AppPaths::in_dir(files.path()).crashes, RUN).exists());
 }
 
 #[gpui_kit::test]
 fn the_update_row_waits_for_the_crash_row(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     support::init(cx);
     let offer = Offer {
         version: "99.0.0".into(),
@@ -211,7 +215,7 @@ fn child_that_never_wants_them(cx: &mut TestAppContext) {
         return;
     };
     let state = dir.join("state");
-    seed(&state, "a", &report(1));
+    seed(&state, RUN, &report(1));
     let win = window(cx, &state);
     assert!(present(cx, win, "crash-banner"));
     assert!(crash::enabled());
@@ -250,7 +254,7 @@ fn child_that_changes_their_mind(cx: &mut TestAppContext) {
             label_of(cx, win, "notice").is_some_and(|n| n.starts_with(text))
         });
     };
-    seed(&state, "a", &report(1));
+    seed(&state, RUN, &report(1));
     let win = window(cx, &state);
     let store = cx.update(|cx| settings_store::store(cx)).unwrap();
     // No file can be made here, so each save fails as it writes; the first one uses up the
@@ -294,7 +298,7 @@ fn a_choice_that_cannot_be_saved_is_told_each_time_and_holds() {
 #[gpui_kit::test]
 fn a_narrow_window_wraps_the_row(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(1));
+    seed(files.path(), RUN, &report(1));
     let win = window(cx, files.path());
     let text = ["crash-banner-text"].map(ElementId::from);
     let buttons =

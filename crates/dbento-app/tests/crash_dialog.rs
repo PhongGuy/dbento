@@ -1,5 +1,5 @@
 //! The dialog that shows a crash report before a browser opens.
-use crate::crash_notice::{left, report, seed, window};
+use crate::crash_notice::{RUN, left, report, seed, window};
 use crate::scroll_layout::bounds;
 use crate::support::{click_id, label_of, present};
 use dbento_app::app::MIN_WINDOW;
@@ -26,7 +26,7 @@ fn focused(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) -> b
 #[gpui_kit::test]
 fn the_dialog_shows_the_whole_report_before_the_browser(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3));
+    seed(files.path(), RUN, &report(3));
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     assert_eq!(cx.opened_url(), None, "nothing leaves yet");
@@ -55,7 +55,7 @@ fn the_dialog_shows_the_whole_report_before_the_browser(cx: &mut TestAppContext)
 fn a_link_that_lost_lines_says_so_and_the_copy_has_them(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     let r = report(3).with_stack(long());
-    seed(files.path(), "a", &r);
+    seed(files.path(), RUN, &r);
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     let cut = r.lines_cut();
@@ -73,7 +73,7 @@ fn a_link_that_lost_lines_says_so_and_the_copy_has_them(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn cancel_and_escape_keep_the_report(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3));
+    seed(files.path(), RUN, &report(3));
     let win = window(cx, files.path());
     for by_key in [false, true] {
         click_id(cx, win, "crash-report");
@@ -92,7 +92,7 @@ fn cancel_and_escape_keep_the_report(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_keyboard_reaches_every_button_and_enter_opens_nothing_unasked(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3));
+    seed(files.path(), RUN, &report(3));
     let win = window(cx, files.path());
     // The row is reached by Tab, never by itself.
     let mut tabs = 0;
@@ -134,7 +134,7 @@ fn the_keyboard_reaches_every_button_and_enter_opens_nothing_unasked(cx: &mut Te
 #[gpui_kit::test]
 fn every_text_has_a_value_to_read_out(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3).with_stack(long()));
+    seed(files.path(), RUN, &report(3).with_stack(long()));
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     for id in [
@@ -158,7 +158,7 @@ fn one_cut_line_is_told_as_one(cx: &mut TestAppContext) {
         .map(|stack| report(3).with_stack(stack))
         .find(|r| r.lines_cut() == 1)
         .expect("a stack with one line too many");
-    seed(files.path(), "a", &r);
+    seed(files.path(), RUN, &r);
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     let says = "1 stack line did not fit in the link. Copy details has it.";
@@ -168,7 +168,7 @@ fn one_cut_line_is_told_as_one(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_quit_right_after_open_github_still_removes_the_report(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3));
+    seed(files.path(), RUN, &report(3));
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     // No job runs between the click and the quit.
@@ -182,7 +182,7 @@ fn a_quit_right_after_open_github_still_removes_the_report(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn the_smallest_window_shows_every_button_and_some_of_the_text(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
-    seed(files.path(), "a", &report(3).with_stack(long()));
+    seed(files.path(), RUN, &report(3).with_stack(long()));
     let win = window(cx, files.path());
     click_id(cx, win, "crash-report");
     let (width, height) = MIN_WINDOW;
