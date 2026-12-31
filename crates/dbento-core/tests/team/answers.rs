@@ -1039,6 +1039,46 @@ mod named {
     }
 
     #[test]
+    fn a_rule_of_somebody_s_own_counts_though_a_line_of_dbento_s_covers_it_up() {
+        for (file, text) in [
+            ("queries/trade-journal/.gitignore", "*.sql\n".to_owned()),
+            ("queries/.gitignore", "trade-journal/a.sql\n".to_owned()),
+            (".gitignore", format!("queries/trade-journal/\n{JOIN}")),
+        ] {
+            let sb = Sandbox::new();
+            let w = trade(&sb, JOIN);
+            write(&w, file, &text);
+            for _ in 0..2 {
+                stays(&sb, &w, &[]);
+                assert!(!has(&sb, &[J]), "{file}");
+            }
+            sb.git(&w, &["add", "-f", J]);
+            synced(&sb, &w);
+            assert!(has(&sb, &[J]), "{file}: added by force");
+        }
+        // Once the rule is gone, the name of the folder is all that keeps it here.
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        write(&w, "queries/trade-journal/.gitignore", "*.sql\n");
+        stays(&sb, &w, &[]);
+        fs::remove_file(w.join("queries/trade-journal/.gitignore")).unwrap();
+        stays(&sb, &w, &[J]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rules_that_cannot_be_read_stop_no_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let sb = Sandbox::new();
+        let w = trade(&sb, JOIN);
+        let rules = "queries/trade-journal/.gitignore";
+        write(&w, rules, "*.sql\n");
+        fs::set_permissions(w.join(rules), fs::Permissions::from_mode(0o000)).unwrap();
+        // Git goes on without them, and so does the question.
+        stays(&sb, &w, &[J]);
+    }
+
+    #[test]
     fn a_former_reader_is_asked_at_the_first_sync_that_may_send() {
         let spaced = JOIN.replace('\n', "  \n");
         let (windows, both) = (JOIN.replace('\n', "\r\n"), JOIN.replace('\n', " \r\n"));

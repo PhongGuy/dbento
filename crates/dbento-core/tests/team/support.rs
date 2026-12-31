@@ -38,6 +38,11 @@ impl Sandbox {
     pub fn env(&self) -> Vec<(OsString, OsString)> {
         vec![
             ("HOME".into(), self.path().join("home").into()),
+            // A machine that sets this has its `git/ignore` there, whatever HOME says.
+            (
+                "XDG_CONFIG_HOME".into(),
+                self.path().join("home/.config").into(),
+            ),
             (
                 "GIT_CONFIG_GLOBAL".into(),
                 self.path().join("gitconfig").into(),

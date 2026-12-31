@@ -41,8 +41,8 @@ pub(crate) use toml_merge::merge_workspace_text;
 use crate::git::run::{self, Reach};
 use crate::git::{
     ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, before_push,
-    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, look, pull, pushed,
-    repo_lock, send, squash, undo_landing,
+    by_name, ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, look, pull,
+    pushed, repo_lock, send, squash, undo_landing,
 };
 use crate::paths::StatePaths;
 
@@ -311,12 +311,19 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
         Err(SyncError::HeldInGit { paths }) => ReadBlock::HeldInGit(paths),
         Err(SyncError::InUse { path, log }) => ReadBlock::InUse { path, log },
         Err(SyncError::InTheWay { mut paths }) => {
-            // One git would list as new is the reader's own edit.
+            // One git would list as new is the reader's own edit, and so is a query that only the
+            // name of its folder keeps out of that list.
             let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
             let new = git_text(&untracked, binding, opts)?;
-            let new: HashSet<&str> = new.split('\0').collect();
-            if paths.iter().any(|path| new.contains(path.as_str())) {
-                paths.retain(|path| new.contains(path.as_str()));
+            let mut new: HashSet<String> = new.split('\0').map(str::to_owned).collect();
+            let named = by_name(&binding.dir, opts)?;
+            new.extend(
+                named
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned()),
+            );
+            if paths.iter().any(|path| new.contains(path)) {
+                paths.retain(|path| new.contains(path));
                 ReadBlock::Edits(paths)
             } else {
                 ReadBlock::InTheWay(paths)
