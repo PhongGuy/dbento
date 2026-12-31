@@ -9,6 +9,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::{App, Global, Pixels, SharedString, px};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::crash;
 use crate::persist::load_json;
 use crate::theme::Appearance;
 
@@ -52,6 +53,8 @@ pub struct Settings {
     pub color_backgrounds: bool,
     /// Whether the app checks for a newer release once a day.
     pub check_for_updates: bool,
+    /// Whether a crash leaves a report that the next start offers.
+    pub crash_reports: bool,
     /// Whether reaching the end of a result's loaded rows loads more by itself.
     pub load_on_scroll: bool,
     /// Whether a browsed table shows a row of filter fields under its column names.
@@ -74,6 +77,7 @@ impl Default for Settings {
             density: Density::Default,
             color_backgrounds: true,
             check_for_updates: true,
+            crash_reports: true,
             load_on_scroll: true,
             column_filters: true,
             stream_lifetime_minutes: 2,
@@ -218,6 +222,7 @@ struct RawSettings {
     density: Option<Density>,
     color_backgrounds: Option<bool>,
     check_for_updates: Option<bool>,
+    crash_reports: Option<bool>,
     load_on_scroll: Option<bool>,
     column_filters: Option<bool>,
     stream_lifetime_minutes: Option<Whole>,
@@ -274,6 +279,7 @@ impl From<RawSettings> for Settings {
             density: raw.density.unwrap_or(d.density),
             color_backgrounds: raw.color_backgrounds.unwrap_or(d.color_backgrounds),
             check_for_updates: raw.check_for_updates.unwrap_or(d.check_for_updates),
+            crash_reports: raw.crash_reports.unwrap_or(d.crash_reports),
             load_on_scroll: raw.load_on_scroll.unwrap_or(d.load_on_scroll),
             column_filters: raw.column_filters.unwrap_or(d.column_filters),
             stream_lifetime_minutes: raw
@@ -335,9 +341,11 @@ impl Default for Metrics {
 struct Applied(Settings);
 impl Global for Applied {}
 
-/// Stores `settings` as the applied set and puts its fonts on the kit Theme
-/// (font_family/font_size from ui_font, mono_font_family/mono_font_size from editor_font).
+/// Stores `settings` as the applied set, tells the crash hook whether it may report, and puts
+/// the fonts on the kit Theme (font_family/font_size from ui_font,
+/// mono_font_family/mono_font_size from editor_font).
 pub fn apply(settings: &Settings, cx: &mut App) {
+    crash::set_enabled(settings.crash_reports);
     cx.set_global(Applied(settings.clone()));
     reapply(cx);
 }

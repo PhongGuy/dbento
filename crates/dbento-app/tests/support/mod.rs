@@ -1,6 +1,7 @@
 //! Fixtures shared by the app's integration tests.
 #![allow(dead_code)]
 pub mod arrange;
+pub mod crash_child;
 pub mod filter;
 pub mod loaded_filter;
 pub mod team;

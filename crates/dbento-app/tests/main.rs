@@ -85,6 +85,7 @@ mod copy;
 mod count_footer;
 mod count_toolbar;
 mod crash_files;
+mod crash_setting;
 mod ddl_handover;
 mod definition_dock;
 mod definition_panel;
