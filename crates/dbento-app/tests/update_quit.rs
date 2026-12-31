@@ -712,6 +712,8 @@ fn a_later_close_by_the_system_installs_without_a_restart(cx: &mut TestAppContex
     });
 }
 
+// Windows acts on the button itself and closes as in the test above; no click reaches Dbento.
+#[cfg(not(windows))]
 #[gpui_kit::test]
 fn a_later_close_by_the_title_bar_installs_without_a_restart(cx: &mut TestAppContext) {
     use gpui_kit::{Decorations, Tiling};
