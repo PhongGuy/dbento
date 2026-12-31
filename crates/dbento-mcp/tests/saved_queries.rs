@@ -448,3 +448,37 @@ async fn the_list_tool_says_what_unreadable_folders_mean() {
         "{description}"
     );
 }
+
+/// What the AI hears of an unreadable `queries/srv` with only `srv/app` exposed, when `srv`
+/// has these `databases`.
+#[cfg(unix)]
+async fn told_of_a_shut_parent(databases: &str) -> Option<Value> {
+    let toml = format!(
+        "dbento = 1\n[connections.srv]\nengine = \"postgres\"\nhost = \"db.invalid\"\ndatabase = \"d\"\nuser = \"u\"\ndatabases = {databases}\n"
+    );
+    let server = TestServer::start_with(&toml, |o| o.expose(["srv/app"])).await;
+    put(server.root(), "queries/srv/app/a.sql", "SELECT 1");
+    let _shut = Shut::new(server.root(), &["queries/srv"])?;
+    Some(server.ok("list_saved_queries", json!({})).await)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_parent_folder_is_named_when_a_listed_child_is_exposed() {
+    let Some(r) = told_of_a_shut_parent("[\"app\"]").await else {
+        return;
+    };
+    assert_eq!(
+        r,
+        json!({"queries": [], "truncated": false, "unreadable_folders": ["queries/srv"]})
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_parent_folder_is_not_named_when_no_child_is_listed() {
+    let Some(r) = told_of_a_shut_parent("\"all\"").await else {
+        return;
+    };
+    assert_eq!(r, json!({"queries": [], "truncated": false}));
+}

@@ -84,11 +84,9 @@ impl Walk<'_> {
         } else if is_query(&path) {
             match std::fs::canonicalize(&path) {
                 Ok(file) if file.starts_with(self.real) => self.found.files.push(path),
-                // The folder gives its names but not its files. A link says nothing about the
-                // folder it is in: what it leads to may be what is closed.
-                Err(e) if e.kind() == ErrorKind::PermissionDenied && !kind.is_symlink() => {
-                    return Err(e);
-                }
+                // A link that fails says nothing about the folder it is in, since what it leads
+                // to may be missing or closed, unless the link itself cannot be looked at.
+                Err(e) if !kind.is_symlink() || is_closed(&path) => return Err(e),
                 Ok(_) | Err(_) => {}
             }
         }
@@ -96,12 +94,21 @@ impl Walk<'_> {
     }
 
     fn unread(&mut self, dir: &Path, why: &io::Error) {
-        // A folder swapped for a link meanwhile may lead outside, and no name there is told.
-        let left = std::fs::canonicalize(dir).is_ok_and(|to| !to.starts_with(self.real));
-        if why.kind() != ErrorKind::NotFound && !left {
+        // A folder swapped for a link meanwhile may lead outside, and no name there is told. One
+        // that does not resolve is judged by the nearest folder above it that does.
+        let mut resolved = dir
+            .ancestors()
+            .filter_map(|d| std::fs::canonicalize(d).ok());
+        let inside = resolved.next().is_some_and(|to| to.starts_with(self.real));
+        if why.kind() != ErrorKind::NotFound && inside {
             self.found.unread.push((dir.to_path_buf(), reason(why)));
         }
     }
+}
+
+/// Whether the entry `path` itself, link or not, may not be looked at.
+fn is_closed(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
 }
 
 /// The system's words for `why`, without the error number and full stop it may end in.
@@ -231,5 +238,49 @@ mod tests {
             read_dir(dir)
         });
         assert_eq!(found, (vec![], vec![]));
+    }
+
+    // The link leads to a folder that gives its names but opens nothing, so no path below it
+    // resolves either.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_behind_a_swapped_in_link_is_never_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (_dir, root) = tree(&["sub/x.sql"]);
+        let (_outside, away) = tree(&["deep/x.sql"]);
+        mode(&away, 0o444);
+        let found = walked(&root, |dir| {
+            if dir.ends_with("sub") {
+                std::fs::remove_dir_all(dir)?;
+                std::os::unix::fs::symlink(&away, dir)?;
+            }
+            read_dir(dir)
+        });
+        mode(&away, 0o755);
+        assert_eq!(found, (vec![], vec![]));
+    }
+
+    // A file that turns into a link to itself after it was listed fails to resolve, and not
+    // because it is missing or closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_does_not_resolve_makes_its_folder_unread_once() {
+        let (_dir, root) = tree(&["a/x.sql", "a/y.sql", "b/x.sql"]);
+        let (files, unread) = walked(&root, |dir| {
+            let entries: Vec<_> = read_dir(dir)?.collect();
+            if dir.ends_with("a") {
+                for file in ["x.sql", "y.sql"] {
+                    std::fs::remove_file(dir.join(file))?;
+                    std::os::unix::fs::symlink(file, dir.join(file))?;
+                }
+            }
+            Ok(Box::new(entries.into_iter()))
+        });
+        assert_eq!(files, ["b/x.sql"]);
+        let folders: Vec<_> = unread.iter().map(|(folder, _)| folder.as_str()).collect();
+        assert_eq!(folders, ["a"]);
     }
 }

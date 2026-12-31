@@ -620,3 +620,21 @@ fn a_link_to_an_unreachable_file_is_left_out_without_a_note() {
     }
     assert_eq!(listed(&ws), (vec!["queries/a.sql".to_owned()], vec![]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_only_gives_the_names_of_links_is_unread() {
+    let (dir, ws) = workspace();
+    ws.write_query(Path::new("queries/lite/a.sql"), "SELECT 1")
+        .unwrap();
+    let names = dir.path().join("queries/names");
+    fs::create_dir(&names).unwrap();
+    std::os::unix::fs::symlink("../lite/a.sql", names.join("l.sql")).unwrap();
+    let names = Locked::new(names, 0o444);
+    if names.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/lite/a.sql"]);
+    assert_eq!(unread, [denied("queries/names")]);
+}

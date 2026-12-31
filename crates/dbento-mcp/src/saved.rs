@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use dbento_core::ai_policy::BYTE_BUDGET;
-use dbento_core::{QueryFileError, Workspace};
+use dbento_core::{Databases, QueryFileError, Workspace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -80,11 +80,10 @@ pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> 
                 (q, gates)
             })
             .collect();
-        // A folder is judged as a query directly in it would be.
         let unread: Vec<_> = saved
             .unread
             .into_iter()
-            .map(|folder| (gate(&ws, &folder.path.join("x.sql")), folder.path))
+            .map(|folder| (folder_gates(&ws, &folder.path), folder.path))
             .collect();
         Ok((found, unread))
     })
@@ -102,7 +101,7 @@ pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> 
     // Only paths go out: the reason is the system's own text.
     let unreadable_folders = unread
         .iter()
-        .filter(|(gate, _)| gate.as_ref().is_none_or(|c| server.exposed(c)))
+        .filter(|(gates, _)| gates.is_empty() || gates.iter().any(|c| server.exposed(c)))
         .map(|(_, path)| slashed(path))
         .take(MAX_LISTED)
         .collect();
@@ -191,6 +190,24 @@ fn gate(ws: &Workspace, rel: &Path) -> Option<String> {
         let in_folder = rel.components().count() > 2;
         (in_folder && ws.declared(name).is_some()).then(|| name.to_owned())
     })
+}
+
+/// The connections of which one must be exposed for the unreadable `folder` to be named; empty
+/// when it belongs to none. It is judged as a query directly in it would be. A parent's own
+/// folder also holds its children's, and a listed child already tells the AI its parent's name.
+fn folder_gates(ws: &Workspace, folder: &Path) -> Vec<String> {
+    let Some(gate) = gate(ws, &folder.join("x.sql")) else {
+        return Vec::new();
+    };
+    let parent = ws
+        .declared(&gate)
+        .filter(|_| folder == Path::new("queries").join(&gate));
+    let mut gates = Vec::new();
+    if let Some(Databases::Listed(names)) = parent.and_then(|p| p.databases()) {
+        gates.extend(names.iter().map(|name| format!("{gate}/{name}")));
+    }
+    gates.push(gate);
+    gates
 }
 
 /// The path with `/` between its parts on every platform.
