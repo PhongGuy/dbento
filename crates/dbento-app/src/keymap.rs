@@ -39,6 +39,8 @@ gpui_kit::actions!(
         OpenQuery,
         /// Shows or hides the history panel.
         ToggleHistory,
+        /// Shows the saved queries panel with the caret in its filter, or hides it.
+        ToggleSavedQueries,
         /// Shows or hides the row inspector.
         ToggleRowInspector,
         /// Shows or hides the value panel.
@@ -196,6 +198,8 @@ pub const COUNT_ROWS_KEYS: &str = "secondary-shift-c";
 pub const OPEN_QUERY_KEYS: &str = "secondary-o";
 /// The keys for `ToggleHistory`; the kit's `Input` takes `ctrl-h` for Replace.
 pub const HISTORY_KEYS: &str = "secondary-shift-h";
+/// The keys for `ToggleSavedQueries`.
+pub const SAVED_QUERIES_KEYS: &str = "secondary-shift-o";
 /// The keys for `ToggleRowInspector`; debug builds give `ctrl-shift-i` to the kit's inspector.
 pub const INSPECTOR_KEYS: &str = "secondary-shift-d";
 /// The keys for `ToggleValuePanel`; Ctrl+Shift+V stays free for pasting on Linux.
@@ -512,6 +516,13 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(ToggleHistory),
             None,
             Some("Toggle history"),
+        ),
+        row(
+            "view.toggle_saved_queries",
+            SAVED_QUERIES_KEYS,
+            || Box::new(ToggleSavedQueries),
+            None,
+            Some("Toggle saved queries"),
         ),
         row(
             "view.toggle_row_inspector",
