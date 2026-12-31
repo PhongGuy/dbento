@@ -69,15 +69,6 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn real() -> System<'static> {
-    System {
-        now: SystemTime::now(),
-        lock: &File::try_lock,
-        owner: &|_, _| 0,
-        remove: &|path| fs::remove_file(path),
-    }
-}
-
 fn is_locked(record: &Path) -> bool {
     let other = File::options().read(true).write(true).open(record).unwrap();
     matches!(other.try_lock(), Err(TryLockError::WouldBlock))
@@ -156,7 +147,7 @@ fn the_record_is_locked_until_the_leftover_is_gone() {
     };
     let swept = place.records.sweep_with(&System {
         remove: &remove,
-        ..real()
+        ..System::real()
     });
     assert_eq!(swept.removed, 1);
     assert!(seen.get(), "the record was free while its file went");
@@ -185,7 +176,7 @@ fn a_disk_without_locks_keeps_everything() {
     let lock = |_: &File| Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
     did_nothing(&place.records.sweep_with(&System {
         lock: &lock,
-        ..real()
+        ..System::real()
     }));
     assert!(temp.exists() && record.exists(), "removed without a lock");
 }
@@ -201,7 +192,7 @@ fn a_record_that_went_before_it_was_locked_counts_for_nothing() {
     };
     did_nothing(&place.records.sweep_with(&System {
         lock: &lock,
-        ..real()
+        ..System::real()
     }));
     assert!(temp.exists(), "removed for a record that is gone");
 }
@@ -295,7 +286,7 @@ fn a_file_of_another_user_is_kept() {
     let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
     did_nothing(&place.records.sweep_with(&System {
         owner: &owner,
-        ..real()
+        ..System::real()
     }));
     assert!(temp.exists() && record.exists(), "removed another user's");
 }
@@ -342,7 +333,7 @@ fn a_file_that_cannot_be_removed_is_told_and_keeps_its_record() {
         let remove = move |_: &Path| Err(kind.into());
         place.records.sweep_with(&System {
             remove: &remove,
-            ..real()
+            ..System::real()
         })
     };
     let swept = sweep(io::ErrorKind::PermissionDenied);
@@ -440,7 +431,7 @@ mod unix {
         let place = place();
         let (temp, _) = place.leftover();
         let meta = fs::metadata(&temp).unwrap();
-        assert_eq!(super::super::owner(&temp, &meta), meta.uid());
+        assert_eq!((System::real().owner)(&temp, &meta), meta.uid());
     }
 
     #[test]

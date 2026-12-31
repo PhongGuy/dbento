@@ -63,6 +63,17 @@ struct System<'a> {
     remove: &'a dyn Fn(&Path) -> io::Result<()>,
 }
 
+impl System<'_> {
+    fn real() -> Self {
+        System {
+            now: SystemTime::now(),
+            lock: &File::try_lock,
+            owner: &owner,
+            remove: &|path| fs::remove_file(path),
+        }
+    }
+}
+
 impl TempRecords {
     /// Records in `dir`, which is made when the first one is written.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -73,12 +84,7 @@ impl TempRecords {
     /// is in use, is not certainly Dbento's or cannot be checked is kept. Blocks on every disk
     /// that has a leftover.
     pub fn sweep(&self) -> Swept {
-        self.sweep_with(&System {
-            now: SystemTime::now(),
-            lock: &File::try_lock,
-            owner: &owner,
-            remove: &|path| fs::remove_file(path),
-        })
+        self.sweep_with(&System::real())
     }
 
     fn sweep_with(&self, system: &System<'_>) -> Swept {
