@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use dbento_core::update::{
-    self, Available, CheckError, InstallKind, InstallStamp, NotesError, Os, Product, Reason,
-    UpdateConfig, plain_text,
+    self, Available, CheckError, InstallError, InstallKind, InstallStamp, NotesError, Os, Product,
+    Reason, UpdateConfig, plain_text,
 };
 
 use crate::Exit;
@@ -158,13 +158,22 @@ async fn replace(
     stamp: &InstallStamp,
 ) -> Result<(), String> {
     let dir = update::staging_dir(kind).map_err(|e| e.to_string())?;
-    update::check_replaceable(kind, stamp).map_err(|e| e.to_string())?;
+    update::check_replaceable(kind, stamp).map_err(says)?;
     let staged = update::download(available, &dir, |_, _| {})
         .await
         .map_err(|e| e.to_string())?;
-    update::install(kind, staged, stamp)
-        .map(drop)
-        .map_err(|e| e.to_string())
+    update::install(kind, staged, stamp).map(drop).map_err(says)
+}
+
+// Another copy may have installed the same release, which the next run then finds.
+fn says(e: InstallError) -> String {
+    if let InstallError::Replaced(path) = &e {
+        return format!(
+            "{} was changed meanwhile; run `dbento update` again",
+            path.display()
+        );
+    }
+    e.to_string()
 }
 
 // The install this binary runs from; a debug build is always a source build, so a test binary
@@ -252,10 +261,11 @@ mod changed_tests {
             .unwrap()
             .unwrap();
         let refused = replace(&available, &kind, &stamp).await.unwrap_err();
-        assert!(
-            refused.ends_with("changed while the update waited"),
-            "{refused}"
+        let says = format!(
+            "{} was changed meanwhile; run `dbento update` again",
+            exe.display()
         );
+        assert_eq!(refused, says);
         assert_eq!(std::fs::read(&exe).unwrap(), b"newer still");
     }
 }

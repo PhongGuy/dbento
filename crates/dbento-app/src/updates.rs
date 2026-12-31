@@ -474,7 +474,14 @@ pub async fn stage(
         return Err("the release is not packaged for this install".to_string());
     }
     let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
-    update::check_replaceable(&kind, &stamp).map_err(|e| e.to_string())?;
+    update::check_replaceable(&kind, &stamp).map_err(|e| {
+        // Nothing waited yet; this copy is only older than the install it was started from.
+        if matches!(e, InstallError::Replaced(_)) {
+            "Dbento was changed since it started. Close it and start it again.".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
     // Best effort, and what it had to keep is swept at a later start.
     let leftovers = kind.clone();
     let _ = tokio::task::spawn_blocking(move || update::sweep(&leftovers)).await;

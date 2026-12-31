@@ -837,10 +837,8 @@ fn an_app_another_copy_updated_is_refused_before_the_download() {
     std::fs::write(&image, "newer still").unwrap();
     let (release, server) = served(NEW.to_vec(), "appimage");
     let refused = block_on(updates::stage(kind, stamp, release, Box::new(|_, _| {}))).unwrap_err();
-    assert!(
-        refused.ends_with("changed while the update waited"),
-        "{refused}"
-    );
+    let says = "Dbento was changed since it started. Close it and start it again.";
+    assert_eq!(refused, says);
     assert!(!server.is_finished(), "the release was downloaded");
 }
 
