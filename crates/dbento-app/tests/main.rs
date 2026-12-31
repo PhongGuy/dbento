@@ -409,6 +409,7 @@ mod team_refusal;
 mod team_rename;
 mod team_session;
 mod team_sign_out;
+mod temp_files;
 mod theme;
 mod title_controls;
 mod total_cap;

@@ -47,6 +47,8 @@ pub struct AppPaths {
     pub ai_policy: PathBuf,
     /// The log of AI tuning attempts, one JSON object per line.
     pub ai_tuning: PathBuf,
+    /// The folder that notes the temporary files of exports and downloads.
+    pub temp_records: PathBuf,
 }
 
 impl AppPaths {
@@ -80,6 +82,7 @@ impl From<StatePaths> for AppPaths {
             keymap: p.keymap,
             ai_policy: p.ai_policy,
             ai_tuning: p.ai_tuning,
+            temp_records: p.temp_records,
         }
     }
 }
