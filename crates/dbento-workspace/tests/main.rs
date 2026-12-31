@@ -9,6 +9,7 @@
 
 mod ai;
 mod duration;
+mod entry_login;
 mod folder_path;
 mod landing;
 mod libsql;

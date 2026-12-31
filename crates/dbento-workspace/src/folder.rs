@@ -1,5 +1,6 @@
 //! Folder paths that group connections in a workspace, and the items a folder tree holds.
 
+use crate::login_field::refused_text;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -101,7 +102,15 @@ pub fn visible(text: &str) -> Cow<'_, str> {
 
 /// Parses a path read from `dbento.toml`, zero-width characters dropped first.
 pub(crate) fn parse_written(text: &str) -> Result<FolderPath, FolderPathError> {
-    visible(text).parse()
+    let shown = |path: String| refused_text(&path).into_owned();
+    visible(text).parse().map_err(|e| match e {
+        FolderPathError::Empty => FolderPathError::Empty,
+        FolderPathError::EmptySegment { path } => {
+            FolderPathError::EmptySegment { path: shown(path) }
+        }
+        FolderPathError::Untrimmed { path } => FolderPathError::Untrimmed { path: shown(path) },
+        FolderPathError::Control { path } => FolderPathError::Control { path: shown(path) },
+    })
 }
 
 /// Why a string is not a valid [`FolderPath`].

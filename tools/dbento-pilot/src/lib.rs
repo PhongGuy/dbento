@@ -15,7 +15,8 @@ use dbento_app::theme::Appearance;
 use dbento_app::updates::{self, UpdateHooks};
 use dbento_core::paths::{STATE_DIR_VAR, StatePaths};
 use dbento_core::{
-    AccountRecord, MemoryStore, MemoryTokenStore, SshEnv, SshHome, TeamFile, TeamToken, TokenStore,
+    AccountRecord, MemoryStore, MemoryTokenStore, Secret, SecretError, SecretKey, SecretStore,
+    SshEnv, SshHome, TeamFile, TeamToken, TokenStore,
 };
 use gpui_kit::{AnyWindowHandle, App, AssetSource, Task};
 use gpui_pilot_host::{Launch, PilotApp};
@@ -33,6 +34,40 @@ pub const TEAM_TOKEN_VAR: &str = "DBENTO_TEST_TEAM_TOKEN";
 /// parser alone with no agent, so a scenario never runs the system ssh or reads `~/.ssh`;
 /// the same variable the CLI's debug builds read.
 pub const SSH_HOME_VAR: &str = "DBENTO_TEST_SSH_HOME";
+
+/// A path (through the launch call's `env`) at which the run's in-memory keychain is locked
+/// while a file is there, so a scenario locks and unlocks it from outside.
+pub const KEYCHAIN_LOCK_VAR: &str = "DBENTO_PILOT_KEYCHAIN_LOCK";
+
+/// Secrets in memory that cannot be reached while the lock file exists.
+#[derive(Default)]
+struct LockableStore {
+    inner: MemoryStore,
+    lock: Option<PathBuf>,
+}
+
+impl LockableStore {
+    fn unlocked(&self) -> Result<&MemoryStore, SecretError> {
+        match &self.lock {
+            Some(lock) if lock.exists() => Err(SecretError::Unavailable {
+                message: "it is locked".to_owned(),
+            }),
+            _ => Ok(&self.inner),
+        }
+    }
+}
+
+impl SecretStore for LockableStore {
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.unlocked()?.get(key)
+    }
+    fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        self.unlocked()?.set(key, secret)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.unlocked()?.delete(key)
+    }
+}
 
 /// Dbento's own startup, run inside the host against the launch's fresh data directory.
 /// The one optional launch argument is a database file (see [`file_arg`]) or the workspace
@@ -64,7 +99,10 @@ impl PilotApp for Dbento {
             let state = StatePaths::in_dir(&dir);
             let services = Services {
                 paths: AppPaths::in_dir(&dir),
-                store: Arc::new(MemoryStore::new()),
+                store: Arc::new(LockableStore {
+                    lock: std::env::var_os(KEYCHAIN_LOCK_VAR).map(PathBuf::from),
+                    ..LockableStore::default()
+                }),
                 env: Arc::new(|v| std::env::var(v).ok()),
                 secrets_in_memory: false,
                 ssh: SshContext::new(ssh_env(&state, std::env::var_os(SSH_HOME_VAR)), Some(state)),

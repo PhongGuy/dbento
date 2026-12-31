@@ -186,6 +186,7 @@ impl Shell {
             self.start_team(ws.dir(), window, cx);
             // Changes to the files went unheard while the window closed.
             self.reread_workspace_files(window, cx);
+            self.check_put_off(window, cx);
         }
         self.sync_links(cx);
         cx.notify();

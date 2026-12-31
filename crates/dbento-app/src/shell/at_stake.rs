@@ -5,7 +5,7 @@ use super::replace::settle;
 use super::*;
 use crate::open_work::{self, Held, ImportStage, Work};
 use crate::record_form::OpenField;
-use crate::staged::field_detail;
+use crate::staged::{draft_detail, field_detail};
 
 /// What is about to go: the window with everything in it, or only the open workspace, which
 /// leaves downloads, imports, exports of loaded rows and the team dialog as they are.
