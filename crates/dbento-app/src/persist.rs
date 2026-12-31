@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -140,13 +140,21 @@ pub type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 pub struct ChangeQueue<T> {
     path: PathBuf,
     other_writers: WriteLock,
-    queued: Mutex<Vec<Change<T>>>,
+    queued: Mutex<Queued<T>>,
     // Held through each load, replay and save, so batches reach the file in queue order; it
     // counts the writes.
     writing: Mutex<usize>,
     // Whether a job was asked for that has not taken its batch.
     waiting: AtomicBool,
     drop_bad: AtomicBool,
+    // The number of the newest change a failed write dropped, set while `writing` is held.
+    lost: AtomicU64,
+}
+
+struct Queued<T> {
+    changes: Vec<Change<T>>,
+    // How many were ever queued, so the number of the last one.
+    newest: u64,
 }
 
 impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
@@ -155,10 +163,14 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         Self {
             path,
             other_writers: WriteLock::new(LOCK_WAIT),
-            queued: Mutex::default(),
+            queued: Mutex::new(Queued {
+                changes: Vec::new(),
+                newest: 0,
+            }),
             writing: Mutex::default(),
             waiting: AtomicBool::new(false),
             drop_bad: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
         }
     }
 
@@ -172,7 +184,9 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
 
     /// Queues `change` for the next `write`.
     pub fn push(&self, change: Change<T>) {
-        lock(&self.queued).push(change);
+        let mut queued = lock(&self.queued);
+        queued.changes.push(change);
+        queued.newest += 1;
     }
 
     /// Queues `change` for a job that calls [`ChangeQueue::write_job`]; true when the caller must
@@ -189,13 +203,25 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         self.drop_bad.store(true, Ordering::Relaxed);
     }
 
+    /// The number of the change queued last, counted from 1; 0 before any.
+    pub fn newest(&self) -> u64 {
+        lock(&self.queued).newest
+    }
+
+    /// Whether no failed write has dropped change number `change` or a later one, which may build
+    /// on it. Says nothing yet of a change that still waits: ask after a `write`.
+    pub fn kept(&self, change: u64) -> bool {
+        self.lost.load(Ordering::SeqCst) < change
+    }
+
     /// Whether any change waits for a write.
     pub fn pending(&self) -> bool {
-        !lock(&self.queued).is_empty()
+        !lock(&self.queued).changes.is_empty()
     }
 
     /// Loads the file, applies every queued change in order and saves it atomically; nothing
-    /// queued writes nothing. A failed read or save drops the batch and leaves the file as it is.
+    /// queued writes nothing. A failed read or save drops the batch and leaves the file as it is;
+    /// only the write that took a change fails for it, so a later one asks `kept`.
     pub fn write(&self) -> io::Result<()> {
         self.write_held(lock(&self.writing))
     }
@@ -210,10 +236,22 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
     }
 
     fn write_held(&self, mut writes: MutexGuard<'_, usize>) -> io::Result<()> {
-        let batch = std::mem::take(&mut *lock(&self.queued));
+        let (batch, newest) = {
+            let mut queued = lock(&self.queued);
+            (std::mem::take(&mut queued.changes), queued.newest)
+        };
         if batch.is_empty() {
             return Ok(());
         }
+        let saved = self.replay(batch);
+        match saved {
+            Ok(()) => *writes += 1,
+            Err(_) => self.lost.store(newest, Ordering::SeqCst),
+        }
+        saved
+    }
+
+    fn replay(&self, batch: Vec<Change<T>>) -> io::Result<()> {
         // From before the load until after the save, so no other process saves in between.
         let _held = self.other_writers.hold(&self.path);
         if self.drop_bad.swap(false, Ordering::Relaxed) {
@@ -223,9 +261,7 @@ impl<T: Serialize + DeserializeOwned + Default> ChangeQueue<T> {
         for change in batch {
             change(&mut value);
         }
-        save_json(&self.path, &value)?;
-        *writes += 1;
-        Ok(())
+        save_json(&self.path, &value)
     }
 
     /// How many writes have reached the file.
@@ -293,5 +329,31 @@ mod tests {
         assert_eq!(load_json::<Vec<u32>>(&queue.path).value, [1, 2, 3, 4]);
         assert_eq!(queue.writes(), 2);
         assert!(queue.push_for_job(Box::new(|v| v.push(5))), "all ended");
+    }
+
+    #[test]
+    fn a_change_a_failed_write_dropped_is_not_kept_and_a_later_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("state");
+        let queue = ChangeQueue::<Vec<u32>>::new(folder.join("list.json"));
+        let push = |n| queue.push_for_job(Box::new(move |v| v.push(n)));
+        assert!(push(1));
+        let first = queue.newest();
+        queue.write_job().unwrap();
+        assert!(queue.kept(first));
+        // A file where the folder belongs, so nothing can be read or written.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        assert!(push(2));
+        let second = queue.newest();
+        assert!(queue.write_job().is_err());
+        queue.write().expect("nothing is queued any more");
+        assert!(!queue.kept(second), "a write with nothing to do hides it");
+        std::fs::remove_file(&folder).unwrap();
+        assert!(push(3));
+        let third = queue.newest();
+        queue.write_job().unwrap();
+        assert!(queue.kept(third) && !queue.kept(second));
+        assert_eq!(load_json::<Vec<u32>>(&queue.path).value, [3]);
     }
 }

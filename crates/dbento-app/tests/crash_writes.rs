@@ -13,7 +13,7 @@ use dbento_app::crash::writes::in_flight;
 use dbento_app::drafts::Drafts;
 use dbento_app::history::HistoryLog;
 use dbento_app::launch::Target;
-use dbento_app::persist::load_json;
+use dbento_app::persist::{load_json, save_json};
 use dbento_app::settings::Settings;
 use dbento_app::settings_store;
 use dbento_app::shell::Shell;
@@ -340,4 +340,139 @@ fn the_exit_waits_for_each_write_the_app_has_started() {
         }
     }
     assert!(lost.is_empty(), "lost: {lost:?}");
+}
+
+const TYPED: &str = "SELECT 'typed'";
+
+/// The open window of a child, and its two workspaces.
+struct Switching {
+    win: AnyWindowHandle,
+    shell: Entity<Shell>,
+    home: std::path::PathBuf,
+    next: std::path::PathBuf,
+}
+impl Switching {
+    /// A new tab over the connection, with `sql` typed in it when there is any.
+    fn new_tab(&self, sql: &str, cx: &mut AsyncApp) {
+        cx.update_window(self.win, |_, w, cx| {
+            self.shell.update(cx, |s, cx| s.open_connection(0, w, cx));
+            if !sql.is_empty() {
+                let tab = self.shell.read(cx).tab().unwrap().clone();
+                tab.update(cx, |t, cx| t.set_sql(sql, w, cx));
+            }
+        })
+        .unwrap();
+    }
+    async fn settled(&self, cx: &mut AsyncApp) {
+        pause(cx).await;
+        while in_flight() > 0 {
+            pause(cx).await;
+        }
+    }
+    async fn switch(&self, to: &Path, cx: &mut AsyncApp) {
+        cx.update_window(self.win, |_, w, cx| {
+            let to = to.to_path_buf();
+            self.shell.update(cx, |s, cx| s.switch_workspace(to, w, cx));
+        })
+        .unwrap();
+        let there = |s: &Shell| s.workspace().is_some_and(|ws| ws.dir() == to);
+        for _ in 0..50 {
+            if self.shell.read_with(cx, |s, _| there(s)) {
+                return;
+            }
+            pause(cx).await;
+        }
+        panic!("no switch to {}", to.display());
+    }
+    /// Waits for the tabs to be `want`, since a tab given up late is opened late.
+    async fn has(&self, want: &[&str], when: &str, cx: &mut AsyncApp) {
+        let mut open = Vec::new();
+        for _ in 0..50 {
+            open = self.shell.read_with(cx, |s, cx| {
+                let sqls = s.tabs().iter().map(|t| t.read(cx).sql(cx));
+                sqls.collect::<Vec<_>>()
+            });
+            if open == want {
+                return;
+            }
+            pause(cx).await;
+        }
+        panic!("{when}: {open:?} and not {want:?}");
+    }
+}
+
+fn state_mode(paths: &AppPaths, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(paths.state.parent().unwrap(), mode).unwrap();
+}
+
+#[test]
+fn child_that_switches_while_the_state_cannot_be_saved() {
+    let Some((dir, paths)) = child("child_that_switches_while_the_state_cannot_be_saved") else {
+        return;
+    };
+    let dir = std::fs::canonicalize(dir).unwrap();
+    app(&dir.clone(), &paths.clone(), async move |win, shell, cx| {
+        let (home, next) = (dir.join("canary-ws"), dir.join("next"));
+        let a = Switching {
+            win,
+            shell,
+            home,
+            next,
+        };
+        // Drafts can still be saved, or the switch would ask about the typed text.
+        std::fs::create_dir_all(&paths.drafts).unwrap();
+        state_mode(&paths, 0o500);
+        a.new_tab(TYPED, cx);
+        a.new_tab("", cx);
+        for round in 0..5 {
+            a.switch(&a.next, cx).await;
+            a.switch(&a.home, cx).await;
+            let when = format!("round {round}");
+            a.has(&[TYPED, ""], &when, cx).await;
+        }
+        // The folder can be written again, but the file still lacks what was lost meanwhile.
+        a.new_tab("", cx);
+        a.settled(cx).await;
+        a.switch(&a.next, cx).await;
+        a.settled(cx).await;
+        state_mode(&paths, 0o700);
+        a.switch(&a.home, cx).await;
+        a.has(&[TYPED, "", ""], "after the lost save", cx).await;
+        // Once a save has them all the file counts again, with what another window put there.
+        a.new_tab("", cx);
+        a.settled(cx).await;
+        let mut saved = load_json::<SavedState>(&paths.state).value;
+        let mut session = saved.session(&a.home).unwrap().clone();
+        let mut other = session.tabs[1].clone();
+        other.draft = "elsewhere-1".into();
+        session.tabs.push(other);
+        saved.put_session(session);
+        save_json(&paths.state, &saved).unwrap();
+        a.switch(&a.next, cx).await;
+        a.settled(cx).await;
+        a.switch(&a.home, cx).await;
+        a.has(&[TYPED, "", "", "", ""], "with another window's tab", cx)
+            .await;
+        std::fs::write(dir.join("switched"), "").unwrap();
+        cx.update(|cx| cx.quit());
+    });
+}
+
+// On the app's own threads, since the test executor runs no job within a turn: here the save of a
+// switch can fail before the same turn reads the file.
+#[test]
+fn a_state_that_cannot_be_saved_costs_no_tab_on_a_switch_back() {
+    let f = folders();
+    std::fs::create_dir(f.path().join("next")).unwrap();
+    let toml = f.path().join("canary-ws/dbento.toml");
+    std::fs::copy(toml, f.path().join("next/dbento.toml")).unwrap();
+    let ended = f.run(
+        "crash_writes",
+        "child_that_switches_while_the_state_cannot_be_saved",
+    );
+    state_mode(&f.paths(), 0o700);
+    assert!(f.path().join("switched").exists(), "{}", ended.out);
+    assert!(ended.status.success(), "{}", ended.out);
 }
