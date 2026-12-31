@@ -231,8 +231,9 @@ impl Report {
             let cut = all - own.len() - before.len();
             let mut text = self.text_of(own.len(), before.len());
             if cut > 0 {
+                let lines = if cut == 1 { "line" } else { "lines" };
                 text += &format!(
-                    "\n({cut} more lines did not fit in the link. Copy details has them all.)"
+                    "\n({cut} more {lines} did not fit in the link. Copy details has them all.)"
                 );
             }
             let url = format!("{form}&logs={}", encoded(&text));
@@ -258,7 +259,7 @@ fn push_stack(text: &mut String, stack: &[String], kept: usize) {
     if stack.is_empty() {
         text.push_str("\n  not available in this build");
     }
-    for name in &stack[..kept] {
+    for name in stack.iter().take(kept) {
         text.push_str("\n  ");
         text.push_str(name);
     }

@@ -222,6 +222,19 @@ fn a_long_stack_is_cut_in_the_link_only() {
 }
 
 #[test]
+fn one_line_that_is_cut_is_told_as_one() {
+    // The notice takes room too, so only some widths leave out exactly one line.
+    let r = (100..140)
+        .flat_map(|width| (1..20).map(move |n| names(n, &"a".repeat(width))))
+        .map(|stack| report().with_stack(stack))
+        .find(|r| r.lines_cut() == 1)
+        .expect("a stack with one line too many");
+    let logs = logs(&r.issue_url());
+    let said = "\n(1 more line did not fit in the link. Copy details has them all.)";
+    assert!(logs.ends_with(said), "{logs}");
+}
+
+#[test]
 fn two_long_stacks_share_the_link() {
     let long = |of| names(64, of);
     let r = report()
@@ -261,5 +274,7 @@ fn the_longest_places_still_fit_the_link() {
     )
     .with_earlier(e.with_stack(names(64, "a")))
     .with_stack(names(64, "b"));
-    assert!(r.issue_url().len() <= 2000);
+    let url = r.issue_url();
+    assert!(url.len() <= 2000, "{}", url.len());
+    assert!(url.contains("&logs="), "{url}");
 }
