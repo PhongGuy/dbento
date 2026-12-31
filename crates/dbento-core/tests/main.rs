@@ -204,6 +204,7 @@ mod pg_txn_block;
 mod pg_unsure_call;
 mod pg_values;
 mod pin_v1;
+mod policy_writer;
 mod proxy_docs;
 mod proxy_route;
 mod proxy_secrets;

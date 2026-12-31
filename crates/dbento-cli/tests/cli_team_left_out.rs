@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::cli_team_folder::{Env, joined, joined_as};
-use crate::common::team::git;
+use crate::common::team::{GIT_ENV, git};
 
 const NOTE: &str = "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \
                     \"queries/\", hides new files like it. ";
@@ -125,8 +125,7 @@ fn with_failing_look(e: &Env) -> (Command, PathBuf) {
         .env("DBENTO_TEST_TOKEN_STORE", "memory")
         .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
         .env("DBENTO_TEST_POLL_MS", "300")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(GIT_ENV)
         .args(["team", "--workspace", e.ws.to_str().unwrap()])
         .stdin(Stdio::null());
     (command, stop)

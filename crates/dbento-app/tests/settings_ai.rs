@@ -17,7 +17,7 @@ const TOML: &str = "dbento = 1\n\
 [connections.shop]\nengine = \"sqlite\"\npath = \"shop.db\"\nfolder = \"Prod\"\n\
 [connections.pg]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\ncolor = \"red\"\ndatabases = [\"app\", \"booking\"]\n";
 
-fn policy(s: &Started) -> PathBuf {
+pub(crate) fn policy(s: &Started) -> PathBuf {
     s.files.path().join("ai_policy.json")
 }
 fn open_settings(
@@ -35,7 +35,7 @@ fn open_settings(
         s.settings_view().cloned().expect("the dialog is open")
     })
 }
-fn open_ai(cx: &mut TestAppContext, s: &Started) -> Entity<SettingsView> {
+pub(crate) fn open_ai(cx: &mut TestAppContext, s: &Started) -> Entity<SettingsView> {
     let view = open_settings(cx, s.win, &s.shell);
     click_id(cx, s.win, "settings-nav-ai");
     view
@@ -159,15 +159,20 @@ fn the_safety_lines_sit_inside_their_row(cx: &mut TestAppContext) {
     }
 }
 
-fn key(s: &Started) -> String {
+pub(crate) fn key(s: &Started) -> String {
     std::fs::canonicalize(s.dir.path())
         .unwrap()
         .to_string_lossy()
         .into_owned()
 }
-fn mine(s: &Started) -> Value {
+pub(crate) fn mine(s: &Started) -> Value {
     let raw: Value = serde_json::from_slice(&std::fs::read(policy(s)).expect("written")).unwrap();
     raw["workspaces"][key(s).as_str()].clone()
+}
+/// This workspace's entry as an MCP server reads it.
+fn saved(s: &Started) -> dbento_core::WorkspacePolicy {
+    let file = dbento_core::AiTuningPolicy::read(&policy(s)).expect("readable");
+    file.workspace(std::path::Path::new(&key(s)))
 }
 fn disabled(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) -> Option<bool> {
     cx.run_until_parked();
@@ -268,7 +273,7 @@ fn a_long_policy_error_is_cut_short(cx: &mut TestAppContext) {
     );
 }
 
-fn commit(
+pub(crate) fn commit(
     cx: &mut TestAppContext,
     s: &Started,
     view: &Entity<SettingsView>,
@@ -287,7 +292,7 @@ fn commit(
         .unwrap();
     cx.run_until_parked();
 }
-fn field(cx: &mut TestAppContext, view: &Entity<SettingsView>, limit: Limit) -> String {
+pub(crate) fn field(cx: &mut TestAppContext, view: &Entity<SettingsView>, limit: Limit) -> String {
     view.read_with(cx, |v, cx| {
         v.ai_ceiling_input(limit)
             .unwrap()
@@ -320,16 +325,12 @@ fn ceilings_show_today_and_echo_the_clamped_saved_value(cx: &mut TestAppContext)
     assert_eq!(field(cx, &view, Limit::ByteBudget), "96");
     commit(cx, &s, &view, Limit::CellCut, "1");
     assert_eq!(
-        mine(&s)["limits"]["cell_cut"]["ceiling"],
-        4096,
-        "raised to today's value"
+        saved(&s).ceiling(Limit::CellCut),
+        Some(4096),
+        "raised to today's value, which needs no write"
     );
     assert_eq!(field(cx, &view, Limit::CellCut), "4");
-    assert_eq!(
-        mine(&s)["enabled"],
-        false,
-        "ceilings are set while tuning is off"
-    );
+    assert!(!saved(&s).enabled(), "ceilings are set while tuning is off");
 }
 
 #[gpui_kit::test]

@@ -1,15 +1,20 @@
 //! The AI settings page's model: the workspace it edits, the one writer of `ai_policy.json`,
 //! and the plain text the page shows for ceilings, production connections and the change log.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use dbento_core::{
-    AiTuningPolicy, Limit, LogOutcome, ReadPolicyError, SavePolicyError, TuningLogEntry, Workspace,
-    WorkspacePolicy,
+    AiTuningPolicy, EditPolicyError, Limit, LogOutcome, PolicyEdit, ReadPolicyError,
+    TuningLogEntry, Workspace, WorkspacePolicy, edit_ai_policy,
 };
+use gpui_kit::{App, Global};
 
 use crate::app::AppPaths;
+use crate::file_lock::{Locked, Locker, WriteHeld, lock_path};
+use crate::quit_save::{Job, report};
 
 /// What the AI page works on: the app's file locations and the open workspace, if any.
 #[derive(Clone)]
@@ -72,20 +77,50 @@ pub enum LogConnection {
     Production,
 }
 
-/// An edit of the policy failed; the file is unchanged.
+/// An edit of the policy failed; the file is unchanged. Its text is the whole sentence the user
+/// reads, one plain line.
 #[derive(Debug)]
 pub enum AiEditError {
-    /// The current file could not be read, so it was not written.
-    Read(ReadPolicyError),
-    /// Writing the edited policy failed.
-    Save(SavePolicyError),
+    /// The file could not be read or written, or it changed and the edit would loosen it.
+    Edit(EditPolicyError),
+    /// Another process was still writing the policy when the wait ended.
+    Busy,
+    /// The policy cannot be locked here, so no edit of it is safe.
+    LockUnavailable {
+        /// The policy file.
+        path: PathBuf,
+        /// Why there is no lock.
+        why: String,
+    },
+}
+
+impl AiEditError {
+    /// Whether the edit was refused because the file is not what the user saw.
+    pub fn is_changed(&self) -> bool {
+        matches!(self, Self::Edit(EditPolicyError::Changed))
+    }
 }
 
 impl std::fmt::Display for AiEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Read(e) => e.fmt(f),
-            Self::Save(e) => e.fmt(f),
+            Self::Edit(EditPolicyError::Changed) => f.write_str(
+                "Another Dbento window changed the AI settings, so this was not saved. \
+                 The AI settings page shows the current values.",
+            ),
+            Self::Edit(e) => write!(
+                f,
+                "The AI settings were not saved: {}",
+                clip_error(&e.to_string())
+            ),
+            Self::Busy => f.write_str("Another window is saving; try again."),
+            Self::LockUnavailable { path, why } => write!(
+                f,
+                "The AI settings were not saved, because the file cannot be locked: {}. \
+                 Edit {} by hand instead.",
+                clip_error(why),
+                clip_error(&path.display().to_string())
+            ),
         }
     }
 }
@@ -93,16 +128,21 @@ impl std::fmt::Display for AiEditError {
 impl std::error::Error for AiEditError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Read(e) => Some(e),
-            Self::Save(e) => Some(e),
+            Self::Edit(e) => Some(e),
+            Self::Busy | Self::LockUnavailable { .. } => None,
         }
     }
 }
 
-// Serializes read-modify-write within the app, so two quick edits cannot both start from the
-// same file and the later save drop the earlier change. It holds the count of policy reads and
-// writes, so a stamp taken under it is the order they touched the disk.
+// Serializes edits and reads within the app. It holds the count of both, so a stamp taken under
+// it is the order they touched the disk.
 static EDIT_LOCK: Mutex<u64> = Mutex::new(0);
+
+// How long an edit waits for another process that writes the policy.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+// One for the whole app, so a disk that does not answer hangs at most one thread.
+static LOCKER: LazyLock<Locker> = LazyLock::new(Locker::default);
 
 /// A result with its place in the order this app read and wrote the policy: a higher stamp
 /// saw the file later.
@@ -115,27 +155,129 @@ pub struct Stamped<T> {
     pub result: T,
 }
 
-/// As [`edit`], with the result's place in disk order. `f` runs under the edit lock: it must
-/// not call `edit` or `read_stamped`.
+/// Makes `edit` to `dir`'s entry and returns the entry as saved, with its place in disk order.
+/// `seen` is the entry the user was looking at; [`edit_ai_policy`] says when that refuses the
+/// edit. Without the lock that keeps other processes out, nothing is written. Blocking: run it
+/// on the background executor.
 pub fn edit_stamped(
     paths: &AppPaths,
     dir: &Path,
-    f: impl FnOnce(&mut WorkspacePolicy),
+    seen: &WorkspacePolicy,
+    edit: PolicyEdit,
 ) -> Stamped<Result<WorkspacePolicy, AiEditError>> {
     let mut count = EDIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    edit_in_turn(&mut count, paths, dir, seen, edit)
+}
+
+// `count` is what `EDIT_LOCK` holds, which shows that the caller has it.
+fn edit_in_turn(
+    count: &mut u64,
+    paths: &AppPaths,
+    dir: &Path,
+    seen: &WorkspacePolicy,
+    edit: PolicyEdit,
+) -> Stamped<Result<WorkspacePolicy, AiEditError>> {
     *count += 1;
-    let result = (|| {
-        let mut policy = AiTuningPolicy::read(&paths.ai_policy).map_err(AiEditError::Read)?;
-        let mut entry = policy.workspace(dir);
-        f(&mut entry);
-        policy.set_workspace(dir, entry);
-        policy.save(&paths.ai_policy).map_err(AiEditError::Save)?;
-        Ok(policy.workspace(dir))
-    })();
+    let policy = &paths.ai_policy;
+    let result = keep_others_out(&LOCKER, policy)
+        .and_then(|_held| edit_ai_policy(policy, dir, seen, edit).map_err(AiEditError::Edit));
     Stamped {
         stamp: *count,
         result,
     }
+}
+
+// Unlike other state files this one is never written without the lock: that could erase a limit
+// another window has just tightened.
+fn keep_others_out(locker: &Locker, policy: &Path) -> Result<WriteHeld, AiEditError> {
+    let unavailable = |why: String| AiEditError::LockUnavailable {
+        path: policy.to_path_buf(),
+        why,
+    };
+    match locker.lock_within(&lock_path(policy), LOCK_WAIT, LOCK_WAIT) {
+        Locked::Held(file) => Ok(WriteHeld(file)),
+        Locked::Busy => Err(AiEditError::Busy),
+        Locked::Unavailable(e) => Err(unavailable(e.to_string())),
+        Locked::NoAnswer => Err(unavailable("the disk did not answer".to_owned())),
+    }
+}
+
+/// One page's edits in the order they were made. Each background job runs whichever is first,
+/// so jobs that start out of order still write in click order.
+#[derive(Debug, Default)]
+pub struct EditQueue(Mutex<VecDeque<QueuedEdit>>);
+
+/// An edit that waits for its turn.
+#[derive(Debug, Clone)]
+pub struct QueuedEdit {
+    /// What the page knows this edit by.
+    pub id: u64,
+    /// The entry the user was looking at.
+    pub seen: WorkspacePolicy,
+    /// The change to make.
+    pub edit: PolicyEdit,
+}
+
+impl EditQueue {
+    /// Adds `edit` behind the others.
+    pub fn push(&self, edit: QueuedEdit) {
+        let mut queued = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queued.push_back(edit);
+    }
+
+    /// Runs the first edit as [`edit_stamped`] does and gives it back with its result; `None`
+    /// when none waits.
+    pub fn run_next(
+        &self,
+        paths: &AppPaths,
+        dir: &Path,
+    ) -> Option<(QueuedEdit, Stamped<Result<WorkspacePolicy, AiEditError>>)> {
+        // Taken before the edit is, so no later one can overtake it.
+        let mut count = EDIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = (self.0.lock().unwrap_or_else(PoisonError::into_inner)).pop_front()?;
+        let done = edit_in_turn(&mut count, paths, dir, &next.seen, next.edit);
+        Some((next, done))
+    }
+}
+
+// Every page's queue with the paths and the folder it edits. A closed page's queue lives on in
+// the background jobs that still have to run it.
+#[derive(Default)]
+struct Queues(Vec<(Weak<EditQueue>, AppPaths, PathBuf)>);
+impl Global for Queues {}
+
+/// Has a quit finish the edits of `queue`, a page's over `context`, that are still on their way.
+pub(crate) fn finish_at_quit(queue: &Arc<EditQueue>, context: &AiPageContext, cx: &mut App) {
+    let Some(dir) = context.dir() else {
+        return;
+    };
+    let queues = &mut cx.default_global::<Queues>().0;
+    queues.retain(|(queue, ..)| queue.strong_count() > 0);
+    queues.push((
+        Arc::downgrade(queue),
+        context.paths().clone(),
+        dir.to_path_buf(),
+    ));
+}
+
+/// What a quit still owes the AI policy: each page's edits, in order and under the same lock and
+/// rules as ever. One already running is waited for, since it holds the turn.
+pub(crate) fn quit_jobs(cx: &App) -> Vec<Job> {
+    let Some(queues) = cx.try_global::<Queues>() else {
+        return Vec::new();
+    };
+    let live = (queues.0.iter())
+        .filter_map(|(queue, paths, dir)| Some((queue.upgrade()?, paths.clone(), dir.clone())));
+    live.map(|(queue, paths, dir)| -> Job {
+        Box::new(move || {
+            while let Some((_, done)) = queue.run_next(&paths, &dir) {
+                if let Err(e) = done.result {
+                    report(&e.to_string());
+                }
+            }
+        })
+    })
+    .collect()
 }
 
 /// Reads `dir`'s entry strictly, stamped in the same order as edits. Blocking.
@@ -149,17 +291,6 @@ pub fn read_stamped(
         stamp: *count,
         result: AiTuningPolicy::read(&paths.ai_policy).map(|p| p.workspace(dir)),
     }
-}
-
-/// Reads the policy strictly, applies `f` to `dir`'s entry, saves, and returns the saved entry.
-/// One process-wide lock serializes every call. Blocking: run it on the background executor.
-/// `f` runs under the edit lock: it must not call `edit` or `read_stamped`.
-pub fn edit(
-    paths: &AppPaths,
-    dir: &Path,
-    f: impl FnOnce(&mut WorkspacePolicy),
-) -> Result<WorkspacePolicy, AiEditError> {
-    edit_stamped(paths, dir, f).result
 }
 
 /// The most characters of an error the page shows.
@@ -320,4 +451,22 @@ pub fn log_time_in(at_ms: u64, tz: &jiff::tz::TimeZone) -> String {
                     .to_string()
             },
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_does_not_answer_about_the_lock_refuses_the_edit() {
+        let silent = Locker::with_try(|_| {
+            std::thread::sleep(LOCK_WAIT * 2);
+            Ok(None)
+        });
+        let got = keep_others_out(&silent, Path::new("/s/ai_policy.json"));
+        let e = got.err().expect("no lock, no edit");
+        assert!(matches!(e, AiEditError::LockUnavailable { .. }), "{e:?}");
+        let says = e.to_string();
+        assert!(says.contains("/s/ai_policy.json by hand"), "{says}");
+    }
 }

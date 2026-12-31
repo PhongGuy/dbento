@@ -92,6 +92,7 @@ pub mod scroll;
 pub mod session_share;
 pub mod settings;
 pub mod settings_dialog;
+mod settings_file;
 pub mod settings_index;
 pub mod settings_store;
 pub mod shell;

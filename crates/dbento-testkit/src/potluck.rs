@@ -3,7 +3,7 @@
 //! tests and pilot scenarios can share it without a runtime.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -247,6 +247,73 @@ pub fn write(root: &Path, rel: &str, text: &str) {
     fs::write(path, text).expect("write the file");
 }
 
+/// A global git config under which no call leaves work behind in the background. It has to be a
+/// file: git hides `-c` and `GIT_CONFIG_COUNT` from the server's side of a `file://` push.
+pub const GIT_CONFIG: &str = include_str!("../gitconfig");
+
+/// Keeps git off the user's config, with [`GIT_CONFIG`] as its only one.
+pub const GIT_ENV: [(&str, &str); 2] = [
+    (
+        "GIT_CONFIG_GLOBAL",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/gitconfig"),
+    ),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
+/// Commits, pushes, fetches and merges between new repositories in `root`, an empty folder, with
+/// `env` for every call. Returns the commands git started for that, on both sides of the push.
+pub fn started_by_git<K, V>(root: &Path, env: &[(K, V)]) -> Vec<String>
+where
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let trace = root.join("trace");
+    let git = |at: &str, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(root.join(at))
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("GIT_TRACE2_EVENT", &trace)
+            .stdin(Stdio::null());
+        for who in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{who}_NAME"), "t");
+            cmd.env(format!("GIT_{who}_EMAIL"), "t@t.invalid");
+        }
+        let out = cmd.output().expect("git runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?} failed: {err}");
+    };
+    let url = format!("file://{}", root.join("bare").display());
+    git(".", &["init", "-q", "--bare", "-b", "main", "bare"]);
+    for clone in ["one", "two"] {
+        git(".", &["init", "-q", "-b", "main", clone]);
+        git(clone, &["remote", "add", "origin", &url]);
+    }
+    git("one", &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git("one", &["push", "-q", "origin", "main"]);
+    git("two", &["fetch", "-q", "origin"]);
+    git("two", &["merge", "-q", "--ff-only", "origin/main"]);
+
+    let text = fs::read_to_string(&trace).expect("the trace");
+    let events = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("an event"));
+    let started: Vec<String> = events
+        .filter(|event| event["event"] == "child_start")
+        .map(|event| {
+            let argv = event["argv"].as_array().expect("argv");
+            let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+            words.join(" ")
+        })
+        .collect();
+    // The server's side is in the trace only if its processes were traced as well.
+    assert!(
+        started.iter().any(|c| c.contains("unpack-objects")),
+        "{started:?}"
+    );
+    started
+}
+
 /// A bare repository at `<scratch>/git/acme/shared.git`, the Potluck path shape, with every git
 /// call isolated from the user's config and home.
 pub struct Origin {
@@ -291,14 +358,11 @@ impl Origin {
         &self.url
     }
 
-    /// The variables that keep git off the user's config: a scratch HOME, no global or system
-    /// config.
+    /// The variables that keep git off the user's config: a scratch HOME and [`GIT_ENV`].
     pub fn git_env(&self) -> Vec<(&'static str, OsString)> {
-        vec![
-            ("HOME", self.root().join("home").into()),
-            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
-            ("GIT_CONFIG_NOSYSTEM", "1".into()),
-        ]
+        let mut env = vec![("HOME", self.root().join("home").into())];
+        env.extend(GIT_ENV.map(|(name, value)| (name, value.into())));
+        env
     }
 
     /// Runs git in `cwd` as `t <t@t.invalid>`, asserts success, returns stdout.

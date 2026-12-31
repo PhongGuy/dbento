@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Pilot, bounds, find_node, launch_args};
+use common::{Pilot, find_node, launch_args, name, open_row, seek};
 use serde_json::{Value, json};
 
 async fn until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -17,49 +17,6 @@ async fn until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> Valu
         }
         assert!(Instant::now() < deadline, "{what} never happened: {tree}");
         pilot.ok("wait", json!({ "ms": 50 })).await;
-    }
-}
-fn name<'a>(tree: &'a Value, id: &str) -> Option<&'a str> {
-    find_node(tree, id).and_then(|n| n["name"].as_str())
-}
-/// The visible index of the explorer row whose aria label is `aria`.
-fn row_named(tree: &Value, aria: &str) -> Option<usize> {
-    (0..500).find(|i| name(tree, &format!("tree-row-{i}")) == Some(aria))
-}
-/// Scrolls the explorer until the row labelled `aria` lies wholly inside the list, since a
-/// shared gate server can hold more databases than the virtualized tree draws at once and a
-/// click aims at the row's centre, which a clipped edge row may not show.
-async fn seek(pilot: &Pilot, aria: &str) -> (Value, usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let tree = pilot.ok("tree", json!({})).await;
-        assert!(Instant::now() < deadline, "row {aria} never showed: {tree}");
-        if find_node(&tree, "schema-tree").is_none() {
-            pilot.ok("wait", json!({ "ms": 50 })).await;
-            continue;
-        }
-        let list = bounds(&tree, "schema-tree");
-        // Down two notches while the row is undrawn, then one notch toward a clipped row.
-        let notches = match row_named(&tree, aria) {
-            None => 2,
-            Some(ix) => {
-                let row = bounds(&tree, &format!("tree-row-{ix}"));
-                if row.y < list.y - 0.5 {
-                    -1
-                } else if row.y + row.h > list.y + list.h + 0.5 {
-                    1
-                } else {
-                    return (tree, ix);
-                }
-            }
-        };
-        let at = json!({ "x": list.x + list.w / 2.0, "y": list.y + list.h / 2.0 });
-        pilot
-            .ok(
-                "scroll",
-                json!({ "target": at, "notches": notches, "notch_ms": 1, "settle_ms": 50 }),
-            )
-            .await;
     }
 }
 async fn click(pilot: &Pilot, id: &str, extra: Value) {
@@ -144,10 +101,7 @@ async fn mysql_refuses_a_read_only_write_then_browses_and_opens_a_table() {
     click(&pilot, "connection-toggle-my", json!({})).await;
     let schema = format!("my.{}", db.database());
     let table = format!("{schema}.t");
-    let (tree, ix) = seek(&pilot, &schema).await;
-    if row_named(&tree, &table).is_none() {
-        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
-    }
+    open_row(&pilot, &schema).await;
     let (_, ix) = seek(&pilot, &table).await;
     click(
         &pilot,
@@ -192,10 +146,7 @@ async fn mysql_edits_a_row_commits_and_follows_a_foreign_key() {
     click(&pilot, "connection-toggle-my", json!({})).await;
     let schema = format!("my.{}", db.database());
     let table = format!("{schema}.child");
-    let (tree, ix) = seek(&pilot, &schema).await;
-    if row_named(&tree, &table).is_none() {
-        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
-    }
+    open_row(&pilot, &schema).await;
     let (_, ix) = seek(&pilot, &table).await;
     click(
         &pilot,
@@ -339,14 +290,8 @@ async fn mysql_hide_from_ai_asks_for_the_login_and_shows_the_grants() {
     click(&pilot, "connection-toggle-my", json!({})).await;
     let schema = format!("my.{}", db.database());
     let (table, column) = (format!("{schema}.t"), format!("{schema}.t.email"));
-    let (tree, ix) = seek(&pilot, &schema).await;
-    if row_named(&tree, &table).is_none() {
-        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
-    }
-    let (tree, ix) = seek(&pilot, &table).await;
-    if row_named(&tree, &column).is_none() {
-        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
-    }
+    open_row(&pilot, &schema).await;
+    open_row(&pilot, &table).await;
     let (_, ix) = seek(&pilot, &column).await;
     click(
         &pilot,

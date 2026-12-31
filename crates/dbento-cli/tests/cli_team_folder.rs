@@ -363,8 +363,7 @@ impl Env {
         cmd.env("DBENTO_STATE_DIR", &self.state)
             .env("DBENTO_TEST_TOKEN_STORE", "memory")
             .env("DBENTO_TEST_TEAM_TOKEN", &self.tok)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(GIT_ENV)
             .args(["team", "--workspace", self.ws.to_str().unwrap(), "sync"])
             .args(flags)
             .timeout(Duration::from_secs(60));
@@ -645,8 +644,7 @@ async fn watch_prints_the_question_and_stops() {
 
 fn origin_has(bare: &Path, rel: &str, text: &str) -> bool {
     Command::new("git")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(GIT_ENV)
         .arg("--git-dir")
         .arg(bare)
         .args(["show", &format!("main:{rel}")])
@@ -665,8 +663,7 @@ async fn watch_pushes_a_saved_file_and_exits_0_on_ctrl_c() {
             .env("DBENTO_STATE_DIR", &state)
             .env("DBENTO_TEST_TOKEN_STORE", "memory")
             .env("DBENTO_TEST_TEAM_TOKEN", &tok)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(GIT_ENV)
             .env_remove("DBENTO_TEST_ASSUME_TTY")
             .args([
                 "team",
@@ -775,8 +772,7 @@ impl Answered {
             .env("DBENTO_TEST_TOKEN_STORE", "memory")
             .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
             .env("DBENTO_TEST_ASSUME_TTY", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(GIT_ENV)
             .args(["team", "--workspace", e.ws.to_str().unwrap(), "sync"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

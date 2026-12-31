@@ -1,0 +1,9 @@
+# The global config of git in tests. After a push, commit, fetch or merge git cleans up in the
+# background, on the server's side too, while a test may be reading that repository.
+[maintenance]
+	auto = false
+[receive]
+	autogc = false
+# For a git from before `maintenance`.
+[gc]
+	auto = 0

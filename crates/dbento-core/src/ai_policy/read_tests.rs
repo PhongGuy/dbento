@@ -76,7 +76,7 @@ fn every_unusable_file_is_an_error_naming_the_path() {
 }
 
 #[test]
-fn saving_after_a_strict_read_keeps_other_workspaces_and_the_raw_export() {
+fn an_edit_keeps_other_workspaces_and_the_raw_export() {
     let dir = tempfile::tempdir().unwrap();
     let export = json!({"enabled": true, "max_rows": 5, "future_key": "kept"});
     let text = json!({"v": 1, "workspaces": {
@@ -84,11 +84,10 @@ fn saving_after_a_strict_read_keeps_other_workspaces_and_the_raw_export() {
         OTHER: {"enabled": true, "limits": {"cell_cut": {"locked": true}}}}})
     .to_string();
     let p = put(dir.path(), "ai_policy.json", &text);
-    let mut policy = AiTuningPolicy::read(&p).expect("reads");
-    let mut w = policy.workspace(Path::new(WS));
-    w.set_enabled(true);
-    policy.set_workspace(Path::new(WS), w);
-    policy.save(&p).expect("saves");
+    let seen = AiTuningPolicy::read(&p)
+        .expect("reads")
+        .workspace(Path::new(WS));
+    edit_ai_policy(&p, Path::new(WS), &seen, PolicyEdit::Enabled(true)).expect("saves");
     let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     assert_eq!(raw["workspaces"][WS]["enabled"], true);
     assert_eq!(
