@@ -7,9 +7,9 @@ use std::io;
 use std::path::Path;
 
 use super::ahead::{add_known, not_ahead, without_older};
-use super::deletes::before_save;
+use super::deletes::{Looked, before_save};
 use super::land::undo_landing;
-use super::private::{Answer, Notebook, files_of, hidden_since, look, read};
+use super::private::{Answer, Notebook, Stuck, Those, files_of, hidden_since, look, read};
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
@@ -52,10 +52,11 @@ pub(super) const ALWAYS_LOCAL: [&str; 14] = [
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
 /// Refuses without a commit: with `Unconfirmed` when many of the team's files are missing or empty,
-/// or its `.gitignore` is, unless the options carry the yes to just that, with `FlaggedRules` when
-/// git was told not to look at a `.gitignore` that is, with `Unsaved` when
-/// `.gitignore` goes meanwhile, with `WrongBranch` when the folder is not cleanly on
-/// the bound branch, with `UnusableFolder` when a folder of files git holds is not a readable
+/// or its `.gitignore` is, or one moved with its connection to where a rule keeps it here, unless the
+/// options carry the yes to just that, with `FlaggedRules` when git was told not to look at a
+/// `.gitignore` that is, with `Unsaved` when `.gitignore` goes or a rule comes to hide a moved file
+/// meanwhile, with `WrongBranch` when the folder is not cleanly on the bound branch, with
+/// `UnusableFolder` when a folder of files git holds is not a readable
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
 /// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
@@ -88,9 +89,9 @@ pub fn commit_pending(
     let mut ruled: Vec<&[u8]> = rules.chain([GITIGNORE.as_bytes()]).collect();
     ruled.retain(|path| has_rules(dir, path));
     look(dir, opts)?;
-    let agreed = match &head {
+    let Looked { agreed, stuck } = match &head {
         Some(head) => before_save(binding, head, &held, opts)?,
-        None => None,
+        None => Looked::default(),
     };
     // From here on no private file may move, or it would pass for a new one.
     let mut book = Notebook::open(dir, opts)?;
@@ -123,7 +124,17 @@ pub fn commit_pending(
         let mut free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
         book.save()?;
         if let Some(head) = &head {
-            exact = book.arrived(dir, head, &new, opts)?;
+            let arrived = book.arrived(dir, head, &new, Those::All, opts)?;
+            // The copy may be gone by the next round, which has to know of the rule.
+            book.save()?;
+            exact = arrived.follow;
+            // The team would lose one that a rule came to hide since the look, and nobody was asked.
+            if let Some(known) = stuck {
+                // By the old name alone, as the copy may have gone since.
+                let is_known = |late: &Stuck| known.iter().any(|known| known.from == late.from);
+                let late = arrived.stuck.into_iter().filter(|late| !is_known(late));
+                unasked.extend(late.map(|stuck| stuck.from));
+            }
         }
         let shared = book.shared(dir, &new, opts)?;
         yes.extend(shared.new.iter().chain(&shared.by_name).cloned());
@@ -133,8 +144,9 @@ pub fn commit_pending(
         stay.retain(|path| !new.contains(path));
         if let Some(agreed) = &agreed {
             let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
-            unasked = agreed.rules.hid(dir, &all, opts)?;
-            unasked.retain(|path| !yes.contains(path));
+            let mut hid = agreed.rules.hid(dir, &all, opts)?;
+            hid.retain(|path| !yes.contains(path));
+            unasked.extend(hid);
         }
     }
     if !unasked.is_empty() {
@@ -308,6 +320,9 @@ pub(super) struct OnDisk {
     /// The new files that only the lost rules kept here, but for those the user keeps here: a yes
     /// would send them, and the tree is without them.
     pub(super) freed: Vec<Vec<u8>>,
+    /// The team's files that moved to where a rule keeps them here, gone from there by now or not. The
+    /// tree lacks them.
+    pub(super) stuck: Vec<Stuck>,
 }
 
 /// What a save would commit on `head`, told by way of a copy of the index. With the `rules` the
@@ -349,10 +364,10 @@ pub(super) fn on_disk_now(
     }
     let usable = usable(dir);
     let mut new = new_files(dir, &usable, aside)?;
-    // The team's files that moved to where a rule hides them are none that are missing.
+    // The team's files that go along to where a rule hides them are none that are missing.
     let note = read(dir, opts)?;
-    let arrived = note.arrived(dir, head, &new, aside)?;
-    add_exactly(dir, &arrived, aside)?;
+    let arrived = note.arrived(dir, head, &new, Those::All, aside)?;
+    add_exactly(dir, &arrived.follow, aside)?;
     let mut freed = Vec::new();
     if let Some(rules) = rules {
         let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
@@ -374,6 +389,7 @@ pub(super) fn on_disk_now(
     Ok(OnDisk {
         tree: String::from_utf8_lossy(&tree).trim().to_owned(),
         freed,
+        stuck: arrived.stuck,
     })
 }
 
