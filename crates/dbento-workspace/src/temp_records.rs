@@ -277,7 +277,8 @@ fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> 
     }
 }
 
-/// Removes the leftover at `temp`; false when a rule keeps it or it is out of reach.
+/// Removes the leftover at `temp`; false when a rule keeps it or it is out of reach. An error is
+/// one the user is told.
 fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> io::Result<bool> {
     let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
         return Ok(false);
@@ -291,22 +292,31 @@ fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> io::Result<bool>
         return Ok(false);
     }
     let removed = fs::symlink_metadata(temp).and_then(|meta| {
-        if !meta.is_file() || (system.owner)(temp, &meta) != owner {
+        if !meta.is_file() {
             return Ok(false);
+        }
+        if (system.owner)(temp, &meta) != owner {
+            let why = "the file belongs to another user";
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
         }
         (system.remove)(temp).map(|()| true)
     });
     match removed {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(e) if is_out_of_reach(&e) => Ok(false),
         removed => removed,
     }
+}
+
+/// Whether `e` means that the file is gone or only in use, which is nothing to tell the user.
+fn is_out_of_reach(e: &io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION: another program has the file open.
+    let shared = cfg!(windows) && e.raw_os_error() == Some(32);
+    let kinds = [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::NotADirectory,
+        io::ErrorKind::ResourceBusy,
+    ];
+    shared || kinds.contains(&e.kind())
 }
 
 /// Whether `name` is, as a whole, one a landing gives its temporary file.

@@ -280,15 +280,40 @@ fn a_folder_with_our_name_is_kept() {
 }
 
 #[test]
-fn a_file_of_another_user_is_kept() {
+fn a_file_of_another_user_is_kept_and_told() {
     let place = place();
     let (temp, record) = place.leftover();
     let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
-    did_nothing(&place.records.sweep_with(&System {
+    let swept = place.records.sweep_with(&System {
         owner: &owner,
         ..System::real()
-    }));
+    });
+    assert_eq!(swept.removed, 0);
+    let [kept] = &swept.kept[..] else {
+        panic!("{swept:?}");
+    };
+    assert_eq!(kept.path, temp);
+    assert_eq!(kept.source.to_string(), "the file belongs to another user");
     assert!(temp.exists() && record.exists(), "removed another user's");
+}
+
+#[test]
+fn a_leftover_another_program_has_open_is_kept_without_a_word() {
+    let place = place();
+    let (temp, record) = place.leftover();
+    let mut errors = vec![io::Error::from(io::ErrorKind::ResourceBusy)];
+    if cfg!(windows) {
+        errors.push(io::Error::from_raw_os_error(32));
+    }
+    for error in errors {
+        let error = Cell::new(Some(error));
+        let remove = |_: &Path| Err(error.take().unwrap());
+        did_nothing(&place.records.sweep_with(&System {
+            remove: &remove,
+            ..System::real()
+        }));
+        assert!(temp.exists() && record.exists(), "the next sweep has none");
+    }
 }
 
 #[test]
