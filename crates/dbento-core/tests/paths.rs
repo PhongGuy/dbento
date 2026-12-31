@@ -74,3 +74,13 @@ fn the_env_secret_record_sits_beside_the_known_hosts() {
         assert_eq!(p.env_secret_targets.parent(), p.ssh_known_hosts.parent());
     }
 }
+
+#[test]
+fn the_temporary_file_records_sit_beside_the_history() {
+    let p = StatePaths::in_dir(Path::new("/x"));
+    assert_eq!(p.temp_records, Path::new("/x/temp-files"));
+    if let Some(p) = StatePaths::platform() {
+        assert!(p.temp_records.ends_with("dbento/temp-files"));
+        assert_eq!(p.temp_records.parent(), p.history.parent());
+    }
+}
