@@ -10,7 +10,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 /// How the name of every temporary file starts. The export folder's sweep and quota know it too.
 pub(crate) const PREFIX: &str = ".dbento-export-";
@@ -106,7 +106,7 @@ impl TempRecords {
         builder: &tempfile::Builder<'_, '_>,
         folder: &Path,
         open: impl Fn(&Path) -> io::Result<File>,
-    ) -> io::Result<(NamedTempFile, Option<Record>)> {
+    ) -> io::Result<Temp> {
         let mut record = None;
         let tmp = builder.make_in(folder, |path| {
             let noted = self.record(path, &File::try_lock);
@@ -124,7 +124,7 @@ impl TempRecords {
                 }
             }
         })?;
-        Ok((tmp, record))
+        Ok(Temp::new(tmp, record))
     }
 
     /// A locked record on the disk for `temp`, a path where nothing is yet.
@@ -182,6 +182,57 @@ impl TempRecords {
             }
         }
         None
+    }
+}
+
+/// A landing's temporary file and its record. Dropped, it removes the file.
+#[derive(Debug)]
+pub(crate) struct Temp {
+    file: File,
+    /// None once the file has moved.
+    path: Option<TempPath>,
+    record: Option<Record>,
+}
+
+impl Temp {
+    pub(crate) fn new(tmp: NamedTempFile, record: Option<Record>) -> Self {
+        let (file, path) = tmp.into_parts();
+        Self {
+            file,
+            path: Some(path),
+            record,
+        }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or(Path::new(""))
+    }
+
+    /// Renames the file to `to`, over a file there only if `replace` says so. On an error the
+    /// file is removed.
+    pub(crate) fn persist(mut self, to: &Path, replace: bool) -> io::Result<()> {
+        let Some(path) = self.path.take() else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let moved = if replace {
+            path.persist(to)
+        } else {
+            path.persist_noclobber(to)
+        };
+        moved.map_err(|e| {
+            self.path = Some(e.path);
+            e.error
+        })
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        drop(self.path.take());
     }
 }
 

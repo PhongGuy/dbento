@@ -117,11 +117,11 @@ fn a_leftover_and_its_record_are_removed_and_nothing_else() {
 #[test]
 fn what_a_cut_off_run_wrote_is_what_a_sweep_reads() {
     let place = place();
-    let (tmp, record) = place
+    let tmp = place
         .records
         .make_in(&builder(), &place.user, open_new)
         .unwrap();
-    let record = record.unwrap();
+    let record = tmp.record.as_ref().unwrap();
     // As when the process ends: no destructor runs and the system lets go of the lock.
     record.file.unlock().unwrap();
     assert_eq!(place.records.sweep().removed, 1);
@@ -159,13 +159,16 @@ fn the_record_is_locked_until_the_leftover_is_gone() {
 #[test]
 fn a_file_in_use_is_kept() {
     let place = place();
-    let (tmp, record) = place
+    let tmp = place
         .records
         .make_in(&builder(), &place.user, open_new)
         .unwrap();
     did_nothing(&place.records.sweep());
     assert!(tmp.path().exists(), "removed a live file");
-    assert!(record.unwrap().path.exists(), "removed a live record");
+    assert!(
+        tmp.record.as_ref().unwrap().path.exists(),
+        "removed a live record"
+    );
 }
 
 #[test]
@@ -509,8 +512,8 @@ mod unix {
         let folder = place.user.join("a\nb\n");
         fs::create_dir(&folder).unwrap();
         let made = place.records.make_in(&builder(), &folder, open_new);
-        let (tmp, record) = made.unwrap();
-        record.unwrap().file.unlock().unwrap();
+        let tmp = made.unwrap();
+        tmp.record.as_ref().unwrap().file.unlock().unwrap();
         assert_eq!(place.records.sweep().removed, 1);
         assert!(!tmp.path().exists(), "the leftover stays");
     }
@@ -524,8 +527,8 @@ mod unix {
         let folder = place.user.join(std::ffi::OsStr::from_bytes(b"\xff"));
         fs::create_dir(&folder).unwrap();
         let made = place.records.make_in(&builder(), &folder, open_new);
-        let (tmp, record) = made.unwrap();
-        record.unwrap().file.unlock().unwrap();
+        let tmp = made.unwrap();
+        tmp.record.as_ref().unwrap().file.unlock().unwrap();
         assert_eq!(place.records.sweep().removed, 1);
         assert!(!tmp.path().exists(), "the leftover stays");
     }
@@ -539,8 +542,11 @@ fn a_folder_whose_name_is_not_unicode_is_not_recorded() {
     let folder = place.user.join(std::ffi::OsString::from_wide(&[0xd800]));
     fs::create_dir(&folder).unwrap();
     let made = place.records.make_in(&builder(), &folder, open_new);
-    let (_tmp, record) = made.unwrap();
-    assert!(record.is_none(), "recorded a path that cannot be read back");
+    let tmp = made.unwrap();
+    assert!(
+        tmp.record.is_none(),
+        "recorded a path that cannot be read back"
+    );
 }
 
 // Writing a record.
@@ -566,9 +572,9 @@ fn the_record_is_whole_and_locked_before_the_file_is_made() {
         open_new(path)
     };
     let made = place.records.make_in(&builder(), &place.user, open);
-    let (tmp, record) = made.unwrap();
+    let tmp = made.unwrap();
     assert_eq!(seen.get(), 1);
-    assert!(tmp.path().exists() && record.is_some(), "not made");
+    assert!(tmp.path().exists() && tmp.record.is_some(), "not made");
 }
 
 #[test]
@@ -583,8 +589,8 @@ fn a_name_that_is_taken_loses_its_record_and_another_is_tried() {
         open_new(path)
     };
     let made = place.records.make_in(&builder(), &place.user, open);
-    let (tmp, record) = made.unwrap();
-    let record = record.unwrap();
+    let tmp = made.unwrap();
+    let record = tmp.record.as_ref().unwrap();
     let stranger = stranger.into_inner().unwrap();
     assert_ne!(tmp.path(), stranger);
     assert_eq!(names(&place.state).len(), 1, "the first record stays");
@@ -623,8 +629,8 @@ fn a_file_is_made_without_a_record_when_none_can_be_written() {
     fs::write(&blocked, "").unwrap();
     let records = TempRecords::new(&blocked);
     let made = records.make_in(&builder(), &place.user, open_new);
-    let (tmp, record) = made.unwrap();
-    assert!(record.is_none(), "recorded in a file");
+    let tmp = made.unwrap();
+    assert!(tmp.record.is_none(), "recorded in a file");
     assert!(tmp.path().exists(), "the file is not made");
 }
 

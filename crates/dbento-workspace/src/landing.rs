@@ -6,10 +6,8 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
-
 use crate::file_look;
-use crate::temp_records::{PREFIX, RANDOM, Record, TempRecords};
+use crate::temp_records::{PREFIX, RANDOM, Temp, TempRecords};
 
 /// Which existing files a [`Landing`] may replace. A database file never is, whatever this says.
 #[non_exhaustive]
@@ -179,9 +177,7 @@ pub struct Landing {
     #[cfg_attr(not(unix), allow(dead_code))]
     private: bool,
     folder: PathBuf,
-    tmp: NamedTempFile,
-    /// Below `tmp`, so it is dropped after the temporary file is gone.
-    _record: Option<Record>,
+    tmp: Temp,
 }
 
 impl Landing {
@@ -236,7 +232,7 @@ impl Landing {
         // Whoever opens the file while it is still open to all could read every later byte, so
         // one that takes over an old file's mode starts closed.
         let closed = private || target.old.is_some();
-        let (tmp, record) = temp_in(&folder, closed, records).map_err(|e| {
+        let tmp = temp_in(&folder, closed, records).map_err(|e| {
             let folder = folder.clone();
             if e.kind() == io::ErrorKind::NotFound {
                 return LandError::NoFolder { folder };
@@ -251,14 +247,13 @@ impl Landing {
             private,
             folder,
             tmp,
-            _record: record,
         };
         Ok((landing, target))
     }
 
     /// The temporary file, to write to.
     pub fn file(&self) -> &File {
-        self.tmp.as_file()
+        self.tmp.file()
     }
 
     /// The folder of the real target, for scratch files.
@@ -281,7 +276,7 @@ impl Landing {
             source,
         };
         // A sync can take long, so it comes before the check.
-        self.tmp.as_file().sync_all().map_err(io)?;
+        self.tmp.file().sync_all().map_err(io)?;
         let target = check(&self.given, self.over, self.follow)?;
         self.keep_attributes(&target)?;
         let moved = match fs::rename(&target.path, aside) {
@@ -306,19 +301,16 @@ impl Landing {
             source,
         };
         // A sync can take long, so it comes before the check, not between it and the rename.
-        self.tmp.as_file().sync_all().map_err(io)?;
+        self.tmp.file().sync_all().map_err(io)?;
         let target = check(dest, self.over, self.follow)?;
         self.keep_attributes(&target)?;
-        let landed = match self.over {
-            Over::Nothing => self.tmp.persist_noclobber(&target.path),
-            Over::Writable | Over::Anything => self.tmp.persist(&target.path),
-        };
-        landed.map(drop).map_err(|e| {
-            if self.over == Over::Nothing && e.error.kind() == io::ErrorKind::AlreadyExists {
+        let new = self.over == Over::Nothing;
+        self.tmp.persist(&target.path, !new).map_err(|e| {
+            if new && e.kind() == io::ErrorKind::AlreadyExists {
                 let path = dest.to_owned();
                 LandError::Exists { path }
             } else {
-                io(e.error)
+                io(e)
             }
         })
     }
@@ -330,7 +322,7 @@ impl Landing {
         let Some(old) = target.old.as_ref().filter(|_| !self.private) else {
             return Ok(());
         };
-        let file = self.tmp.as_file();
+        let file = self.tmp.file();
         let keep = || {
             let new = file.metadata()?;
             let same = (new.uid(), new.gid()) == (old.uid(), old.gid());
@@ -580,12 +572,8 @@ fn folder_of(path: &Path) -> &Path {
 }
 
 /// A temporary file in `folder`, open to others as far as the umask lets a new file be, or only
-/// to its owner when `closed`, and its record when there is one.
-fn temp_in(
-    folder: &Path,
-    closed: bool,
-    records: Option<&TempRecords>,
-) -> io::Result<(NamedTempFile, Option<Record>)> {
+/// to its owner when `closed`, recorded if `records` is given.
+fn temp_in(folder: &Path, closed: bool, records: Option<&TempRecords>) -> io::Result<Temp> {
     let mode = if closed { 0o600 } else { 0o666 };
     let mut builder = tempfile::Builder::new();
     builder.prefix(PREFIX).rand_bytes(RANDOM);
@@ -597,7 +585,7 @@ fn temp_in(
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(mode));
     }
-    Ok((builder.tempfile_in(folder)?, None))
+    Ok(Temp::new(builder.tempfile_in(folder)?, None))
 }
 
 /// Makes the file at `path` just as `tempfile` does.
