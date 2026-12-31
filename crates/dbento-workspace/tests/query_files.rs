@@ -496,3 +496,127 @@ fn a_query_folder_that_takes_no_file_is_named_without_suggesting_another() {
         "cannot access queries/lite: permission denied; make the folder writable first"
     );
 }
+
+/// Sets `mode` on a folder and gives the old one back when dropped, so the temporary folder can
+/// be deleted.
+#[cfg(unix)]
+struct Locked(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Locked {
+    fn new(folder: std::path::PathBuf, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        Self(folder)
+    }
+
+    /// Whether the mode does not hold this user back, as for root.
+    fn is_open(&self) -> bool {
+        let open = fs::metadata(self.0.join(".")).is_ok();
+        if open {
+            eprintln!("skipped: folder permissions do not hold this user back");
+        }
+        open
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+fn listed(ws: &Workspace) -> (Vec<String>, Vec<(String, String)>) {
+    let saved = ws.saved_queries().unwrap();
+    let text = |p: &Path| p.to_str().unwrap().to_owned();
+    let queries = saved.queries.iter().map(|q| text(q.path())).collect();
+    let unread = saved.unread.into_iter();
+    let unread = unread.map(|u| (text(&u.path), u.message)).collect();
+    (queries, unread)
+}
+
+#[cfg(unix)]
+fn denied(folder: &str) -> (String, String) {
+    (folder.to_owned(), "Permission denied".to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_folders_are_named_and_the_rest_is_listed() {
+    let (dir, ws) = workspace();
+    for rel in ["a.sql", "z/hid.sql", "lite/in/hid.sql", "lite/q.sql"] {
+        ws.write_query(&Path::new("queries").join(rel), "SELECT 1")
+            .unwrap();
+    }
+    let z = Locked::new(dir.path().join("queries/z"), 0o000);
+    let _inner = Locked::new(dir.path().join("queries/lite/in"), 0o000);
+    if z.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/a.sql", "queries/lite/q.sql"]);
+    assert_eq!(unread, [denied("queries/lite/in"), denied("queries/z")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_only_gives_its_names_is_unread_once() {
+    let (dir, ws) = workspace();
+    for rel in ["names/a.sql", "names/b.sql", "ok.sql"] {
+        ws.write_query(&Path::new("queries").join(rel), "SELECT 1")
+            .unwrap();
+    }
+    let names = Locked::new(dir.path().join("queries/names"), 0o444);
+    if names.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/ok.sql"]);
+    assert_eq!(unread, [denied("queries/names")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queries_folder_that_cannot_be_opened_is_an_error() {
+    let (dir, ws) = workspace();
+    ws.write_query(Path::new("queries/a.sql"), "SELECT 1")
+        .unwrap();
+    let root = Locked::new(dir.path().join("queries"), 0o000);
+    if root.is_open() {
+        return;
+    }
+    let err = ws.saved_queries().unwrap_err();
+    assert!(
+        matches!(err, dbento_workspace::OpenError::Io { .. }),
+        "{err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_unreachable_file_is_left_out_without_a_note() {
+    let (dir, ws) = workspace();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("shut")).unwrap();
+    fs::write(outside.path().join("shut/x.sql"), "SELECT 1").unwrap();
+    ws.write_query(Path::new("queries/a.sql"), "SELECT 1")
+        .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("shut/x.sql"),
+        dir.path().join("queries/link.sql"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("shut"),
+        dir.path().join("queries/folder"),
+    )
+    .unwrap();
+    let shut = Locked::new(outside.path().join("shut"), 0o000);
+    if shut.is_open() {
+        return;
+    }
+    assert_eq!(listed(&ws), (vec!["queries/a.sql".to_owned()], vec![]));
+}
