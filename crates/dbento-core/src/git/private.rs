@@ -22,7 +22,7 @@ use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
 use super::shape::{
-    Spot, folders_of, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
+    Spot, folders_of, held, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
 };
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
@@ -98,14 +98,14 @@ struct Moved {
     is_gone: bool,
 }
 
-/// The question about a file of the team's that left its old name for one where a rule keeps it here.
-/// Unlike [`Moved`] it outlives the copy at the new name, and lets nothing at that name through.
+/// A file of the team's that was seen to have left its old name. Unlike [`Moved`] it outlives the copy
+/// at the new name, for the question about it, and lets nothing at that name through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kept {
     /// Its new name.
     to: Vec<u8>,
-    /// Whether a rule was seen to keep the copy here. Otherwise that went before anyone looked, and the
-    /// rules of the day decide.
+    /// Whether a rule was seen to keep the copy here. Once the copy is gone, the rules of the day decide
+    /// otherwise.
     sure: bool,
 }
 
@@ -197,8 +197,8 @@ pub(super) struct Note {
     /// The team's files that move with their connection, by their new names. Nothing holds them back,
     /// so they are kept apart from what is private and found by the very bytes of the name.
     moved: BTreeMap<Vec<u8>, Moved>,
-    /// The files of the team's that no sync may delete unasked, by their old names: two of them may
-    /// come to have one new name.
+    /// Those that have left their old names, by these: two of them may come to have one new name. With
+    /// such a file back its move is over, and none that is still to come.
     kept: BTreeMap<Vec<u8>, Kept>,
     /// The files under an entry that are saved for the team, by their very names, until its branch has
     /// them. Until then the entries stay, and the user can take the files back.
@@ -286,7 +286,7 @@ impl Note {
             return Ok(Arrived::default());
         }
         let new: BTreeSet<&[u8]> = new.iter().map(Vec::as_slice).collect();
-        let team = files_of(dir, head, opts)?;
+        let team = queries_of(dir, head, opts)?;
         let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
         let held: BTreeSet<&[u8]> = paths(&held).collect();
         // Looked at again, as a copy may have gone during those calls.
@@ -348,23 +348,31 @@ impl Note {
 
     /// Goes by the disk as it is: which common folders there are now, and which files have moved. A
     /// move is still to come with the file where it was, and has come with it at its new name alone.
-    /// It has ended with one at both or at neither: whatever is at the new name then is another file.
-    /// With one at neither the question about it stays open, and ends with the file back.
+    /// It has ended with one at both or at neither, or with one back that had come: whatever is at the
+    /// new name then is another file. With one at neither the question about it stays open, and ends
+    /// with the file back.
     fn on(mut self, dir: &Path) -> Result<Note, SyncError> {
         self.ask_about_common(dir);
-        let mut lost = Vec::new();
+        let mut left = Vec::new();
         for (to, mut moved) in std::mem::take(&mut self.moved) {
             moved.is_gone = spot(dir, &moved.from)? == Spot::Missing;
-            if moved.is_gone != (spot(dir, &to)? == Spot::Missing) {
+            let is_there = spot(dir, &to)? != Spot::Missing;
+            if moved.is_gone {
+                left.push((moved.from.clone(), to.clone(), is_there));
+            }
+            if moved.is_gone == is_there && (is_there || !self.kept.contains_key(&moved.from)) {
                 self.moved.insert(to, moved);
-            } else if moved.is_gone {
-                lost.push((moved.from, to));
             }
         }
-        for (from, to) in lost {
-            // One that is at another new name goes by that.
-            if !self.has_left(&from) {
-                self.kept.insert(from, Kept { to, sure: false });
+        // One that is at a new name goes by that.
+        left.sort_by_key(|(.., is_there)| !is_there);
+        for (from, to, is_there) in left {
+            let kept = self.kept.entry(from).or_insert_with(|| Kept {
+                to: to.clone(),
+                sure: false,
+            });
+            if is_there && spot(dir, &kept.to)? == Spot::Missing {
+                kept.to = to;
             }
         }
         for (from, kept) in std::mem::take(&mut self.kept) {
@@ -1010,6 +1018,16 @@ pub(super) fn files_of(
     Ok(paths(&list).map(<[u8]>::to_vec).collect())
 }
 
+/// Every file below `queries/` in commit `rev`, links included. A repository there is none: Dbento never
+/// deletes one, so its move is nobody's question.
+fn queries_of(dir: &Path, rev: &str, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    let held = held(dir, rev, &["queries/"], opts)?.into_iter();
+    Ok(held
+        .filter(|h| !h.is_repository())
+        .map(|h| h.path)
+        .collect())
+}
+
 /// Every file the team has as last fetched or pushed; none where that is not known.
 fn team_files(binding: &Binding, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
     match rev(&binding.dir, &team_ref(binding), opts)? {
@@ -1183,8 +1201,11 @@ impl Rename {
         if spot(&self.dir, &self.old)? != Spot::Missing {
             return Ok(());
         }
-        let moved = &mut self.book.note.moved;
+        let note = &mut self.book.note;
+        let moved = &mut note.moved;
         moved.retain(|to, moved| !under(to, &self.old) && *to != moved.from);
+        // Now that they have come, one that is back later is not still to come.
+        *note = std::mem::take(note).on(&self.dir)?;
         self.book.save()
     }
 }
@@ -1243,9 +1264,16 @@ pub(crate) fn carry(
     }
     // The old rules say nothing of the new name, so what they alone hid is judged now.
     let free = sendable(dir, opts)?;
+    let head = rev(dir, "HEAD", opts)?;
+    if let Some(head) = &head {
+        // Nor can anyone tell later that a rule in the folder kept a copy here that is gone by now.
+        let stuck = book.note.arrived(dir, head, &free, Those::All, opts)?.stuck;
+        for Stuck { from, to, .. } in stuck.into_iter().filter(|s| s.at != At::Copy) {
+            book.note.kept.insert(from, Kept { to, sure: true });
+        }
+    }
     let mut files = free.clone();
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
-    let head = rev(dir, "HEAD", opts)?;
     if let Some(head) = &head {
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         let judged = book.note.head.as_deref();
@@ -1548,7 +1576,11 @@ impl Notebook {
     ) -> Result<Arrived, SyncError> {
         let arrived = self.note.arrived(dir, head, new, those, opts)?;
         let kept = &mut self.note.kept;
-        kept.retain(|from, _| !arrived.free.contains(from));
+        for from in &arrived.free {
+            if let Some(kept) = kept.get_mut(from) {
+                kept.sure = false;
+            }
+        }
         for (from, to) in arrived.kept.iter().cloned() {
             kept.insert(from, Kept { to, sure: true });
         }
@@ -1698,12 +1730,10 @@ impl Notebook {
         if self.note.moved.is_empty() && self.note.kept.is_empty() {
             return Ok(());
         }
-        let mut there = BTreeSet::new();
-        if let Some(head) = head {
-            let list = ["ls-tree", "-r", "-z", "--name-only", head, "queries/"];
-            let list = local(&list, dir, opts)?;
-            there.extend(paths(&list).map(<[u8]>::to_vec));
-        }
+        let there = match head {
+            Some(head) => queries_of(dir, head, opts)?,
+            None => BTreeSet::new(),
+        };
         self.note
             .moved
             .retain(|_, moved| there.contains(&moved.from));
@@ -1931,6 +1961,42 @@ mod tests {
             assert_eq!(gone.on(dir.path()).unwrap(), Note::default());
             fs::remove_file(dir.path().join("queries/old/a.sql")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_move_that_has_come_is_over_with_the_file_back_and_one_that_has_not_may_still_come() {
+        let (old, new) = (b"queries/old/a.sql", b"queries/new/a.sql");
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["queries/new", "queries/old"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        let at = |name: &str| dir.path().join(format!("queries/{name}/a.sql"));
+        let look = |note: &Note| {
+            let seen = note.clone().on(dir.path()).unwrap();
+            assert_eq!(
+                Note::from_bytes(&seen.to_bytes())
+                    .unwrap()
+                    .on(dir.path())
+                    .unwrap(),
+                seen
+            );
+            seen
+        };
+        let mut all = Note::default();
+        all.put_moved(old.to_vec(), new.to_vec());
+        fs::write(at("old"), "x").unwrap();
+        let to_come = look(&all);
+        assert_eq!(to_come, all);
+        fs::rename(at("old"), at("new")).unwrap();
+        let come = look(&to_come);
+        assert!(come.has_moved(new) && come.has_left(old));
+        fs::rename(at("new"), at("old")).unwrap();
+        assert_eq!(look(&come), Note::default());
+        // With a folder in its place it is not back, and what comes to the new name is another file.
+        fs::remove_file(at("old")).unwrap();
+        fs::create_dir(at("old")).unwrap();
+        let gone = look(&come);
+        assert!(gone.moved.is_empty() && gone.has_left(old));
     }
 
     #[test]

@@ -4,12 +4,12 @@
 use std::fs;
 use std::path::Path;
 
-use dbento_core::{SyncOutcome, TeamDeletes};
+use dbento_core::{SyncOutcome, TeamDeletes, team_question};
 
 use crate::deletes::{asks, bring_back, has, question, remove, sync, synced};
 use crate::moved::{EXCLUDE, MINE, NEW, OLD, force, shared, stuck};
-use crate::private::renamed::{called, rename_from, team_has};
-use crate::private::{NOTE, bare, held};
+use crate::private::renamed::{called, carry, plan_of, rename_from, team_has};
+use crate::private::{NOTE, bare, bind, held};
 use crate::support::{Sandbox, read, write};
 
 /// How the question tells that the copy is gone.
@@ -209,12 +209,271 @@ fn a_second_rename_to_a_plain_name_takes_it_along_though_it_was_asked_about() {
     assert_eq!(team_has(&sb, "live"), [""; 0]);
 }
 
+/// Puts the file back where it was, as a user who thinks better of the rename.
+fn move_back(w: &Path) {
+    fs::create_dir_all(w.join("queries/pg")).unwrap();
+    fs::rename(w.join(NEW), w.join(OLD)).unwrap();
+}
+
+/// Whether the note of `w` still has a move or a question about one.
+fn has_moves(w: &Path) -> bool {
+    read(w, NOTE)
+        .unwrap()
+        .split('\0')
+        .any(|r| r.starts_with("m "))
+}
+
+/// A private file that takes the name [`NEW`] while [`OLD`] is deleted stays here when the rule goes.
+#[track_caller]
+fn a_private_file_there_stays(sb: &Sandbox, w: &Path, case: &str) {
+    remove(w, &[OLD]);
+    write(w, NEW, "quite another\n");
+    synced(sb, w);
+    assert!(!has(sb, &[OLD]), "{case}");
+    write(w, EXCLUDE, "");
+    let _ = sync(sb, w, &sb.options());
+    assert_eq!(held(sb, w), [NEW], "{case}");
+    assert!(!sb.stored(&bare(sb), "quite another\n"), "{case}: sent");
+}
+
+#[test]
+fn a_file_that_is_back_has_not_moved_any_more() {
+    for looked in [true, false] {
+        for how in ["moved back", "brought back"] {
+            for synced_after in [true, false] {
+                for private in [true, false] {
+                    let case = format!("{how}, looked {looked}, {synced_after}, {private}");
+                    let sb = Sandbox::new();
+                    let w = stuck(&sb);
+                    if looked {
+                        question(&sb, &w, &sb.options(), &[OLD]);
+                    }
+                    if how == "moved back" {
+                        move_back(&w);
+                        let open = team_question(&bind(&sb, &w, "write"), &w, &sb.options());
+                        assert!(matches!(open, Ok(None)), "{case}: {open:?}");
+                    } else {
+                        remove(&w, &[NEW]);
+                        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [OLD]);
+                    }
+                    if synced_after || how == "moved back" {
+                        synced(&sb, &w);
+                        assert!(!has_moves(&w), "{case}");
+                    }
+                    if private {
+                        a_private_file_there_stays(&sb, &w, &case);
+                    } else {
+                        a_plain_delete_goes_through(&sb, &w, &case);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renames `pg` of `w` to `scratch`, stopped after the note was written, and with `moved` after the
+/// folder has moved too: what comes after that never happens.
+fn stopped_rename(sb: &Sandbox, w: &Path, moved: bool) {
+    let plan = plan_of(w, "pg", "scratch");
+    let hold = carry(sb, w, &plan, &sb.options()).unwrap();
+    let note = fs::read(w.join(NOTE)).unwrap();
+    plan.apply().unwrap();
+    if moved {
+        plan.move_queries().unwrap();
+    }
+    drop(hold);
+    fs::write(w.join(NOTE), note).unwrap();
+}
+
+#[test]
+fn a_rename_stopped_before_the_folder_moved_may_be_done_by_hand() {
+    let sb = Sandbox::new();
+    let w = shared(&sb, "*.tmp\n");
+    stopped_rename(&sb, &w, false);
+    write(&w, EXCLUDE, "queries/scratch/\n");
+    // Another file at the new name is none of the team's while its own has not moved.
+    write(&w, NEW, "quite another\n");
+    synced(&sb, &w);
+    assert!(has(&sb, &[OLD]) && !has(&sb, &[NEW]));
+    write(&w, EXCLUDE, "");
+    let _ = sync(&sb, &w, &sb.options());
+    assert_eq!(held(&sb, &w), [NEW]);
+    assert!(!sb.stored(&bare(&sb), "quite another\n"));
+
+    for hides in [true, false] {
+        let sb = Sandbox::new();
+        let w = shared(&sb, "*.tmp\n");
+        stopped_rename(&sb, &w, false);
+        for _ in 0..2 {
+            synced(&sb, &w);
+        }
+        assert!(has(&sb, &[OLD]), "it has not moved yet");
+        fs::rename(w.join("queries/pg"), w.join("queries/scratch")).unwrap();
+        if hides {
+            write(&w, EXCLUDE, "queries/scratch/\n");
+            question(&sb, &w, &sb.options(), &[OLD]);
+            move_back(&w);
+            synced(&sb, &w);
+            assert!(!has_moves(&w));
+            a_private_file_there_stays(&sb, &w, "by hand");
+        } else {
+            synced(&sb, &w);
+            assert_eq!(team_has(&sb, "scratch"), ["a.sql"]);
+            assert!(!has(&sb, &[OLD]));
+        }
+    }
+}
+
+#[test]
+fn a_rename_stopped_after_the_folder_moved_loses_and_sends_nothing() {
+    for then in ["stays", "goes", "comes back"] {
+        let sb = Sandbox::new();
+        let w = shared(&sb, "*.tmp\n");
+        stopped_rename(&sb, &w, true);
+        write(&w, EXCLUDE, "queries/scratch/\n");
+        write(&w, NEW, MINE);
+        match then {
+            "stays" => drop(question(&sb, &w, &sb.options(), &[OLD])),
+            "goes" => {
+                remove(&w, &[NEW]);
+                asks_with(&sb, &w, GONE);
+            }
+            _ => {
+                question(&sb, &w, &sb.options(), &[OLD]);
+                move_back(&w);
+                synced(&sb, &w);
+                a_private_file_there_stays(&sb, &w, then);
+                continue;
+            }
+        }
+        assert!(has(&sb, &[OLD]) && !has(&sb, &[NEW]), "{then}");
+        assert!(!sb.stored(&bare(&sb), MINE), "{then}");
+    }
+}
+
+#[test]
+fn a_second_rename_after_the_copy_went_still_knows_the_rule() {
+    for asked_before in [true, false] {
+        for at in [EXCLUDE, "queries/scratch/.gitignore"] {
+            for next in ["live", "pg"] {
+                let sb = Sandbox::new();
+                let w = shared(&sb, "*.tmp\n");
+                rename_from(&sb, &w, "pg", "scratch");
+                let hides = if at == EXCLUDE {
+                    "queries/scratch/\n"
+                } else {
+                    "*.sql\n"
+                };
+                write(&w, at, hides);
+                if asked_before {
+                    question(&sb, &w, &sb.options(), &[OLD]);
+                }
+                remove(&w, &[NEW]);
+                rename_from(&sb, &w, "scratch", next);
+                let got = sync(&sb, &w, &sb.options());
+                let case = format!("{at}, {next}, asked before: {asked_before}: {got:?}");
+                assert!(has(&sb, &[OLD]), "{case}");
+                question(&sb, &w, &sb.options(), &[OLD]);
+            }
+        }
+    }
+}
+
+/// Commits the repository `rel` of its own into `w` and gives it to the team.
+fn repository(sb: &Sandbox, w: &Path, rel: &str) {
+    let at = w.join(rel);
+    fs::create_dir_all(&at).unwrap();
+    sb.git(&at, &["init", "-q"]);
+    write(&at, "x.sql", "x\n");
+    sb.git(&at, &["add", "-A"]);
+    sb.git(&at, &["commit", "-qm", "x"]);
+    sb.git(w, &["add", "-f", rel]);
+    sb.git(w, &["commit", "-qm", "repository"]);
+    sb.git(w, &["push", "-q", "origin", "main"]);
+}
+
+#[test]
+fn a_repository_in_a_renamed_folder_blocks_no_sync() {
+    for how in ["there", "empty", "gone"] {
+        for hides in [true, false] {
+            let case = format!("{how}, hidden: {hides}");
+            let sb = Sandbox::new();
+            let w = called(&sb, "*.tmp\n", "pg");
+            repository(&sb, &w, "queries/pg/repo");
+            synced(&sb, &w);
+            assert_eq!(team_has(&sb, "pg"), ["repo"], "the set-up");
+            if how == "empty" {
+                fs::remove_dir_all(w.join("queries/pg/repo")).unwrap();
+                fs::create_dir(w.join("queries/pg/repo")).unwrap();
+            }
+            rename_from(&sb, &w, "pg", "scratch");
+            if hides {
+                write(&w, EXCLUDE, "queries/scratch/\n");
+            }
+            if how == "gone" {
+                fs::remove_dir_all(w.join("queries/scratch")).unwrap();
+            }
+            for _ in 0..3 {
+                let got = sync(&sb, &w, &sb.options());
+                assert!(matches!(got, Ok(SyncOutcome::Synced)), "{case}: {got:?}");
+            }
+            // A sync adds no repository, so the new name is the user's to add.
+            for folder in ["pg", "scratch"] {
+                assert_eq!(team_has(&sb, folder), [""; 0], "{case}");
+            }
+            let open = team_question(&bind(&sb, &w, "write"), &w, &sb.options());
+            assert!(matches!(open, Ok(None)), "{case}: {open:?}");
+            assert!(!read(&w, NOTE).unwrap().contains(".git/dbento-"), "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_of_the_team_s_is_not_lost_unasked_below_a_rule() {
+    for hides in [true, false] {
+        for gone in [true, false] {
+            let sb = Sandbox::new();
+            let w = called(&sb, "*.tmp\n", "pg");
+            fs::create_dir_all(w.join("queries/pg")).unwrap();
+            std::os::unix::fs::symlink("b.sql", w.join(OLD)).unwrap();
+            sb.git(&w, &["add", "-f", OLD]);
+            sb.git(&w, &["commit", "-qm", "link"]);
+            sb.git(&w, &["push", "-q", "origin", "main"]);
+            synced(&sb, &w);
+            rename_from(&sb, &w, "pg", "scratch");
+            if hides {
+                write(&w, EXCLUDE, "queries/scratch/\n");
+            }
+            if gone {
+                fs::remove_file(w.join(NEW)).unwrap();
+            }
+            if !hides {
+                // A sync sends no new link, so one that moves is one less.
+                synced(&sb, &w);
+                assert!(!has(&sb, &[OLD]) && !has(&sb, &[NEW]));
+                continue;
+            }
+            let asked = asks_with(&sb, &w, if gone { GONE } else { OTHER });
+            if gone {
+                assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [OLD]);
+                // Dbento writes no links, only their text.
+                assert_eq!(read(&w, OLD).as_deref(), Some("b.sql"));
+            } else {
+                let yes = sb.options().delete_for_everyone(asked);
+                assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+            }
+            synced(&sb, &w);
+            assert_eq!(has(&sb, &[OLD]), gone);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod at_any_call {
-    use dbento_core::{GitOptions, team_question};
+    use dbento_core::GitOptions;
 
     use super::*;
-    use crate::private::bind;
     use crate::private::renamed::SIDE;
     use crate::support::{alone_wrapped, at_every_call};
 
