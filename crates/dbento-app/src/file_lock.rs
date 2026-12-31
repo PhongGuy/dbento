@@ -2,7 +2,7 @@
 //! Asking for a lock can block for good on a network disk, so a helper thread asks.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -123,8 +123,8 @@ pub struct WriteLock {
     told: AtomicBool,
 }
 
-/// A held `WriteLock`, freed when dropped.
-pub struct WriteHeld(File);
+/// The lock that keeps other processes from writing a file, freed when dropped.
+pub struct WriteHeld(pub(crate) File);
 
 impl Drop for WriteHeld {
     fn drop(&mut self) {
@@ -151,9 +151,7 @@ impl WriteLock {
         if quiet.is_some_and(|until| Instant::now() < until) {
             return None;
         }
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push(".lock");
-        let lock = path.with_file_name(&name);
+        let lock = lock_path(path);
         let why = match self.locker.lock_within(&lock, self.wait, self.wait) {
             Locked::Held(file) => return Some(WriteHeld(file)),
             Locked::Busy => "another process holds it".to_owned(),
@@ -164,10 +162,18 @@ impl WriteLock {
             }
         };
         if !self.told.swap(true, Ordering::Relaxed) {
-            report(&format!("writing without {}: {why}", name.display()));
+            let name = lock.file_name().unwrap_or_default().display();
+            report(&format!("writing without {name}: {why}"));
         }
         None
     }
+}
+
+/// Where the lock for writing the file at `path` is: `<name>.lock` beside it.
+pub(crate) fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    path.with_file_name(name)
 }
 
 /// Creates `dir` and its parents where missing, open to this user only.

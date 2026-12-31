@@ -59,6 +59,7 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::quit_save::report;
+use crate::record_form::{ROWS_CHANGED, say_dropped};
 use crate::results_pane::{
     CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged,
     clock_hm, format_rows, skip_notice,
@@ -70,9 +71,10 @@ use crate::sidebar::{Sidebar, color_name};
 use crate::snippet_store::SnippetStore;
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{
-    CountState, CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
+    CountState, CountTool, Discard, DraftsLost, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
 };
 use crate::txn::{TxnReport, indicator_text, mode_tip};
+use crate::value_panel::ValuePanel;
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
 
@@ -802,6 +804,8 @@ pub struct QueryTab {
     /// The id of the discard question whose dialog is on screen.
     discarding: Option<u64>,
     discarding_dialog: DialogSlot,
+    // The value panel that follows or followed this tab, which holds its unapplied drafts.
+    value_panel: Option<WeakEntity<ValuePanel>>,
     /// The parameter question whose dialog is on screen.
     asking_params: Option<ParamAsk>,
     params_dialog: DialogSlot,
@@ -854,6 +858,7 @@ pub struct QueryTab {
     _editor_changes: Subscription,
     _browse: Subscription,
     _open_table: Subscription,
+    _drafts_lost: Subscription,
     _catalog: Option<Subscription>,
     _results_events: [Subscription; 5],
     _expand_snippet: Subscription,
@@ -972,6 +977,16 @@ impl QueryTab {
                 BrowseEvent::Cleared | BrowseEvent::Refused(_) => {}
             },
         );
+        // Nobody was asked about these, as before a commit's own run.
+        let drafts_lost = cx.subscribe_in(&model, window, |this, _, e: &DraftsLost, window, cx| {
+            let id = cx.entity_id();
+            if let Some(panel) = this.value_panel.as_ref().and_then(WeakEntity::upgrade) {
+                panel.update(cx, |p, _| p.lose_parked(id));
+            }
+            for column in &e.0 {
+                say_dropped(column, ROWS_CHANGED, window, cx);
+            }
+        });
         let open_table = cx.subscribe(&results, |_, _, e: &OpenTable, cx| {
             cx.emit(QueryTabEvent::OpenTable(e.0.clone()));
         });
@@ -1025,6 +1040,7 @@ impl QueryTab {
             prompting_dialog: DialogSlot::default(),
             discarding: None,
             discarding_dialog: DialogSlot::default(),
+            value_panel: None,
             asking_params: None,
             params_dialog: DialogSlot::default(),
             param_warning: None,
@@ -1055,6 +1071,7 @@ impl QueryTab {
             _editor_changes: editor_changes,
             _browse: browse,
             _open_table: open_table,
+            _drafts_lost: drafts_lost,
             _catalog: catalog,
             _results_events: results_events,
             _expand_snippet: expand_snippet,
@@ -2057,6 +2074,20 @@ impl QueryTab {
 }
 
 impl QueryTab {
+    /// Records the panel that follows this tab.
+    pub(crate) fn followed_by(&mut self, panel: WeakEntity<ValuePanel>) {
+        self.value_panel = Some(panel);
+    }
+
+    /// Drops this tab's value panel drafts without a notice: the user agreed to lose them.
+    pub(crate) fn forget_panel_drafts(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.note_drafts(Vec::new()));
+        let id = cx.entity_id();
+        if let Some(panel) = self.value_panel.as_ref().and_then(WeakEntity::upgrade) {
+            panel.update(cx, |p, cx| p.forget_drafts(id, cx));
+        }
+    }
+
     /// Whether the tab's discard question is on screen.
     pub(crate) fn asks_discard(&self) -> bool {
         self.discarding.is_some()
@@ -2139,10 +2170,14 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) {
         let question = self.model.read(cx).discard_question();
-        let named = question.is_some_and(|q| q.id == id && q.fields > 0);
+        let (fields, drafts) = (question.filter(|q| q.id == id))
+            .map_or((false, false), |q| (q.fields > 0, q.drafts > 0));
         let answered = (self.model).update(cx, |m, cx| m.answer_discard(id, discard, cx));
-        if discard && named && answered.is_some() {
+        if discard && fields && answered.is_some() {
             (self.results).update(cx, |p, cx| p.discard_editors(window, cx));
+        }
+        if discard && drafts && answered.is_some() {
+            self.forget_panel_drafts(cx);
         }
         match answered {
             Some(Discard::Edit) if !discard => {

@@ -552,6 +552,24 @@ fn the_approvals_panel_is_titled_and_closes_from_its_own_x(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_section_title_wraps_in_a_narrow_panel(cx: &mut TestAppContext) {
+    let win = panel(cx, CliPath::Bare);
+    let mut at = |width: f32| {
+        cx.simulate_window_resize(win, gpui_kit::size(px(width), px(600.)));
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            ["approvals-section-connect", "approvals-connect"].map(|id| w.find(id).bounds())
+        })
+        .unwrap()
+    };
+    let ([wide, _], [narrow, below]) = (at(400.), at(94.));
+    assert!(narrow.size.height > wide.size.height, "{narrow:?}");
+    assert!(narrow.right() <= px(94.), "{narrow:?}");
+    assert!(narrow.bottom() <= below.top(), "{narrow:?} over {below:?}");
+}
+
+#[gpui_kit::test]
 fn the_title_and_its_x_stay_put_while_the_list_scrolls(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     cx.simulate_window_resize(s.win, gpui_kit::size(px(1280.), px(360.)));

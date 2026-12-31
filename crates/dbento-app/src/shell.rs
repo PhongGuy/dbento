@@ -31,7 +31,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::base::{ObservedElement, ResizeHandleRenderer, ResizeHandleState};
+use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -45,8 +45,8 @@ use gpui_kit::{
     ClipboardItem, Context, Decorations, DismissEvent, Div, ElementId, Entity, EntityId,
     FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
-    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, canvas, div, img, px,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, Task, TestSupportExt, WeakEntity, WeakFocusHandle, Window, canvas, div, img, px,
     transparent_black,
 };
 
@@ -85,7 +85,7 @@ use crate::keymap::{
     GoToTab5, GoToTab6, GoToTab7, GoToTab8, MoveTabLeft, MoveTabRight, NavBack, NavForward,
     NewConnection, NewTab, OpenCommands, OpenPalette, OpenQuery, OpenSettings, OpenWorkspace,
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
-    ToggleValuePanel, all_keys_for, chip_keys, keys_for,
+    ToggleSavedQueries, ToggleValuePanel, all_keys_for, chip_keys, keys_for,
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
@@ -100,13 +100,15 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
+use crate::queries_panel::{QueriesPanel, QueriesPanelEvent};
 use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
+use crate::rail::{self, Entry, Rail, Shows, Used};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
-    Listed, OldList, Probed, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
+    Listed, OldList, Probed, Waits, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
     not_moved_text, probe_all, stays_line, still_renamed,
 };
 use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
@@ -152,12 +154,14 @@ mod left_tabs;
 mod quit;
 mod replace;
 mod shared_tabs;
+mod unsettled;
 use at_stake::{Leaving, Stakes};
 use end_tabs::TabClose;
 use focus::FocusRepair;
 use hop_ask::HopRoom;
 use replace::{Exit, OPENING, Open, openable, script_text};
 use shared_tabs::Mine;
+use unsettled::{Ended, Unsettled};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -181,6 +185,7 @@ enum Dock {
     Approvals,
     Definition,
     Value,
+    Queries,
 }
 
 // The list `list` answers within `cap`, or empty when it fails; `None` once the cap passes,
@@ -734,10 +739,12 @@ pub struct Shell {
     services: Services,
     // Every tab records its ended statements here.
     history_log: Entity<HistoryLog>,
-    // The panel the right dock shows; only history, the inspector and the value panel are saved.
+    // The panel the right dock shows; approvals and a definition are never saved.
     dock: Dock,
     // The open workspace's history dock.
     history_panel: Option<Entity<HistoryPanel>>,
+    // The open workspace's saved queries dock.
+    queries_panel: Option<Entity<QueriesPanel>>,
     // The row inspector; it follows the active tab whether shown or not.
     inspector: Entity<Inspector>,
     // The value panel, shown in the dock or not.
@@ -770,6 +777,8 @@ pub struct Shell {
     unlocking: bool,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
+    // The older list the session keeps instead, while its renames are not all checked.
+    unsettled: Option<Unsettled>,
     sidebar: Option<Entity<Sidebar>>,
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
@@ -867,13 +876,14 @@ pub struct Shell {
     _os_appearance: Subscription,
     // The settings store; `appearance` mirrors its choice and its save failures become toasts.
     settings: Entity<SettingsStore>,
-    _settings_events: [Subscription; 2],
+    _settings_events: [Subscription; 3],
     // The update banner's redraws and the manual check's toast; empty without an updater.
     _update_events: Vec<Subscription>,
     _sidebar_events: Option<Subscription>,
     // The foot reads the sidebar's link, so its changes redraw the shell.
     _sidebar_notify: Option<Subscription>,
     _history_events: Option<Subscription>,
+    _queries_events: Option<Subscription>,
     _inspector_events: Subscription,
     // The open connection dialog's form and its event subscription.
     connection_form: Option<(Entity<ConnectionForm>, Subscription)>,
@@ -895,6 +905,9 @@ pub struct Shell {
     // This session's recorded answers, newest first, and the dock panel that lists both.
     approvals_decided: Vec<SessionDecision>,
     approvals_panel: Entity<ApprovalsPanel>,
+    // The icon side bar, drawn while a workspace is open.
+    rail: Entity<Rail>,
+    _rail_events: Subscription,
     // The definition dock's panel, never saved as the open dock.
     definition_panel: Entity<DefinitionPanel>,
     _definition_events: Subscription,
@@ -950,6 +963,7 @@ impl Shell {
         let appearance = settings.read(cx).get().appearance;
         theme::apply(appearance, window.appearance(), window, cx);
         let settings_events = [
+            settings_store::follow_front(window, cx),
             cx.observe_in(&settings, window, |this, store, window, cx| {
                 let appearance = store.read(cx).get().appearance;
                 if this.appearance != appearance {
@@ -992,7 +1006,8 @@ impl Shell {
                     cx,
                     ui::Notice {
                         text: format!(
-                            "settings.json could not be saved ({error}); changes last until quit"
+                            "settings.json could not be saved ({error}). The changes are not saved \
+                             yet; Dbento tries again with the next change."
                         ),
                         kind: ui::NoticeKind::Warning,
                     },
@@ -1054,6 +1069,20 @@ impl Shell {
                 DefinitionPanelEvent::Close => this.set_dock(Dock::Closed, cx),
             },
         );
+        let rail = cx.new(|cx| Rail::new(window, cx));
+        let rail_events =
+            cx.subscribe_in(
+                &rail,
+                window,
+                |this, _, Used(entry), window, cx| match entry {
+                    Entry::Explorer => this.focus_filter(window, cx),
+                    Entry::Queries => this.toggle_queries(cx),
+                    Entry::History => this.toggle_history(cx),
+                    Entry::Approvals => this.toggle_approvals(cx),
+                    Entry::Settings => this.open_settings(window, cx),
+                    Entry::Theme => this.cycle_appearance(cx),
+                },
+            );
         let approvals_panel = cx.new(ApprovalsPanel::new);
         // Same path as the rail toggle, so the X and the rail close the dock alike.
         let approvals_events = cx.subscribe(&approvals_panel, |this, _, event, cx| match event {
@@ -1063,13 +1092,15 @@ impl Shell {
                 }
             }
         });
-        // History wins over the inspector, and both over the value panel, as the saved state reads.
+        // With several flags saved the first of these wins, as the saved state reads.
         let dock = if history_open {
             Dock::History
         } else if saved.inspector_open {
             Dock::Inspector
         } else if saved.value_panel_open {
             Dock::Value
+        } else if saved.queries_open {
+            Dock::Queries
         } else {
             Dock::Closed
         };
@@ -1108,6 +1139,7 @@ impl Shell {
             history_log,
             dock,
             history_panel: None,
+            queries_panel: None,
             inspector,
             value_panel,
             _value_panel_events: value_panel_events,
@@ -1128,6 +1160,7 @@ impl Shell {
             workspace: None,
             file: None,
             seen: None,
+            unsettled: None,
             sidebar: None,
             tabs: Vec::new(),
             tab_observes: Vec::new(),
@@ -1180,6 +1213,7 @@ impl Shell {
             _sidebar_events: None,
             _sidebar_notify: None,
             _history_events: None,
+            _queries_events: None,
             _inspector_events: inspector_events,
             connection_form: None,
             settings_view: None,
@@ -1189,6 +1223,8 @@ impl Shell {
             approvals_waiting: Vec::new(),
             approvals_deadlines: HashMap::new(),
             approvals_decided: Vec::new(),
+            rail,
+            _rail_events: rail_events,
             approvals_panel,
             _approvals_panel_events: approvals_events,
             definition_panel,
@@ -1283,6 +1319,9 @@ impl Shell {
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
         // drawn for a while, and nobody would clear what is typed into it then.
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.ai_commit_typed(window, cx));
+        }
         let form = self.drop_connection_form(window, cx);
         let team = self.drop_team_dialog(window, cx);
         if form || team || !open_work::held(window, cx).is_empty() {
@@ -1555,6 +1594,7 @@ impl Shell {
                 }
             })
             .collect();
+        let seen = self.list_to_save();
         let session = WorkspaceSession {
             workspace: ws.dir().to_path_buf(),
             tabs,
@@ -1565,8 +1605,8 @@ impl Shell {
                 .as_ref()
                 .map(|s| s.read(cx).collapsed_paths())
                 .unwrap_or_default(),
-            seen: self.seen.clone(),
-            seen_masked: self.seen.as_ref().map(|_| MASK_VERSION),
+            seen_masked: seen.as_ref().map(|_| MASK_VERSION),
+            seen,
             pin_epoch: PIN_EPOCH,
         };
         self.put_shared_session(session, cx);
@@ -1650,6 +1690,46 @@ impl Shell {
     /// Shows the history panel when hidden (closing the inspector), else hides it; saved.
     pub fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.toggle_dock(Dock::History, cx);
+    }
+
+    /// The open workspace's saved queries panel, if any.
+    pub fn queries_panel(&self) -> Option<&Entity<QueriesPanel>> {
+        self.queries_panel.as_ref()
+    }
+
+    /// Whether the saved queries panel shows.
+    pub fn queries_open(&self) -> bool {
+        self.dock == Dock::Queries
+    }
+
+    /// Shows the panel when hidden (closing any other dock), else hides it; saved.
+    pub fn toggle_queries(&mut self, cx: &mut Context<Self>) {
+        self.toggle_dock(Dock::Queries, cx);
+    }
+
+    // The key's and the palette's toggle, which also puts the caret in the filter; closing
+    // leaves the focus to its repair. Without a workspace there is no panel, so it does nothing.
+    fn toggle_queries_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.queries_panel.clone() else {
+            return;
+        };
+        self.toggle_queries(cx);
+        if self.queries_open() {
+            let filter = panel.read(cx).filter_state().clone();
+            filter.update(cx, |f, cx| f.focus(window, cx));
+        }
+    }
+
+    // Lists the saved queries again after their files may have changed.
+    fn refresh_queries(&self, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.queries_panel {
+            panel.update(cx, |p, cx| p.refresh(cx));
+        }
+    }
+
+    /// The icon side bar, drawn while a workspace is open.
+    pub fn rail(&self) -> &Entity<Rail> {
+        &self.rail
     }
 
     /// The row inspector.
@@ -1740,19 +1820,27 @@ impl Shell {
     // saved kind as closed, since neither is ever restored.
     fn set_dock(&mut self, dock: Dock, cx: &mut Context<Self>) {
         self.dock = dock;
-        let (history, inspector, value) = (
+        if dock != Dock::Closed {
+            self.rail.update(cx, Rail::hide_card);
+        }
+        let (history, inspector, value, queries) = (
             dock == Dock::History,
             dock == Dock::Inspector,
             dock == Dock::Value,
+            dock == Dock::Queries,
         );
         if let Some(panel) = &self.history_panel {
             panel.update(cx, |p, cx| p.set_visible(history, cx));
+        }
+        if let Some(panel) = &self.queries_panel {
+            panel.update(cx, |p, cx| p.set_visible(queries, cx));
         }
         self.value_panel.update(cx, |p, cx| p.set_open(value, cx));
         self.update_saved(
             move |s| {
                 (s.history_open, s.inspector_open, s.value_panel_open) =
                     (history, inspector, value);
+                s.queries_open = queries;
             },
             cx,
         );
@@ -2252,6 +2340,13 @@ impl Shell {
         Some(tab)
     }
 
+    // The next "Query N" number no tab has had.
+    fn take_number(&mut self) -> usize {
+        let n = self.next_query;
+        self.next_query += 1;
+        n
+    }
+
     // Gives `tab` the next "Query N" when nothing else names it: no file, origin or number.
     fn number_untitled(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
@@ -2259,8 +2354,7 @@ impl Shell {
         if bound || t.origin().is_some() || t.number().is_some() {
             return;
         }
-        let n = self.next_query;
-        self.next_query += 1;
+        let n = self.take_number();
         tab.update(cx, |t, cx| {
             t.set_number(n);
             cx.notify();
@@ -3167,6 +3261,8 @@ impl Shell {
             C::OpenWorkspace => self.prompt_open(window, cx),
             C::CloseWorkspace => self.close_workspace(window, cx),
             C::ToggleHistory => self.toggle_history(cx),
+            C::ToggleSavedQueries => self.toggle_queries_filter(window, cx),
+            C::ToggleApprovals => self.toggle_approvals(cx),
             C::ToggleRowInspector => self.toggle_inspector(cx),
             C::ToggleValuePanel => self.toggle_value_panel(cx),
             C::CycleAppearance => self.cycle_appearance(cx),
@@ -3216,7 +3312,11 @@ impl Shell {
         }
         let text = match ws.read_query(q) {
             Ok(text) => text,
-            Err(e) => return show_error("Cannot open", e.to_string(), window, cx),
+            Err(e) => {
+                // Most often the file is gone, so the list that offered it is out of date.
+                self.refresh_queries(cx);
+                return show_error("Cannot open", e.to_string(), window, cx);
+            }
         };
         // A folder naming a connection that is gone asks rather than landing on another one.
         let folder = ws.folder_connection(q.path());
@@ -3524,6 +3624,7 @@ impl Shell {
         };
         match written {
             Ok(bound) => {
+                self.refresh_queries(cx);
                 // Only one tab is ever bound to a file: another tab on it keeps its text, unbound.
                 let unbound: Vec<_> = self
                     .tabs
@@ -4151,6 +4252,7 @@ impl Shell {
             self.dock = Dock::Closed;
         }
         self.definition_panel.update(cx, |p, cx| p.clear(cx));
+        self.close_waiting(window, cx);
         self.watch = None;
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.watch_problem = None;
@@ -4165,12 +4267,15 @@ impl Shell {
         self.workspace = None;
         self.file = None;
         self.seen = None;
+        self.unsettled = None;
         self.left_out = Vec::new();
         self.sidebar = None;
         self._sidebar_events = None;
         self._sidebar_notify = None;
         self.history_panel = None;
         self._history_events = None;
+        self.queries_panel = None;
+        self._queries_events = None;
     }
 
     // The welcome view, which the next start shows too; the folder stays in the recents.
@@ -4497,7 +4602,7 @@ impl Shell {
         self.save_session(cx);
     }
 
-    /// Installs an opened workspace as the window's: its sidebar and history dock, then its
+    /// Installs an opened workspace as the window's: its sidebar and dock panels, then its
     /// tabs. A folder also gets its watcher and team session and is remembered for the next start.
     fn adopt(
         &mut self,
@@ -4655,9 +4760,36 @@ impl Shell {
                 }),
             );
         self.history_panel = Some(panel);
+        let open = self.dock == Dock::Queries;
+        // A database file opened on its own has no folder to keep queries in.
+        let saved_in = (!file_mode).then(|| Arc::clone(&ws));
+        let panel = cx.new(|cx| {
+            let mut panel = QueriesPanel::new(saved_in, window, cx);
+            panel.set_visible(open, cx);
+            panel
+        });
+        self._queries_events =
+            Some(
+                cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+                    QueriesPanelEvent::Open(q) => this.open_saved(q, window, cx),
+                    QueriesPanelEvent::Close => {
+                        if this.dock == Dock::Queries {
+                            this.toggle_queries(cx);
+                        }
+                    }
+                }),
+            );
+        self.queries_panel = Some(panel);
         // Recent entries name the real folder, so a link or `..` path adds no duplicate.
         let real = ws.dir().to_path_buf();
         self.seen = seen_text(&ws);
+        // Kept before anything saves the session, so an old list outlives a check that a locked
+        // keychain or a quit cuts short.
+        self.unsettled = None;
+        let kept = previous.filter(|p| Some(p) != self.seen.as_ref());
+        if kept.is_some() {
+            self.keep_list(kept.clone());
+        }
         self.workspace = Some(ws);
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.error = None;
@@ -4683,7 +4815,7 @@ impl Shell {
         // A rename made while this folder was not open moves its secrets now, unless
         // the window is closing or the list is the one last installed.
         if !self.closing
-            && let Some(seen) = previous.filter(|p| Some(p) != self.seen.as_ref())
+            && let Some(seen) = kept
         {
             self.carry_renamed_secrets(OldList::Stored(seen), window, cx);
         }
@@ -5129,6 +5261,7 @@ impl Shell {
             return;
         }
         self.load_snippets(cx);
+        self.refresh_queries(cx);
         if self.reload_running {
             self.reload_again = true;
             return;
@@ -5463,25 +5596,40 @@ impl Shell {
         let Some(new) = self.workspace.clone() else {
             return;
         };
+        let Some(declined) = self.begin_check(&old, window, cx) else {
+            return;
+        };
+        let generation = self.watch_generation;
         let home = self.services.ssh.home().cloned();
         let store = Arc::clone(&self.services.store);
         let env = Arc::clone(&self.services.env);
+        let in_memory = self.services.secrets_in_memory;
         cx.spawn_in(window, async move |this, cx| {
             let (probing, listed) = (Arc::clone(&store), Arc::clone(&new));
-            let (checked, crowded) = cx
+            let from = old.clone();
+            let (checked, mut crowded, nothing) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Listed { pairs, crowded } = old.renames(&listed, home.as_ref());
-                    (probe_all(&*probing, pairs), crowded)
+                    let Listed { mut pairs, crowded } = from.renames(&listed, home.as_ref());
+                    pairs.retain(|(rename, _)| !declined.contains(rename));
+                    let nothing = pairs.is_empty() && crowded.is_empty();
+                    (probe_all(&*probing, pairs), crowded, nothing)
                 })
                 .await;
+            // A check that could not read the keychain, or had none, comes again: said then.
+            if in_memory || checked.waits.is_some() {
+                crowded.clear();
+            }
             if let Some(detail) =
                 left_behind_text(&checked.left, checked.unchecked.as_ref(), &crowded)
             {
                 let _ = cx.update(|w, cx| show_error("Passwords not moved", detail, w, cx));
             }
             let mut lines = Vec::new();
-            for Probed { rename, keys, held } in checked.moves {
+            let mut skipped = false;
+            let mut waits = checked.waits;
+            let mut moves = checked.moves.into_iter();
+            'moves: while let Some(Probed { rename, keys, held }) = moves.next() {
                 let held = match held {
                     Ok(held) => held,
                     Err(e) => {
@@ -5500,12 +5648,18 @@ impl Shell {
                         continue;
                     }
                     if asks {
-                        let Ok(reply) =
-                            this.update_in(cx, |_, w, cx| ask(move_ask(&rename, slots), w, cx))
+                        let Ok(Some(reply)) = this.update_in(cx, |s, w, cx| {
+                            s.ask_move(generation, &rename, slots, w, cx)
+                        }) else {
+                            return;
+                        };
+                        let answer = reply.recv().await.ok();
+                        let Ok(Some(moves)) =
+                            this.update(cx, |s, _| s.move_answered(generation, &rename, answer))
                         else {
                             return;
                         };
-                        if reply.recv().await != Ok(1) {
+                        if !moves {
                             continue;
                         }
                     }
@@ -5521,6 +5675,7 @@ impl Shell {
                         return;
                     };
                     if !still {
+                        skipped = true;
                         continue;
                     }
                     let (store, keys) = (Arc::clone(&store), keys.clone());
@@ -5529,16 +5684,28 @@ impl Shell {
                         .spawn(async move { adopt_held(&*store, &keys, slots) })
                         .await;
                     if let Err(e) = moved {
+                        // The rest would only prompt again, so it waits with this one.
+                        if matches!(e, SecretError::Unavailable { .. }) {
+                            let rest = moves.filter(Probed::may_move).map(|p| p.rename);
+                            waits = Some(Waits {
+                                renames: std::iter::once(rename).chain(rest).collect(),
+                                why: e,
+                            });
+                            break 'moves;
+                        }
                         let detail = not_moved_text(&e, &rename.to, Some(slots));
                         let _ = cx.update(|w, cx| show_error("Password not moved", detail, w, cx));
                     }
                 }
             }
-            if !lines.is_empty() {
-                let _ = cx.update(|w, cx| {
-                    let _ = ask(env_notice(&lines), w, cx);
-                });
-            }
+            let ended = Ended {
+                new,
+                nothing,
+                skipped,
+                waits,
+                lines,
+            };
+            let _ = this.update_in(cx, |s, w, cx| s.end_check(generation, old, ended, w, cx));
         })
         .detach();
     }
@@ -5573,6 +5740,7 @@ impl Shell {
                 match Workspace::from_text(current.dir().to_path_buf(), &file, &text) {
                     Ok(ws) => {
                         self.toml_problem = None;
+                        self.keep_list(self.seen.clone());
                         self.install_workspace(ws, window, cx);
                         let old = OldList::Installed(Arc::clone(&current));
                         self.carry_renamed_secrets(old, window, cx);
@@ -5635,7 +5803,7 @@ impl Shell {
         self.workspace_files_changed(window, cx);
     }
 
-    /// Makes `ws` current for the explorer, the history panel, new tabs and open tabs; an open
+    /// Makes `ws` current for the explorer, the dock panels, new tabs and open tabs; an open
     /// tab shows the new settings but keeps its session until the user reconnects.
     pub fn install_workspace(
         &mut self,
@@ -5656,6 +5824,9 @@ impl Shell {
             self.keep_closing(closing.wait(), cx);
         }
         if let Some(panel) = &self.history_panel {
+            panel.update(cx, |p, cx| p.set_workspace(Arc::clone(&ws), cx));
+        }
+        if let Some(panel) = self.queries_panel.as_ref().filter(|_| self.file.is_none()) {
             panel.update(cx, |p, cx| p.set_workspace(Arc::clone(&ws), cx));
         }
         for tab in &self.tabs {
@@ -6843,8 +7014,11 @@ impl Shell {
                     .margin_top(top)
                     .on_close({
                         let view = view.clone();
-                        move |_, _, cx| {
-                            view.update(cx, |v, cx| v.cancel_recording(cx));
+                        move |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.cancel_recording(cx);
+                                v.ai_commit_typed(window, cx);
+                            });
                             let _ = shell.update(cx, |s, _| s.settings_view = None);
                         }
                     })
@@ -7921,6 +8095,12 @@ impl Shell {
                 .table
                 .is_some()
                 .then(|| relation_editor_height(window));
+            // Two texts of one tab come back with one number, which the first to open keeps.
+            let taken = |n| self.tabs.iter().any(|t| t.read(cx).number() == Some(n));
+            let number = match restored.number {
+                Some(n) if taken(n) => Some(self.take_number()),
+                number => number,
+            };
             tab.update(cx, |t, cx| {
                 if let Some(h) = height {
                     t.set_editor_height(h);
@@ -7928,7 +8108,7 @@ impl Shell {
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
                 }
-                if let Some(n) = restored.number {
+                if let Some(n) = number {
                     t.set_number(n);
                 }
                 let bound = file.is_some();
@@ -8925,16 +9105,19 @@ impl Render for Shell {
             Dock::Approvals => Some(self.approvals_panel.clone().into()),
             Dock::Definition => Some(self.definition_panel.clone().into()),
             Dock::Value => Some(self.value_panel.clone().into()),
+            Dock::Queries => self.queries_panel.clone().map(Into::into),
         };
         let sides = if docked.is_some() { 2. } else { 1. };
-        let split_width = content_size(window).width - RAIL_WIDTH - GUTTER;
+        let split_width = content_size(window).width - rail::WIDTH - GUTTER;
         let side_max = ((split_width - MIN_TAB_AREA) / sides).max(PANEL_MIN);
         // The gutters are padding inside the resizable panels, every gap on the tab area's
         // side, so the sidebar box is its panel's saved width and each resize handle stays on
         // a box edge, reaching into the gap beside it.
         let dock_width = match self.dock {
             Dock::Definition | Dock::Value => DEFINITION_DOCK_WIDTH,
-            Dock::Closed | Dock::History | Dock::Inspector | Dock::Approvals => DOCK_WIDTH,
+            Dock::Closed | Dock::History | Dock::Inspector | Dock::Approvals | Dock::Queries => {
+                DOCK_WIDTH
+            }
         };
         let shown = docked.as_ref().map(|_| dock_width);
         if let (Some(was), Some(now)) = (self.dock_width, shown)
@@ -8992,8 +9175,19 @@ impl Render for Shell {
             None => self.welcome(cx).into_any_element(),
         };
         // Only a workspace has panels to switch, so the welcome view has no rail.
-        let rail = self.sidebar.as_ref().map(|_| self.rail(cx));
+        let rail = self.sidebar.as_ref().map(|_| self.rail.clone());
         let rail_shown = rail.is_some();
+        let shows = Shows {
+            open: match self.dock {
+                Dock::History => Some(Entry::History),
+                Dock::Approvals => Some(Entry::Approvals),
+                Dock::Queries => Some(Entry::Queries),
+                Dock::Closed | Dock::Inspector | Dock::Definition | Dock::Value => None,
+            },
+            waiting: self.approvals_waiting.len(),
+            appearance: self.appearance,
+        };
+        self.rail.update(cx, |rail, cx| rail.show(shows, cx));
         div()
             .id("shell")
             .test_support()
@@ -9011,6 +9205,9 @@ impl Render for Shell {
                 cx.listener(|this, _: &NewConnection, window, cx| this.new_connection(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_history(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSavedQueries, window, cx| {
+                this.toggle_queries_filter(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleRowInspector, _, cx| this.toggle_inspector(cx)))
             .on_action(cx.listener(|this, _: &ToggleValuePanel, _, cx| this.toggle_value_panel(cx)))
             .on_action(cx.listener(|this, _: &NavBack, window, cx| {
@@ -9242,109 +9439,6 @@ impl Shell {
             // The title bar starts a window move on a press, which a click here must not do.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_palette(Mode::All, window, cx)))
-    }
-
-    // The activity rail: one button per panel or picker, each calling what its key calls,
-    // with Appearance pinned to the bottom group (where room is left for more).
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let appearance = format!("Appearance: {}", self.appearance.label());
-        div()
-            .flex_none()
-            .w(RAIL_WIDTH)
-            .h_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .py(GUTTER)
-            .gap_1()
-            .child(
-                rail_button("rail-explorer", Icons::Database, "Explorer", None, true, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.focus_filter(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "rail-queries",
-                    Icons::FileCode,
-                    "Saved queries",
-                    keys_for(&OpenQuery, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_query(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "history-toggle",
-                    Icons::Clock,
-                    "History",
-                    keys_for(&ToggleHistory, cx),
-                    self.dock == Dock::History,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
-            )
-            .child(self.approvals_button(cx))
-            .child(div().flex_1())
-            .child(
-                rail_button(
-                    "rail-settings",
-                    Icons::Settings,
-                    "Settings",
-                    keys_for(&OpenSettings, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "rail-appearance",
-                    theme::appearance_icon(self.appearance),
-                    appearance,
-                    keys_for(&theme::CycleAppearance, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx))),
-            )
-    }
-
-    // The MCP approvals button, toggling its panel, with an accent badge counting the pending
-    // requests at its top right while there are any: round for one digit, a pill past that.
-    fn approvals_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let badge = (!self.approvals_waiting.is_empty()).then(|| {
-            let count = SharedString::from(badge_count(self.approvals_waiting.len()));
-            div()
-                .id("rail-approvals-badge")
-                .aria_label(count.clone())
-                .test_support()
-                .absolute()
-                .top(px(-2.))
-                .right(px(-2.))
-                .h(px(14.))
-                .min_w(px(14.))
-                .px(px(3.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .text_size(px(10.))
-                .line_height(px(14.))
-                .child(count)
-        });
-        rail_button(
-            "rail-approvals",
-            Icons::Bot,
-            "MCP approvals",
-            None,
-            self.dock == Dock::Approvals,
-            cx,
-        )
-        .children(badge)
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_approvals(cx)))
     }
 
     /// MCP requests waiting for an answer, as the approvals poll last counted them.
@@ -9652,7 +9746,6 @@ fn relation_editor_height(window: &Window) -> Pixels {
 fn query_chrome() -> Pixels {
     TITLE_BAR + GUTTER + TAB_STRIP + TOOLBAR_HEIGHT + GUTTER + STATUS_HEIGHT
 }
-const RAIL_WIDTH: Pixels = px(44.);
 
 // A panel's slot inside its resizable panel: the gutter above and below, and `left` and
 // `right` at the sides.
@@ -9670,65 +9763,6 @@ pub(crate) fn panel_box(cx: &App) -> Div {
         .border_1()
         .border_color(theme.border)
         .bg(theme.sidebar)
-}
-
-// The rail badge's text: the count, capped so it stays a small pill.
-fn badge_count(n: usize) -> String {
-    if n > 99 {
-        "99+".to_owned()
-    } else {
-        n.to_string()
-    }
-}
-
-// A 32 px rail button with an 18 px icon, labelled `label`; its tooltip boxes `keys` when
-// the button has a shortcut. An active one wears the selection fill and a 2 px accent bar.
-fn rail_button(
-    id: &'static str,
-    name: IconName,
-    label: impl Into<SharedString>,
-    keys: Option<SharedString>,
-    active: bool,
-    cx: &App,
-) -> ObservedElement<Stateful<Div>> {
-    let label: SharedString = label.into();
-    let theme = cx.theme();
-    let (fg, dim, hover) = (theme.foreground, theme::dim(cx), theme.list_hover);
-    let bar = active.then(|| {
-        div()
-            .absolute()
-            .left(px(-6.))
-            .top_0()
-            .w(px(2.))
-            .h_full()
-            .bg(theme.primary)
-    });
-    let tip = label.clone();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .test_support()
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(32.))
-        .rounded(theme.radius)
-        .cursor_pointer()
-        .when(active, |s| s.bg(theme.list_active))
-        .when(!active, |s| s.hover(|s| s.bg(hover)))
-        .children(bar)
-        // The icon names itself, so a test can read which glyph the rail shows.
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}-icon")))
-                .aria_label(format!("{name:?}"))
-                .test_support()
-                .child(ui::icon(name, px(18.), if active { fg } else { dim })),
-        )
-        .tooltip(move |window, cx| theme::tooltip_keys(tip.clone(), keys.clone(), window, cx))
 }
 
 // The tab strip's context menu for the right-clicked handle; each row finds its tab again by
@@ -9975,15 +10009,6 @@ fn unsaved_detail(binding: Option<&FileBinding>) -> String {
     match file.and_then(Path::file_name) {
         Some(name) => format!("Changes to {} are not saved.", name.to_string_lossy()),
         None => "Its SQL is not saved anywhere.".to_owned(),
-    }
-}
-
-// The sentence naming the `n` unapplied value panel drafts that `verb` drops; None for none.
-fn draft_detail(verb: &str, n: usize) -> Option<String> {
-    match n {
-        0 => None,
-        1 => Some(format!("{verb} drops an unapplied value panel draft.")),
-        n => Some(format!("{verb} drops {n} unapplied value panel drafts.")),
     }
 }
 

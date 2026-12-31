@@ -76,10 +76,11 @@ fn the_title_pill_is_centred_and_opens_the_palette(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_queries_rail_button_opens_the_queries_mode(cx: &mut TestAppContext) {
+fn the_queries_rail_button_shows_the_panel_and_no_palette(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     click_id(cx, o.win, "rail-queries");
-    wait_real(cx, "the palette", |cx| present(cx, o.win, "palette-empty"));
+    assert!(present(cx, o.win, "queries-panel"));
+    assert!(!present(cx, o.win, "palette"));
 }
 
 #[gpui_kit::test]

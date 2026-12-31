@@ -25,6 +25,9 @@ impl Shell {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.end_for_quit(cx));
         }
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.ai_queue_typed(cx));
+        }
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
         order.sort_by_key(|&ix| self.active != Some(ix));
         let mut jobs: Vec<Job> = Vec::new();
@@ -183,6 +186,7 @@ impl Shell {
             self.start_team(ws.dir(), window, cx);
             // Changes to the files went unheard while the window closed.
             self.reread_workspace_files(window, cx);
+            self.check_put_off(window, cx);
         }
         self.sync_links(cx);
         cx.notify();
