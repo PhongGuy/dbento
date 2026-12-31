@@ -49,8 +49,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the bench's config and report",
     ),
     ("dbento-app/src/drafts.rs", 2, STATE),
+    ("dbento-app/src/file_lock.rs", 2, LOCK),
     ("dbento-app/src/keymap.rs", 1, STATE),
     ("dbento-app/src/persist.rs", 1, STATE),
+    ("dbento-app/src/session_share.rs", 1, STATE),
     (
         "dbento-app/src/team.rs",
         1,

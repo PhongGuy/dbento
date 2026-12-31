@@ -2,8 +2,9 @@
 //! adds whole rows, and copy and Delete act on all of it.
 use crate::support::{self, Opened, launched};
 use dbento_app::grid::GridSelection;
-use dbento_app::results_pane::ResultsPane;
+use dbento_app::results_pane::{ResultsPane, row_pitch};
 use dbento_core::RelationKind;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::table::{TableDelegate as _, TableSelection, TableState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -214,4 +215,78 @@ fn the_row_count_matches_the_listed_rows() {
     for sel in cases {
         assert_eq!(sel.row_count(), sel.rows().len(), "{sel:?}");
     }
+}
+
+/// Shift+click limits the range to the rows shown then; Ctrl+click on a standing range keeps the
+/// limit it has.
+#[gpui_kit::test]
+fn a_clicked_range_is_limited_to_the_rows_shown_then(cx: &mut TestAppContext) {
+    let o = browse(cx, "");
+    select(cx, &o, 0, 1);
+    click_cell(cx, o.win, 2, 2, Modifiers::shift());
+    let range = |cx: &mut TestAppContext| {
+        table(cx, &o)
+            .read_with(cx, |t, _| t.delegate().range.clone())
+            .expect("a range stands")
+    };
+    let mut wanted = GridSelection::new((0, 2), (2, 3));
+    wanted.limit_to(4);
+    assert_eq!(range(cx), wanted);
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    click_cell(cx, o.win, 3, 1, ctrl);
+    wanted.toggle_row(3);
+    assert_eq!(range(cx), wanted);
+}
+
+/// How many cells the grid paints as selected.
+fn marked(cx: &mut TestAppContext, o: &Opened) -> usize {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        let mark = cx.theme().primary.opacity(0.2);
+        let quads = w.painted_quads();
+        quads
+            .iter()
+            .filter(|q| q.background.as_solid() == Some(mark))
+            .count()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_row_past_the_limit_is_not_tinted_unless_added(cx: &mut TestAppContext) {
+    let o = browse(cx, "");
+    let table = table(cx, &o);
+    let mut range = GridSelection::new((0, 2), (3, 3));
+    let set = |cx: &mut TestAppContext, range: &GridSelection| {
+        table.update(cx, |t, cx| {
+            t.delegate_mut().range = Some(range.clone());
+            cx.notify();
+        });
+    };
+    let none = marked(cx, &o);
+    set(cx, &range);
+    assert_eq!(marked(cx, &o) - none, 8, "four rows of two cells");
+    range.limit_to(3);
+    set(cx, &range);
+    assert_eq!(marked(cx, &o) - none, 6, "the fourth loaded row came later");
+    range.toggle_row(3);
+    set(cx, &range);
+    assert_eq!(marked(cx, &o) - none, 10, "added whole, gutter included");
+}
+
+/// The list reports its viewport and its whole height, not a row's; two drawn cells tell the truth.
+#[gpui_kit::test]
+fn the_row_pitch_is_the_distance_between_two_drawn_rows(cx: &mut TestAppContext) {
+    let o = browse(cx, "");
+    let list = table(cx, &o).read_with(cx, |t, _| t.vertical_scroll_handle.clone());
+    let apart = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            f32::from(w.find("cell-3-1").bounds().top() - w.find("cell-2-1").bounds().top())
+        })
+        .unwrap();
+    let pitch = row_pitch(&list, 4).expect("the list has been laid out");
+    assert!((pitch - apart).abs() < 0.01, "{pitch}, {apart}");
+    assert_eq!(row_pitch(&list, 0), None);
+    assert_eq!(row_pitch(&Default::default(), 4), None);
 }

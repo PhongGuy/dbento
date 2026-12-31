@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::arrange::catch_up;
 use crate::support::{click_id, label_of, opened, present};
 use dbento_app::results::{ResultLedger, ResultStore};
 use dbento_app::results_pane::displayed;
@@ -213,6 +214,10 @@ fn the_ledger_follows_push_sort_and_drop() {
     let (_, more) = support::batches("SELECT 1 AS x");
     s.push(more.into_iter().next().unwrap());
     assert_eq!(s.rows(), 5001);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    let waiting = ledger.total();
+    catch_up(&mut s);
+    assert!(ledger.total() > waiting, "the grown order is charged");
     assert_eq!(ledger.total(), s.heap_bytes() as u64);
     s.clear_local_sort();
     assert_eq!(ledger.total(), s.heap_bytes() as u64);

@@ -103,7 +103,9 @@ impl Stakes {
         let tabs = || self.tabs.iter();
         let staged: usize = tabs().filter_map(|t| t.edits).map(|(_, n)| n).sum();
         let drafts = tabs().map(|t| t.drafts.len()).sum();
-        let fields = tabs().map(|t| t.fields.len()).sum();
+        let fields: Vec<_> = (tabs().flat_map(|t| &t.fields))
+            .map(|f| f.name.as_str())
+            .collect();
         let lost = tabs().filter(|t| t.unkept.is_some()).count();
         let running: Vec<String> = (tabs().filter(|t| t.run.is_some()))
             .map(|t| t.title.clone())
@@ -140,7 +142,7 @@ impl Stakes {
         let mut parts = Vec::new();
         parts.extend((staged > 0).then(|| discard_drops(verb, staged)));
         parts.extend(draft_detail(verb, drafts));
-        parts.extend(field_detail(verb, fields));
+        parts.extend(field_detail(verb, &fields));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         let form = || format!("{verb} drops unsaved changes in the connection form.");
         parts.extend(self.form.then(form));
@@ -199,7 +201,7 @@ impl Shell {
         let fields: Vec<_> = (self.tabs.iter())
             .map(|tab| settle(tab, window, cx))
             .collect();
-        let unkept = self.write_drafts(Vec::new(), cx);
+        let unkept = self.write_drafts(Vec::new(), window, cx);
         let tabs = (self.tabs.iter().zip(fields))
             .map(|(tab, fields)| {
                 let mut risk = self.tab_risk(tab, fields, cx);

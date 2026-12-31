@@ -1,17 +1,19 @@
 //! An open cell editor or record field and a filter over the loaded rows. A filter needs a result
 //! that is no browsed table and an editor needs one that is, so they meet only where the SQL is
-//! edited under an open editor. The first letter asks then, and no text lands on another row.
+//! edited under an open editor. The filter waits then until Enter asks, and no text lands on
+//! another row.
 use crate::open_editors::{
     T_SQL, clicked, field, inspected, inspector_form, staged, type_in_field, type_in_inspector,
 };
 use crate::support::filter::{FIELD, pane, selection, typed};
 use crate::support::loaded_filter::{narrow, rest, shown};
-use crate::support::{Opened, click_id, exec, label_of, opened, present, wait_real};
+use crate::support::{Opened, click_id, exec, label_of, launched, opened, present, wait_real};
 use dbento_app::results_pane::{ResultView, ResultsPane};
 use dbento_app::tab_model::Fence;
-use dbento_core::{EditValue, RelationRef};
+use dbento_core::{EditValue, RelationKind, RelationRef};
 use gpui_kit::component::table::TableSelection;
-use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, Window};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, Window, px};
 
 fn on_pane<R>(
     cx: &mut TestAppContext,
@@ -124,31 +126,59 @@ fn type_letter(cx: &mut TestAppContext, o: &Opened) {
     cx.simulate_input(o.win, "a");
     cx.run_until_parked();
 }
+fn enter(cx: &mut TestAppContext, o: &Opened) {
+    cx.simulate_keystrokes(o.win, "enter");
+    cx.run_until_parked();
+}
 fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "confirm-detail")
 }
-const DROPS: &str = "Filtering drops text in an open field that cannot be staged.";
+fn waits(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    label_of(cx, o.win, "column-filter-waits")
+}
+fn column(what: Open) -> &'static str {
+    match what {
+        Open::Cell | Open::Record => "name",
+        Open::Inspector | Open::InspectorValid => "pic",
+    }
+}
+fn drops(what: Open) -> String {
+    let column = column(what);
+    format!("Filtering drops text in the open field \"{column}\" that cannot be staged.")
+}
+fn waits_for(what: Open) -> String {
+    let column = column(what);
+    format!("Press Enter in the filter to drop the text in \"{column}\".")
+}
 
 #[gpui_kit::test]
-fn the_first_letter_asks_about_open_text_and_keep_takes_it_back(cx: &mut TestAppContext) {
+fn a_filter_waits_for_open_text_until_enter_asks(cx: &mut TestAppContext) {
     for what in OPEN {
         let o = left_open(cx, what);
         let before = text(cx, &o, what);
         type_letter(cx, &o);
-        assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{what:?}");
+        // The second letter follows at once, as in fast typing.
+        cx.simulate_input(o.win, "b");
         rest(cx);
-        assert_eq!(shown(cx, &o), 2, "{what:?}: nothing lands meanwhile");
+        assert_eq!(question(cx, &o), None, "{what:?}: typing asks nothing");
+        assert_eq!(typed(cx, &o), "ab", "{what:?}: every letter stands");
+        assert_eq!(waits(cx, &o), Some(waits_for(what)), "{what:?}");
+        assert_eq!((shown(cx, &o), staged(cx, &o)), (2, 0), "{what:?}");
+        assert_eq!(text(cx, &o, what), before, "{what:?}: the text too");
+        enter(cx, &o);
+        assert_eq!(question(cx, &o), Some(drops(what)), "{what:?}");
         click_id(cx, o.win, "discard-keep");
         rest(cx);
         assert_eq!(question(cx, &o), None, "{what:?}");
-        assert_eq!(typed(cx, &o), "", "{what:?}: the letter is gone");
-        assert_eq!(text(cx, &o, what), before, "{what:?}: the text is not");
+        assert_eq!(typed(cx, &o), "ab", "{what:?}: Keep keeps both");
+        assert_eq!(text(cx, &o, what), before, "{what:?}: Keep keeps both");
         assert_eq!((shown(cx, &o), staged(cx, &o)), (2, 0), "{what:?}");
         assert_eq!(label_of(cx, o.win, "notice"), None, "{what:?}");
         // The filter field has the keys again.
-        cx.simulate_input(o.win, "a");
+        cx.simulate_input(o.win, "c");
         cx.run_until_parked();
-        assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{what:?}: again");
+        assert_eq!(typed(cx, &o), "abc", "{what:?}");
+        assert_eq!(waits(cx, &o), Some(waits_for(what)), "{what:?}: still");
     }
 }
 
@@ -157,10 +187,12 @@ fn discard_filters_and_later_letters_ask_nothing(cx: &mut TestAppContext) {
     for what in OPEN {
         let o = left_open(cx, what);
         type_letter(cx, &o);
+        // Enter need not wait for the typing to rest.
+        enter(cx, &o);
         click_id(cx, o.win, "discard-edits");
+        cx.run_until_parked();
         assert_eq!(text(cx, &o, what), None, "{what:?}");
-        assert_eq!(typed(cx, &o), "a", "{what:?}: the letter stands");
-        rest(cx);
+        assert_eq!((typed(cx, &o), waits(cx, &o)), ("a".into(), None));
         assert_eq!(shown(cx, &o), 1, "{what:?}: it filters");
         assert_eq!(label_of(cx, o.win, "notice"), None, "{what:?}: agreed to");
         cx.simulate_input(o.win, "a");
@@ -173,6 +205,131 @@ fn discard_filters_and_later_letters_ask_nothing(cx: &mut TestAppContext) {
     }
 }
 
+/// A filter with a mistake would drop the text for nothing.
+#[gpui_kit::test]
+fn enter_on_a_mistake_drops_no_text(cx: &mut TestAppContext) {
+    let o = left_open(cx, Open::Inspector);
+    on_pane(cx, &o, |p, w, cx| p.open_column_filter(0, w, cx));
+    cx.simulate_input(o.win, ">");
+    cx.run_until_parked();
+    assert_eq!(waits(cx, &o), None, "Enter would not filter");
+    enter(cx, &o);
+    assert!(present(cx, o.win, "column-filter-error"), "it says why");
+    assert_eq!(question(cx, &o), None);
+    assert_eq!(inspected(cx, &o), Some((2, "zz".into())));
+}
+
+/// A sound filter waits in one field, so Enter in the one with a mistake asks for it all the same,
+/// as the strip says.
+#[gpui_kit::test]
+fn enter_on_a_mistake_asks_for_the_filter_that_waits_beside_it(cx: &mut TestAppContext) {
+    let o = left_open(cx, Open::Inspector);
+    type_letter(cx, &o);
+    on_pane(cx, &o, |p, w, cx| p.open_column_filter(0, w, cx));
+    cx.simulate_input(o.win, ">");
+    cx.run_until_parked();
+    assert_eq!(waits(cx, &o), Some(waits_for(Open::Inspector)));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
+    click_id(cx, o.win, "discard-edits");
+    rest(cx);
+    assert_eq!((shown(cx, &o), inspected(cx, &o)), (1, None));
+    enter(cx, &o);
+    assert!(
+        present(cx, o.win, "column-filter-error"),
+        "then the mistake"
+    );
+}
+
+/// Leaving the field asks nothing, and Enter in any field asks for what waits in another.
+#[gpui_kit::test]
+fn a_waiting_filter_is_left_and_asked_for_from_another_field(cx: &mut TestAppContext) {
+    let o = left_open(cx, Open::Inspector);
+    type_letter(cx, &o);
+    on_pane(cx, &o, |p, w, cx| p.open_column_filter(0, w, cx));
+    rest(cx);
+    assert_eq!((question(cx, &o), shown(cx, &o)), (None, 2));
+    assert_eq!(waits(cx, &o), Some(waits_for(Open::Inspector)));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
+    click_id(cx, o.win, "discard-edits");
+    rest(cx);
+    assert_eq!((shown(cx, &o), inspected(cx, &o)), (1, None));
+}
+
+/// With the text gone Enter filters unasked, so nothing says that it would drop any.
+#[gpui_kit::test]
+fn the_strip_goes_with_the_text(cx: &mut TestAppContext) {
+    for what in OPEN {
+        let o = left_open(cx, what);
+        type_letter(cx, &o);
+        assert_eq!(waits(cx, &o), Some(waits_for(what)), "{what:?}");
+        on_pane(cx, &o, |p, w, cx| p.discard_editors(w, cx));
+        assert_eq!(waits(cx, &o), None, "{what:?}");
+        on_pane(cx, &o, |p, w, cx| p.open_column_filter(1, w, cx));
+        assert_eq!(typed(cx, &o), "a", "{what:?}: the filter is still typed");
+        enter(cx, &o);
+        assert_eq!((question(cx, &o), shown(cx, &o)), (None, 1), "{what:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_strip_takes_two_lines_at_most_in_a_narrow_window(cx: &mut TestAppContext) {
+    let o = left_open(cx, Open::Cell);
+    type_letter(cx, &o);
+    two_lines_at_480(cx, &o);
+}
+
+#[gpui_kit::test]
+fn the_strip_and_the_question_cut_a_long_name(cx: &mut TestAppContext) {
+    let name = "customer_".repeat(7)[..60].to_owned();
+    let table = format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, {name} TEXT); INSERT INTO t VALUES (1, 'b'), (2, 'a');"
+    );
+    let o = launched(cx, &table, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, T_SQL);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_cell(cx, &o, 0);
+    edit_sql(cx, &o);
+    type_letter(cx, &o);
+    let cut = |chars: usize| format!("{}\u{2026}", &name[..chars]);
+    let says = format!(
+        "Press Enter in the filter to drop the text in \"{}\".",
+        cut(16)
+    );
+    assert_eq!(waits(cx, &o), Some(says));
+    two_lines_at_480(cx, &o);
+    enter(cx, &o);
+    let says = format!(
+        "Filtering drops text in the open field \"{}\" that cannot be staged.",
+        cut(40)
+    );
+    assert_eq!(question(cx, &o), Some(says));
+}
+
+fn two_lines_at_480(cx: &mut TestAppContext, o: &Opened) {
+    let size = |cx: &mut TestAppContext, width: f32| {
+        crate::support::resize(cx, o, width);
+        let at = cx
+            .update_window(o.win, |_, w, cx| {
+                w.render_frame(cx);
+                w.try_find("column-filter-waits").map(|e| e.bounds())
+            })
+            .unwrap()
+            .expect("the strip");
+        assert!(at.right() <= px(width), "{at:?} is cut at {width}");
+        at.size
+    };
+    // The panes beside the grid leave it about 230 px at 480.
+    let (narrow, wide) = (size(cx, 480.), size(cx, 1_280.));
+    assert!(
+        narrow.height <= wide.height + px(4.),
+        "{narrow:?}, {wide:?}"
+    );
+}
+
 /// The filter needs no session, so a changed connection does not refuse the answer.
 #[gpui_kit::test]
 fn discard_filters_while_the_connection_is_fenced(cx: &mut TestAppContext) {
@@ -180,7 +337,8 @@ fn discard_filters_while_the_connection_is_fenced(cx: &mut TestAppContext) {
     let m = o.model(cx);
     m.update(cx, |m, cx| m.set_fence(Some(Fence::Gone), cx));
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)));
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), text(cx, &o, Open::Cell)), (1, None));
@@ -237,7 +395,7 @@ fn a_held_text_waits_for_an_editor_opened_meanwhile(cx: &mut TestAppContext) {
     assert_eq!((typed(cx, &o), question(cx, &o)), ("a".into(), None));
     cx.simulate_keystrokes(o.win, "enter");
     cx.run_until_parked();
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "Enter asks");
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)), "Enter asks");
     click_id(cx, o.win, "discard-keep");
     assert_eq!(typed(cx, &o), "a", "it stays typed");
     cx.simulate_keystrokes(o.win, "escape");
@@ -245,6 +403,7 @@ fn a_held_text_waits_for_an_editor_opened_meanwhile(cx: &mut TestAppContext) {
     assert_eq!((typed(cx, &o), question(cx, &o)), (String::new(), None));
     assert!(editing(cx, &o).is_some(), "taking it back moves no row");
     type_letter(cx, &o);
+    enter(cx, &o);
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), text(cx, &o, Open::Cell)), (1, None));
@@ -275,7 +434,9 @@ fn a_text_never_entered_does_not_filter_by_itself(cx: &mut TestAppContext) {
             assert_eq!(text(cx, &o, what), before, "{at}");
             assert_eq!(question(cx, &o), None, "{at}");
             type_letter(cx, &o);
-            assert_eq!(question(cx, &o).as_deref(), Some(DROPS), "{at}");
+            assert_eq!(waits(cx, &o), Some(waits_for(what)), "{at}");
+            enter(cx, &o);
+            assert_eq!(question(cx, &o), Some(drops(what)), "{at}");
         }
     }
 }
@@ -304,20 +465,20 @@ fn a_filter_that_lands_unasked_drops_the_text_with_a_notice(cx: &mut TestAppCont
     }
 }
 
-/// The ways to change a field other than typing ask as well.
+/// The ways to change a field other than typing wait as well.
 #[gpui_kit::test]
-fn a_paste_asks_as_a_letter_does(cx: &mut TestAppContext) {
+fn a_paste_waits_as_a_letter_does(cx: &mut TestAppContext) {
     let o = left_open(cx, Open::Cell);
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("a".into()));
     on_pane(cx, &o, |p, w, cx| p.open_column_filter(1, w, cx));
     cx.simulate_keystrokes(o.win, "secondary-v");
     cx.run_until_parked();
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
-    click_id(cx, o.win, "discard-keep");
-    assert_eq!(typed(cx, &o), "");
-    // Undo in the field brings the pasted text back, or nothing; neither filters unasked.
+    assert_eq!((question(cx, &o), typed(cx, &o)), (None, "a".into()));
+    assert_eq!(waits(cx, &o), Some(waits_for(Open::Cell)));
+    // Undo in the field takes the pasted text back and filters no more than the paste did.
     cx.simulate_keystrokes(o.win, "secondary-z");
     rest(cx);
+    assert_eq!((typed(cx, &o), waits(cx, &o)), (String::new(), None));
     assert_eq!(shown(cx, &o), 2);
     assert!(editing(cx, &o).is_some(), "the text stays");
 }
@@ -349,11 +510,12 @@ fn a_filter_asks_about_an_editor_out_of_view(cx: &mut TestAppContext) {
     assert!(present(cx, o.win, "cell-editor-away"), "the rows stand");
     // Both inputs live in the header now; the keys are the filter field's.
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Cell)));
     click_id(cx, o.win, "discard-keep");
     assert!(present(cx, o.win, "cell-editor-away"), "it stays open");
     assert_eq!(text(cx, &o, Open::Cell), Some((1, "typed".into())));
-    type_letter(cx, &o);
+    enter(cx, &o);
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), editing(cx, &o)), (299, None));
@@ -383,12 +545,13 @@ fn a_filter_asks_about_an_inspector_held_on_another_row(cx: &mut TestAppContext)
     click_id(cx, o.win, "cell-1-0");
     edit_sql(cx, &o);
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
     click_id(cx, o.win, "discard-keep");
     assert_eq!(inspected(cx, &o), Some((2, "zz".into())));
     assert_eq!(inspected_id(cx, &o).as_deref(), Some("1"), "its own row");
     assert!(present(cx, o.win, "inspector-held"));
-    type_letter(cx, &o);
+    enter(cx, &o);
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     assert_eq!((shown(cx, &o), inspected(cx, &o)), (1, None));
@@ -412,7 +575,8 @@ fn a_form_kept_while_another_tab_was_shown_is_asked_about(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(inspected(cx, &o), Some((2, "zz".into())), "back");
     type_letter(cx, &o);
-    assert_eq!(question(cx, &o).as_deref(), Some(DROPS));
+    enter(cx, &o);
+    assert_eq!(question(cx, &o), Some(drops(Open::Inspector)));
     click_id(cx, o.win, "discard-edits");
     rest(cx);
     // The filter left no row selected; the next one picked is the one that moved in.
@@ -422,44 +586,57 @@ fn a_form_kept_while_another_tab_was_shown_is_asked_about(cx: &mut TestAppContex
     assert_eq!((staged(cx, &o), inspected(cx, &o)), (0, None));
 }
 
+/// The table's own SQL is asked for over the rows it already gave, so they are its rows again and
+/// take edits. Only the filter over them stands in the way, since it moves them.
 #[gpui_kit::test]
 fn a_filtered_result_opens_no_editor(cx: &mut TestAppContext) {
-    let o = clicked(cx, "");
-    edit_sql(cx, &o);
-    let m = o.model(cx);
-    narrow(cx, &m, 0, 1, "=a");
-    assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 2, w, cx)));
-    let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
-    let opens = cx.update_window(o.win, |_, w, cx| {
-        form.update(cx, |f, cx| f.begin_edit(1, w, cx))
-    });
-    assert!(!opens.unwrap(), "nor the record view");
+    for filtered in [false, true] {
+        let o = clicked(cx, "");
+        let m = o.model(cx);
+        let table = m.read_with(cx, |m, _| m.browse().cloned().unwrap());
+        edit_sql(cx, &o);
+        if filtered {
+            narrow(cx, &m, 0, 1, "=a");
+        }
+        let opens = on_pane(cx, &o, |p, w, cx| {
+            m.update(cx, |m, cx| m.set_browse(table, cx));
+            let cell = p.begin_edit(0, 2, w, cx);
+            p.finish_edit(false, false, w, cx);
+            let form = p.record_form().clone();
+            (cell, form.update(cx, |f, cx| f.begin_edit(1, w, cx)))
+        });
+        assert_eq!(opens, (!filtered, !filtered), "filtered: {filtered}");
+    }
 }
 
-/// Edits belong to result 0 of a browse. Another result filters beside it and takes none.
+/// A run of more than one result is no browse, so none of them takes edits, filtered or not.
 #[gpui_kit::test]
-fn a_filter_on_a_later_result_opens_no_editor_there(cx: &mut TestAppContext) {
+fn no_result_of_a_script_opens_an_editor(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     o.run(cx, "SELECT 1 AS a; SELECT 1 AS a UNION SELECT 2;");
     o.idle(cx);
     let m = o.model(cx);
     assert_eq!(m.read_with(cx, |m, _| m.results().len()), 2);
-    narrow(cx, &m, 1, 0, "=2");
-    let rows = m.read_with(cx, |m, _| {
-        [0, 1].map(|ix: usize| m.results()[ix].store.shown())
-    });
-    assert_eq!(rows, [1, 1], "the first result keeps its rows");
-    for stmt in [0, 1] {
-        let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
-        let opens = cx.update_window(o.win, |_, w, cx| {
-            form.update(cx, |f, cx| {
-                f.show(stmt, 0, w, cx);
-                f.begin_edit(0, w, cx)
-            })
-        });
-        assert!(!opens.unwrap(), "result {stmt}");
+    for filtered in [false, true] {
+        if filtered {
+            narrow(cx, &m, 1, 0, "=2");
+            let rows = m.read_with(cx, |m, _| {
+                [0, 1].map(|ix: usize| m.results()[ix].store.shown())
+            });
+            assert_eq!(rows, [1, 1], "the first result keeps its rows");
+        }
+        for stmt in [0, 1] {
+            let form = pane(cx, &o).read_with(cx, |p, _| p.record_form().clone());
+            let opens = cx.update_window(o.win, |_, w, cx| {
+                form.update(cx, |f, cx| {
+                    f.show(stmt, 0, w, cx);
+                    f.begin_edit(0, w, cx)
+                })
+            });
+            assert!(!opens.unwrap(), "result {stmt}, filtered: {filtered}");
+        }
+        assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 1, w, cx)));
     }
-    assert!(!on_pane(cx, &o, |p, w, cx| p.begin_edit(0, 1, w, cx)));
 }
 
 /// Down in a browsed table's field marks a cell, which closes an editor open on another one.

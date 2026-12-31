@@ -25,9 +25,11 @@ fn running(risks: &[TabRisk]) -> Vec<String> {
 
 // The sentences for the value panel drafts and the open fields that `verb` drops.
 fn typed_detail(verb: &str, risks: &[TabRisk]) -> [Option<String>; 2] {
+    let open = risks.iter().flat_map(|r| &r.fields);
+    let names: Vec<_> = open.map(|f| f.name.as_str()).collect();
     [
         draft_detail(verb, risks.iter().map(|r| r.drafts.len()).sum()),
-        field_detail(verb, risks.iter().map(|r| r.fields.len()).sum()),
+        field_detail(verb, &names),
     ]
 }
 

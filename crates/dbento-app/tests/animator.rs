@@ -194,3 +194,31 @@ fn cancel_stops_where_the_offset_stands() {
     assert!(a.is_settled());
     assert_eq!((a.offset(), a.target()), (shown, shown));
 }
+
+/// The caller moves the handle by the same, so the next sync finds the offset it wrote.
+#[test]
+fn a_shift_carries_a_running_motion_along() {
+    let t0 = Instant::now();
+    let (mut a, mut still) = (Animator::default(), Animator::default());
+    a.scroll_by(-78.0, MAX, t0);
+    still.scroll_by(-78.0, MAX, t0);
+    let y = a.step(t0 + ms(40));
+    still.step(t0 + ms(40));
+    a.shift(-260.0);
+    a.sync(y - 260.0);
+    assert!(!a.is_settled(), "the ease goes on");
+    assert_eq!((a.offset(), a.target()), (y - 260.0, -338.0));
+    let (moved, stayed) = (a.step(t0 + ms(70)), still.step(t0 + ms(70)));
+    assert!((moved - (stayed - 260.0)).abs() < 0.01, "{moved}, {stayed}");
+    assert_eq!(a.step(t0 + Animator::DURATION), -338.0);
+    assert!(a.is_settled());
+}
+
+#[test]
+fn a_shift_of_a_settled_offset_starts_no_motion() {
+    let mut a = Animator::default();
+    a.sync(-100.0);
+    a.shift(-52.0);
+    assert!(a.is_settled());
+    assert_eq!((a.offset(), a.target()), (-152.0, -152.0));
+}

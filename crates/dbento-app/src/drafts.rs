@@ -3,14 +3,21 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::drafts::claim::DraftOwner;
+use crate::file_lock::private_dir;
 use crate::persist::save_json;
 use crate::quit_save::report;
+
+pub use slot::{DraftSlot, Dropped, Moved, Why};
+
+pub mod claim;
+mod slot;
 
 /// How long a tab's text must rest before its draft is written.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -82,16 +89,29 @@ impl Draft {
     }
 }
 
-/// The drafts folder.
-#[derive(Debug, Clone, PartialEq)]
+// The file of one draft at one moment.
+enum OnDisk {
+    Missing,
+    Draft(Draft),
+    Unreadable,
+}
+
+/// The drafts folder, as one process sees it.
+#[derive(Debug, Clone)]
 pub struct Drafts {
     dir: PathBuf,
+    owner: Arc<DraftOwner>,
 }
 
 impl Drafts {
-    /// Drafts kept in `dir`, which is created on the first write.
+    /// Drafts kept in `dir`, which is created on the first claim or write.
     pub fn new(dir: PathBuf) -> Drafts {
-        Drafts { dir }
+        Drafts::with_owner(dir, DraftOwner::process())
+    }
+
+    /// As `new`, claiming for `owner`: to every other owner its claims are another process's.
+    pub fn with_owner(dir: PathBuf, owner: Arc<DraftOwner>) -> Drafts {
+        Drafts { dir, owner }
     }
 
     /// A fresh draft id, unique within and across runs, made only of `[0-9a-f-]`.
@@ -115,11 +135,7 @@ impl Drafts {
     /// `InvalidInput`.
     pub fn write(&self, draft: &Draft) -> io::Result<()> {
         let path = self.path_of(&draft.id).ok_or_else(invalid_id)?;
-        let mut folder = std::fs::DirBuilder::new();
-        folder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-        folder.create(&self.dir)?;
+        private_dir(&self.dir)?;
         // save_json's temporary file is 0600 and its rename replaces a link, never follows it.
         save_json(&path, draft)?;
         // Sync the folder so the rename itself survives a crash. The draft is already in place,
@@ -131,17 +147,28 @@ impl Drafts {
         Ok(())
     }
 
-    // Whether the file of `draft` already holds all of it but the time it was made.
-    fn holds(&self, draft: &Draft) -> bool {
-        let file = self.path_of(&draft.id).and_then(|path| read_regular(&path));
-        file.and_then(|text| serde_json::from_str::<Draft>(&text).ok())
-            .is_some_and(|kept| {
-                let saved_at_ms = draft.saved_at_ms;
-                Draft {
-                    saved_at_ms,
-                    ..kept
-                } == *draft
-            })
+    /// When draft `id` was made, None when it cannot be read.
+    pub fn saved_at_ms(&self, id: &str) -> Option<u64> {
+        self.read(id).map(|d| d.saved_at_ms)
+    }
+
+    fn read(&self, id: &str) -> Option<Draft> {
+        let path = self.path_of(id)?;
+        twice(|| read_draft(&path))
+    }
+
+    // What the file of draft `id` holds now.
+    fn on_disk(&self, id: &str) -> OnDisk {
+        let Some(path) = self.path_of(id) else {
+            return OnDisk::Unreadable;
+        };
+        let now = twice(|| match read_draft(&path) {
+            Some(draft) => Some(OnDisk::Draft(draft)),
+            None => (std::fs::symlink_metadata(&path).err())
+                .filter(|e| e.kind() == io::ErrorKind::NotFound)
+                .map(|_| OnDisk::Missing),
+        });
+        now.unwrap_or(OnDisk::Unreadable)
     }
 
     /// Removes draft `id`; a missing file is Ok. An invalid id is `InvalidInput`.
@@ -163,71 +190,13 @@ impl Drafts {
             .filter_map(|entry| {
                 let name = entry.ok()?.file_name().into_string().ok()?;
                 let id = name.strip_suffix(".json").filter(|id| valid_id(id))?;
-                read_regular(&self.dir.join(&name))
-                    .and_then(|text| serde_json::from_str::<Draft>(&text).ok())
+                let path = self.dir.join(&name);
+                twice(|| read_draft(&path))
                     .filter(|d| d.v == VERSION && d.id == id && d.workspace == workspace)
             })
             .collect();
         drafts.sort_by_key(|d| d.saved_at_ms);
         drafts
-    }
-}
-
-/// One tab's handle on its draft, ordering its writes and removals: each operation takes a
-/// number when made, and one that runs after a later operation was made does nothing.
-#[derive(Clone)]
-pub struct DraftSlot {
-    drafts: Drafts,
-    id: String,
-    latest: Arc<AtomicU64>,
-    io: Arc<Mutex<()>>,
-}
-
-impl DraftSlot {
-    /// The slot of draft `id` in `drafts`.
-    pub fn new(drafts: Drafts, id: String) -> DraftSlot {
-        DraftSlot {
-            drafts,
-            id,
-            latest: Arc::default(),
-            io: Arc::default(),
-        }
-    }
-
-    /// The draft id.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// An operation that writes `draft` unless a later one was made before it runs, or its file
-    /// already holds it: a write waits for the disk, and a quit has only so long.
-    pub fn write_later(&self, draft: Draft) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        self.op(move |drafts, _| match drafts.holds(&draft) {
-            true => Ok(()),
-            false => drafts.write(&draft),
-        })
-    }
-
-    /// An operation that removes the draft unless a later one was made before it runs.
-    pub fn remove_later(&self) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        self.op(|drafts, id| drafts.remove(id))
-    }
-
-    fn op(
-        &self,
-        f: impl FnOnce(&Drafts, &str) -> io::Result<()> + Send + 'static,
-    ) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        let me = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
-        let this = self.clone();
-        move || {
-            // The check and the file operation share one lock, so a newer operation cannot
-            // finish between them and then be undone.
-            let _io = this.io.lock().unwrap_or_else(|e| e.into_inner());
-            if this.latest.load(Ordering::SeqCst) != me {
-                return Ok(());
-            }
-            f(&this.drafts, &this.id)
-        }
     }
 }
 
@@ -246,6 +215,15 @@ fn since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+// Asks `read` once more when it fails, since a disk may fail once and be fine again.
+fn twice<T>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    read().or_else(read)
+}
+
+fn read_draft(path: &Path) -> Option<Draft> {
+    serde_json::from_str(&read_regular(path)?).ok()
 }
 
 // Reads `path` only when it is a regular file both before and after the open. As in core's
@@ -279,4 +257,22 @@ fn read_regular(path: &Path) -> Option<String> {
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::twice;
+
+    #[test]
+    fn a_failed_read_is_tried_once_more() {
+        for (works_at, got, tries) in [(1, Some(1), 1), (2, Some(2), 2), (3, None, 2)] {
+            let mut n = 0;
+            let read = || {
+                n += 1;
+                (n >= works_at).then_some(n)
+            };
+            assert_eq!(twice(read), got);
+            assert_eq!(n, tries);
+        }
+    }
 }

@@ -157,7 +157,9 @@ fn closing_the_window_with_edited_sql_keeps_it_without_asking(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn a_draft_that_cannot_be_written_holds_the_close_with_a_question(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
-    std::fs::write(AppPaths::in_dir(o.files.path()).drafts, "").unwrap(); // a file where the folder goes
+    let folder = AppPaths::in_dir(o.files.path()).drafts;
+    std::fs::remove_dir_all(&folder).unwrap(); // the open tab's lock file is in it
+    std::fs::write(&folder, "").unwrap(); // a file where the folder goes
     set(cx, o.win, &o.shell, 0, "SELECT 42");
     let mut v = VisualTestContext::from_window(o.win, cx);
     assert!(!v.simulate_close());
