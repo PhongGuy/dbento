@@ -2534,3 +2534,20 @@ fn an_older_requests_target_is_shown_masked() {
         "nothing is flagged, so the text is not judged"
     );
 }
+
+#[gpui_kit::test]
+fn the_side_bar_says_how_many_requests_wait(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let told = |cx: &mut TestAppContext| {
+        cx.update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("rail-approvals").description().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    let line = "Allow or deny data changes an AI asks for";
+    assert_eq!(told(cx).as_deref(), Some(line));
+    file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 1);
+    tick(cx);
+    assert_eq!(told(cx), Some(format!("1 waiting. {line}")));
+}

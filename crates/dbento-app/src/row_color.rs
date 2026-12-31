@@ -1,12 +1,15 @@
 //! How a folder's or connection's colour tag is drawn: its mark, and on its rows the muted fill,
 //! the guides over it and the ring that keeps a selected row visible among tinted ones.
 
-use dbento_core::Color;
+use dbento_core::{Color, ConnectionConfig};
 use gpui_kit::component::Theme;
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{App, Div, Hsla, Styled as _, div, px};
+use gpui_kit::{
+    AnyElement, App, Div, Hsla, InteractiveElement as _, IntoElement as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+};
 
-use crate::sidebar::tag_color;
+use crate::sidebar::{color_name, tag_color};
 
 // The strongest tint every text colour still reads on in both themes.
 const TINT: f32 = 0.12;
@@ -23,6 +26,41 @@ pub fn tag_mark(color: Option<Color>) -> Div {
         .flex_none()
         .rounded(px(2.))
         .when_some(color, |mark, c| mark.bg(tag_color(c)))
+}
+
+/// The colour tag of a connection named by something that can outlive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tag {
+    /// The connection has no colour.
+    None,
+    /// The connection's colour.
+    Color(Color),
+    /// The workspace no longer resolves the name.
+    Unknown,
+}
+
+impl Tag {
+    /// The tag of `conn`, the connection a name resolved to, if it did.
+    pub fn of(conn: Option<&ConnectionConfig>) -> Tag {
+        conn.map_or(Tag::Unknown, |c| {
+            c.effective_color().map_or(Tag::None, Tag::Color)
+        })
+    }
+}
+
+/// The tag's mark as element `(id, ix)`, labelled with the colour's name or "unknown". An unknown
+/// connection fails closed and reads as production; an untagged one only keeps the space.
+pub fn tag_dot(id: &'static str, ix: usize, tag: Tag) -> AnyElement {
+    let (label, color) = match tag {
+        Tag::Color(c) => (color_name(c), c),
+        Tag::Unknown => ("unknown", Color::Red),
+        Tag::None => return tag_mark(None).into_any_element(),
+    };
+    tag_mark(Some(color))
+        .id((id, ix))
+        .aria_label(label)
+        .test_support()
+        .into_any_element()
 }
 
 /// How a row shows the colour of its folder or connection.
