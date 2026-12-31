@@ -948,8 +948,8 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
-    /// The rows shown were loaded before this tab's last commit. Saving is off until a run replaces
-    /// them.
+    /// The rows shown were loaded before this tab's last commit, or may have been. Saving is off
+    /// until a run replaces them.
     behind_commit: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
@@ -3858,12 +3858,8 @@ impl TabModel {
     /// that statement did not end Failed or Skipped, and its loaded rows are not sorted, nor is a
     /// filter over them in force or on its way. Read-only and identity do not matter.
     pub fn browse_result(&self) -> bool {
-        let Some(state) = &self.browse else {
-            return false;
-        };
-        let last_run = self.run_text.as_ref().map(|(_, text)| text.trim());
         self.results.len() == 1
-            && last_run == Some(state.sql().trim())
+            && self.ran_browse()
             // One opened again after its close has no rows left to edit or continue.
             && !self.results[0].closed
             && !self.results[0].store.released()
@@ -3871,6 +3867,12 @@ impl TabModel {
             // Edits name rows by position, which a sort or filter over the loaded rows changes.
             && self.results[0].store.local_sort().is_none()
             && !self.first_holds_filter()
+    }
+
+    // Whether the last run, which may go on, is the browse's own.
+    fn ran_browse(&self) -> bool {
+        let last_run = self.run_text.as_ref().map(|(_, text)| text.trim());
+        (self.browse.as_ref()).is_some_and(|state| last_run == Some(state.sql().trim()))
     }
 
     /// The staged edits of the browse result.
@@ -4350,7 +4352,8 @@ impl TabModel {
         self.prompt.as_ref()
     }
 
-    /// Commits the open transaction; on success clears the edits and runs the browse again.
+    /// Commits the open transaction; on success clears the edits and runs the browse again, unless
+    /// the user started a run meanwhile.
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         // The prompt stays, so Roll back still ends the transaction.
         if self.fence.is_some() {
@@ -4839,18 +4842,22 @@ impl TabModel {
                         if let Some(relation) = relation {
                             cx.emit(BrowseEvent::Committed { changes, relation });
                         }
-                        m.behind_commit = m.run_id == m.finish_run;
+                        // Also for a run started meanwhile, which may have read the rows before
+                        // the commit: nothing tells.
+                        m.behind_commit = true;
                         // A table that waited for these edits shows now, in place of a re-run. One
                         // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
                             m.drop_questions(|a| matches!(a, Discard::Open(_)));
                             m.flush_browse(cx);
-                        } else if !m.leaves_browse()
+                        } else if m.leaves_browse() {
                             // The first run of a table on its way must not take what this commit
                             // would carry over.
-                            && m.behind_commit
-                            && let Some(state) = m.browse.clone()
-                        {
+                        } else if m.run_id != m.finish_run {
+                            if m.ran_browse() {
+                                m.notice = Some(ROWS_BEFORE_COMMIT.into());
+                            }
+                        } else if let Some(state) = m.browse.clone() {
                             m.kept_next = kept;
                             m.keep_next = true;
                             m.count_next = m.results.first().and_then(|r| match r.count {

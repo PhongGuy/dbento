@@ -815,11 +815,7 @@ fn a_field_opened_during_the_reload_is_asked_about(cx: &mut TestAppContext) {
     for keep in [true, false] {
         let (o, lock) = reloading(cx);
         // So that the notice below can only come from Keep.
-        o.model(cx).update(cx, |m, _| {
-            let (run_id, note) = (m.run_id(), "another notice".to_owned());
-            m.apply(Event::Unasked { run_id, note });
-        });
-        assert_eq!(said(cx, &o).as_deref(), Some("another notice"));
+        says_another(cx, &o);
         type_in_inspector(cx, &o);
         drop(lock);
         wait_real(cx, "the question", |cx| question(cx, &o).is_some());
@@ -929,9 +925,18 @@ fn a_table_that_does_not_open_after_a_commit_shows_the_committed_value(cx: &mut 
     assert_eq!(name.as_deref(), Some("q"));
 }
 
+fn says_another(cx: &mut TestAppContext, o: &Opened) {
+    o.model(cx).update(cx, |m, _| {
+        let (run_id, note) = (m.run_id(), "another notice".to_owned());
+        m.apply(Event::Unasked { run_id, note });
+    });
+    assert_eq!(said(cx, o).as_deref(), Some("another notice"), "set");
+}
 fn refuses_the_save(cx: &mut TestAppContext, o: &Opened, what: &str) {
     assert_eq!(staged(cx, o), 1, "{what}");
     let m = o.model(cx);
+    // So that the notice below can only come from the save.
+    says_another(cx, o);
     assert!(!m.update(cx, |m, cx| m.save(cx)), "{what}: refused");
     cx.run_until_parked();
     assert_eq!(said(cx, o).as_deref(), Some(ROWS_BEFORE_COMMIT), "{what}");
@@ -1055,4 +1060,43 @@ fn an_untouched_cell_lets_the_sql_of_a_table_run(cx: &mut TestAppContext) {
         assert_eq!(ends == sql, text.is_none(), "{text:?}: {ends}");
         assert_eq!(says.contains("did not open"), text.is_some(), "{says}");
     }
+}
+
+// The sort drops the table on its way and runs in its place, so the commit's run is not owed too.
+#[gpui_kit::test]
+fn a_sort_in_place_of_a_load_after_a_commit_runs_once(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", false);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.target_pending().is_some(), "u is still on its way");
+        assert!(m.set_sort(Some(Sort::new("name", false)), cx), "sorts");
+    });
+    o.wait_browse(cx, "SELECT *\nFROM main.t\nORDER BY name ASC, id ASC");
+    linger(cx);
+    assert_eq!(run_id(cx, &o), run + 1, "one run");
+    assert!(m.read_with(cx, |m, _| m.save_ready()), "its rows are new");
+}
+
+#[gpui_kit::test]
+fn a_filter_given_up_after_a_commit_leaves_saving_off(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", false);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.target_pending().is_some(), "u is still on its way");
+        assert!(m.apply_filter("id = ?", cx), "filters");
+    });
+    wait_real(cx, "the prompt for values", |cx| {
+        m.read_with(cx, |m, _| m.params_ask().is_some())
+    });
+    m.update(cx, |m, cx| m.answer_params(None, cx));
+    linger(cx);
+    assert_eq!(run_id(cx, &o), run, "the old rows");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+    refuses_the_save(cx, &o, "given up");
 }
