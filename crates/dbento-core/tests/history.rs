@@ -220,6 +220,23 @@ fn passing_the_byte_cap_keeps_at_most_the_byte_budget() {
 }
 
 #[test]
+fn a_try_append_never_waits_for_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_in(&dir);
+    let mut h = History::open(&path).unwrap();
+    let other = fs::File::open(&path).unwrap();
+    other.lock().unwrap();
+    let held = h.try_append(&entry("/ws", "lite", "SELECT 1", OK));
+    assert!(matches!(held, Err(HistoryError::Locked { .. })), "{held:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    // Other writers hold it shared.
+    other.unlock().unwrap();
+    other.lock_shared().unwrap();
+    h.try_append(&entry("/ws", "lite", "SELECT 2", OK)).unwrap();
+    assert_eq!(h.recent(&HistoryFilter::default(), 10).len(), 1);
+}
+
+#[test]
 fn a_held_lock_skips_compaction_with_locked_but_not_the_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_in(&dir);
