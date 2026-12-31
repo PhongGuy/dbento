@@ -521,6 +521,12 @@ pub fn start(
         saved.value.appearance,
         cx,
     );
+    // After the hooks that save, so a crash while they run still leaves its report.
+    cx.on_app_quit(|_| {
+        crate::crash::hook::quit();
+        async {}
+    })
+    .detach();
     if seeding {
         store.update(cx, |s, cx| {
             s.change(cx, |_| {});

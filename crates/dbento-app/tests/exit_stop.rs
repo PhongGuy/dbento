@@ -218,7 +218,7 @@ fn child_main_thread_panic() {
     let Some(dir) = child_dir("child_main_thread_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     let pid = start_proxy(&dir);
     // Caught here, not by libtest, so the probe is still alive while the pid is checked.
     let caught = std::panic::catch_unwind(fatal_panic);
@@ -239,6 +239,34 @@ fn a_panic_on_the_installing_thread_stops_the_proxy() {
     assert!(status.success() && out.contains("1 passed"), "{out}");
 }
 
+#[test]
+fn child_second_main_thread_panic() {
+    let Some(dir) = child_dir("child_second_main_thread_panic") else {
+        return;
+    };
+    dbento_app::exit::install_panic_hook(None);
+    start_proxy(&dir);
+    assert!(std::panic::catch_unwind(fatal_panic).is_err());
+    panic!("a second one, not caught");
+}
+
+#[test]
+fn a_second_panic_on_the_installing_thread_is_printed_and_no_proxy_is_left() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_second_main_thread_panic", dir.path());
+    let (status, out) = finish(&mut child, Duration::from_secs(30));
+    assert!(!status.success(), "{out}");
+    for payload in [
+        "a fatal panic on the installing",
+        "a second one, not caught",
+    ] {
+        assert!(out.contains(payload), "{payload}: {out}");
+    }
+    let pid = pid_within(&pid_file(dir.path()), Duration::ZERO).expect("the proxy ran");
+    gone_within(pid, Duration::from_secs(2), "the proxy is left running");
+}
+
 extern "C" fn cannot_unwind() {
     panic!("a panic inside an extern \"C\" function");
 }
@@ -248,7 +276,7 @@ fn child_extern_c_panic() {
     let Some(dir) = child_dir("child_extern_c_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     start_proxy(&dir);
     // Another thread, so only the cannot-unwind rule can make this panic fatal.
     let _ = std::thread::spawn(cannot_unwind).join();
@@ -283,7 +311,7 @@ fn child_caught_task_panic() {
     let Some(dir) = child_dir("child_caught_task_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     let pid = start_proxy(&dir);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

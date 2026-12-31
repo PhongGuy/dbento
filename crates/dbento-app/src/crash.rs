@@ -1,8 +1,10 @@
-//! What Dbento keeps of a crash, for a later start to show.
+//! What Dbento keeps of a crash, for a later start to show, and what it does as one happens.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod files;
+pub mod hook;
+pub mod writes;
 
 // Kept outside the app's state, since a panic hook on any thread must be able to read it.
 static ENABLED: AtomicBool = AtomicBool::new(true);

@@ -53,7 +53,7 @@ fn unread<T: Default>(path: &Path) -> Loaded<T> {
 }
 
 // The file's value, the default without a file, None when it does not parse.
-fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Option<T>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(T::default())),
