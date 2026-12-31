@@ -876,7 +876,7 @@ pub struct Shell {
     _os_appearance: Subscription,
     // The settings store; `appearance` mirrors its choice and its save failures become toasts.
     settings: Entity<SettingsStore>,
-    _settings_events: [Subscription; 2],
+    _settings_events: [Subscription; 3],
     // The update banner's redraws and the manual check's toast; empty without an updater.
     _update_events: Vec<Subscription>,
     _sidebar_events: Option<Subscription>,
@@ -963,6 +963,7 @@ impl Shell {
         let appearance = settings.read(cx).get().appearance;
         theme::apply(appearance, window.appearance(), window, cx);
         let settings_events = [
+            settings_store::follow_front(window, cx),
             cx.observe_in(&settings, window, |this, store, window, cx| {
                 let appearance = store.read(cx).get().appearance;
                 if this.appearance != appearance {
@@ -1005,7 +1006,8 @@ impl Shell {
                     cx,
                     ui::Notice {
                         text: format!(
-                            "settings.json could not be saved ({error}); changes last until quit"
+                            "settings.json could not be saved ({error}). The changes are not saved \
+                             yet; Dbento tries again with the next change."
                         ),
                         kind: ui::NoticeKind::Warning,
                     },
@@ -1317,6 +1319,9 @@ impl Shell {
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
         // drawn for a while, and nobody would clear what is typed into it then.
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.ai_commit_typed(window, cx));
+        }
         let form = self.drop_connection_form(window, cx);
         let team = self.drop_team_dialog(window, cx);
         if form || team || !open_work::held(window, cx).is_empty() {
@@ -2335,6 +2340,13 @@ impl Shell {
         Some(tab)
     }
 
+    // The next "Query N" number no tab has had.
+    fn take_number(&mut self) -> usize {
+        let n = self.next_query;
+        self.next_query += 1;
+        n
+    }
+
     // Gives `tab` the next "Query N" when nothing else names it: no file, origin or number.
     fn number_untitled(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
@@ -2342,8 +2354,7 @@ impl Shell {
         if bound || t.origin().is_some() || t.number().is_some() {
             return;
         }
-        let n = self.next_query;
-        self.next_query += 1;
+        let n = self.take_number();
         tab.update(cx, |t, cx| {
             t.set_number(n);
             cx.notify();
@@ -7003,8 +7014,11 @@ impl Shell {
                     .margin_top(top)
                     .on_close({
                         let view = view.clone();
-                        move |_, _, cx| {
-                            view.update(cx, |v, cx| v.cancel_recording(cx));
+                        move |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.cancel_recording(cx);
+                                v.ai_commit_typed(window, cx);
+                            });
                             let _ = shell.update(cx, |s, _| s.settings_view = None);
                         }
                     })
@@ -8081,6 +8095,12 @@ impl Shell {
                 .table
                 .is_some()
                 .then(|| relation_editor_height(window));
+            // Two texts of one tab come back with one number, which the first to open keeps.
+            let taken = |n| self.tabs.iter().any(|t| t.read(cx).number() == Some(n));
+            let number = match restored.number {
+                Some(n) if taken(n) => Some(self.take_number()),
+                number => number,
+            };
             tab.update(cx, |t, cx| {
                 if let Some(h) = height {
                     t.set_editor_height(h);
@@ -8088,7 +8108,7 @@ impl Shell {
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
                 }
-                if let Some(n) = restored.number {
+                if let Some(n) = number {
                     t.set_number(n);
                 }
                 let bound = file.is_some();

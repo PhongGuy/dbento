@@ -10,8 +10,8 @@ use dbento_app::settings_store::{self, SAVE_DELAY, SettingsStore};
 use dbento_app::theme::Appearance;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Role, TestAppContext, WindowBounds,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Role, TestAppContext, VisualTestContext,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -172,9 +172,7 @@ fn theme_and_density_segments_change_the_store_and_the_file(cx: &mut TestAppCont
         })
         .unwrap();
     assert_eq!(selected, Some(true));
-    cx.executor()
-        .advance_clock(SAVE_DELAY + Duration::from_millis(1));
-    cx.run_until_parked();
+    wait_save(cx);
     let text = std::fs::read_to_string(AppPaths::in_dir(d.files.path()).settings).unwrap();
     assert!(
         text.contains("\"compact\"") && text.contains("\"dark\""),
@@ -696,4 +694,95 @@ fn the_backgrounds_checkbox_changes_the_setting(cx: &mut TestAppContext) {
     assert!(!get(cx, &d).color_backgrounds);
     click_id(cx, d.win, "settings-color-backgrounds");
     assert!(get(cx, &d).color_backgrounds);
+}
+
+fn wait_save(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(SAVE_DELAY + Duration::from_millis(1));
+    cx.run_until_parked();
+}
+
+/// Saves `text` as another window would, and has this one look at the file.
+fn elsewhere(cx: &mut TestAppContext, d: &D, text: &str) {
+    std::fs::write(AppPaths::in_dir(d.files.path()).settings, text).unwrap();
+    d.store.update(cx, |s, cx| s.reread(cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn another_windows_change_never_refills_a_size_being_typed(cx: &mut TestAppContext) {
+    let d = dialog_over(cx, true, Some("{}"));
+    click_id(cx, d.win, "settings-nav-fonts");
+    focus_size(cx, &d, FontTarget::Ui);
+    press(cx, &d, "ctrl-a");
+    press(cx, &d, "backspace");
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "");
+    elsewhere(cx, &d, r#"{"ui_font":{"size":14},"grid_font":{"size":18}}"#);
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "", "emptied");
+    assert_eq!(size_text(cx, &d, FontTarget::Grid), "18", "not in use");
+    type_text(cx, &d, "1");
+    wait_save(cx);
+    elsewhere(cx, &d, r#"{"ui_font":{"size":14}}"#);
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "1", "half typed");
+    type_text(cx, &d, "5");
+    assert_eq!(get(cx, &d).ui_font.size, 15);
+    wait_save(cx);
+    // Typed out and saved, it follows the file again, as an unused field does.
+    elsewhere(cx, &d, r#"{"ui_font":{"size":13}}"#);
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "13");
+}
+
+#[gpui_kit::test]
+fn a_half_typed_size_never_undoes_another_windows_when_it_is_left(cx: &mut TestAppContext) {
+    let d = dialog_over(cx, true, Some("{}"));
+    let activate = |cx: &mut TestAppContext| {
+        cx.update_window(d.win, |_, w, _| w.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    };
+    // Only a window in front hears that a field was left.
+    activate(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
+    let path = AppPaths::in_dir(d.files.path()).settings;
+    let theirs = r#"{"ui_font":{"size":16}}"#;
+    let half_typed = |cx: &mut TestAppContext| {
+        focus_size(cx, &d, FontTarget::Ui);
+        press(cx, &d, "ctrl-a");
+        type_text(cx, &d, "1");
+        wait_save(cx);
+        elsewhere(cx, &d, theirs);
+        assert_eq!(size_text(cx, &d, FontTarget::Ui), "1");
+    };
+    for other_field in [true, false] {
+        half_typed(cx);
+        if other_field {
+            focus_size(cx, &d, FontTarget::Grid);
+        } else {
+            VisualTestContext::from_window(d.win, cx).deactivate_window();
+            cx.run_until_parked();
+        }
+        wait_save(cx);
+        assert_eq!(size_text(cx, &d, FontTarget::Ui), "16");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "unwritten");
+        activate(cx);
+    }
+    // Typed out, the same size is a choice.
+    half_typed(cx);
+    type_text(cx, &d, "2");
+    wait_save(cx);
+    assert_eq!(get(cx, &d).ui_font.size, 12);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("12"));
+}
+
+#[gpui_kit::test]
+fn a_reset_refills_a_size_being_typed(cx: &mut TestAppContext) {
+    let d = dialog_over(cx, true, Some(r#"{"ui_font":{"size":15}}"#));
+    click_id(cx, d.win, "settings-nav-fonts");
+    focus_size(cx, &d, FontTarget::Ui);
+    press(cx, &d, "ctrl-a");
+    press(cx, &d, "backspace");
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "");
+    d.store.update(cx, |s, cx| s.reset(cx));
+    cx.run_until_parked();
+    assert_eq!(size_text(cx, &d, FontTarget::Ui), "13");
 }

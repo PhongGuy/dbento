@@ -26,6 +26,8 @@ mod potluck;
 mod private;
 mod pull;
 mod push;
+#[cfg(unix)]
+mod quiet;
 mod refusal;
 mod runner;
 mod session;

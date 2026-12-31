@@ -89,8 +89,7 @@ fn commit(sb: &Sandbox, repo: &Path, text: &str) -> String {
 fn checked_out(rel: &str) -> Real {
     let sb = Sandbox::new();
     // For the clones of the sandbox alone.
-    let allow = "[protocol \"file\"]\n\tallow = always\n";
-    std::fs::write(sb.path().join("gitconfig"), allow).unwrap();
+    sb.configure("[protocol \"file\"]\n\tallow = always\n");
     sb.origin();
     sb.git(sb.path(), &["init", "-q", "-b", "main", "lib.src"]);
     let lib = sb.path().join("lib.src");

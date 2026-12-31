@@ -4,6 +4,7 @@
 
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
@@ -183,6 +184,99 @@ pub fn bounds(tree: &Value, id: &str) -> Rect {
         y: at("y"),
         w: at("w"),
         h: at("h"),
+    }
+}
+
+/// The accessible name of element `id`, if it is drawn.
+pub fn name<'a>(tree: &'a Value, id: &str) -> Option<&'a str> {
+    find_node(tree, id).and_then(|n| n["name"].as_str())
+}
+
+/// The visible index of the explorer row whose aria label is `aria`.
+pub fn row_named(tree: &Value, aria: &str) -> Option<usize> {
+    (0..500).find(|i| name(tree, &format!("tree-row-{i}")) == Some(aria))
+}
+
+async fn scroll_explorer(pilot: &Pilot, list: Rect, notches: i32) {
+    let at = json!({ "x": list.x + list.w / 2.0, "y": list.y + list.h / 2.0 });
+    pilot
+        .ok(
+            "scroll",
+            json!({ "target": at, "notches": notches, "notch_ms": 1, "settle_ms": 50 }),
+        )
+        .await;
+}
+
+/// Scrolls the explorer until the row labelled `aria` lies wholly inside the list, since a
+/// shared gate server can hold more databases than the virtualized tree draws at once and a
+/// click aims at the row's centre, which a clipped edge row may not show.
+pub async fn seek(pilot: &Pilot, aria: &str) -> (Value, usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let tree = pilot.ok("tree", json!({})).await;
+        assert!(Instant::now() < deadline, "row {aria} never showed: {tree}");
+        if find_node(&tree, "schema-tree").is_none() {
+            pilot.ok("wait", json!({ "ms": 50 })).await;
+            continue;
+        }
+        let list = bounds(&tree, "schema-tree");
+        // Down two notches while the row is undrawn, then one notch toward a clipped row.
+        let notches = match row_named(&tree, aria) {
+            None => 2,
+            Some(ix) => {
+                let row = bounds(&tree, &format!("tree-row-{ix}"));
+                if row.y < list.y - 0.5 {
+                    -1
+                } else if row.y + row.h > list.y + list.h + 0.5 {
+                    1
+                } else {
+                    return (tree, ix);
+                }
+            }
+        };
+        scroll_explorer(pilot, list, notches).await;
+    }
+}
+
+/// Opens the explorer row labelled `aria` unless it is open, and waits for its children.
+/// The app opens a lone or default schema by itself, and a click would close that one again.
+/// A row carries no expanded state, but an open one always has a child under it, if only its
+/// loading row, so that child is what tells.
+pub async fn open_row(pilot: &Pilot, aria: &str) {
+    let inside = [':', '/', '.'].map(|sep| format!("{aria}{sep}"));
+    let loading = format!("{aria}:loading");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut clicked, mut scrolled_from) = (None::<Instant>, None);
+    loop {
+        let (tree, ix) = seek(pilot, aria).await;
+        assert!(Instant::now() < deadline, "{aria} never opened: {tree}");
+        let below = name(&tree, &format!("tree-row-{}", ix + 1));
+        if below.is_some_and(|l| l != loading && inside.iter().any(|p| l.starts_with(p))) {
+            return;
+        }
+        let (row, list) = (
+            bounds(&tree, &format!("tree-row-{ix}")),
+            bounds(&tree, "schema-tree"),
+        );
+        // At the list's edge a child may just be undrawn: scroll until there is room for one,
+        // or until the row stays put because it is the last.
+        let room = row.y + 2.0 * row.h <= list.y + list.h + 0.5;
+        if below.is_none() && !room && scrolled_from != Some(row.y) {
+            scrolled_from = Some(row.y);
+            scroll_explorer(pilot, list, 1).await;
+            continue;
+        }
+        // If the app opened the row just before the click, the click closed it. It opens a row
+        // only once, so a row still closed well after the click is safe to click again.
+        let answered = clicked.is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        if below != Some(loading.as_str()) && answered {
+            let toggle = format!("tree-toggle-{ix}");
+            pilot
+                .ok("click", json!({ "target": { "id": [toggle] } }))
+                .await;
+            clicked = Some(Instant::now());
+        }
+        pilot.ok("wait", json!({ "ms": 50 })).await;
     }
 }
 
