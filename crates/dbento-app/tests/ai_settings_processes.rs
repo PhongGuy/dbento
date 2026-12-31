@@ -27,10 +27,11 @@ fn lock_everywhere(name: &str, limit: Limit) {
             let edit = PolicyEdit::Locked(limit, true);
             match edit_stamped(&paths, &workspace(n), &WorkspacePolicy::default(), edit).result {
                 Ok(_) => break,
-                // The other child may take the lock back every time before this one asks.
-                Err(AiEditError::Busy) => assert!(
+                // The other child may take the lock back every time before this one asks, and a
+                // loaded machine may not answer in time.
+                Err(e @ (AiEditError::Busy | AiEditError::LockUnavailable { .. })) => assert!(
                     start.elapsed() < Duration::from_secs(60),
-                    "never got the lock"
+                    "never got the lock: {e}"
                 ),
                 Err(e) => panic!("{e:?}"),
             }

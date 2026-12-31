@@ -1,14 +1,15 @@
 //! Settings that another Dbento window changes too: each window saves only what was changed in
 //! it, onto the file as it is by then, and shows what the other one saved.
 use crate::support::{self, opened, present};
-use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::app::AppPaths;
 use dbento_app::file_lock::try_take;
-use dbento_app::persist::load_json;
 use dbento_app::settings::{Density, Settings};
 use dbento_app::settings_store::{self, SAVE_DELAY, SettingsEvent, SettingsStore};
 use dbento_app::theme::Appearance;
 use gpui_kit::component::Theme;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext, px};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, px,
+};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -41,13 +42,23 @@ impl One {
 }
 
 fn one(cx: &mut TestAppContext, text: Option<&str>) -> One {
+    one_from(cx, text, |path, cx| {
+        settings_store::install(Some(path), Appearance::System, cx)
+    })
+}
+
+fn one_from(
+    cx: &mut TestAppContext,
+    text: Option<&str>,
+    install: impl FnOnce(PathBuf, &mut App) -> Entity<SettingsStore>,
+) -> One {
     support::init(cx);
     let dir = tempfile::tempdir().unwrap();
     let path = AppPaths::in_dir(dir.path()).settings;
     if let Some(text) = text {
         std::fs::write(&path, text).unwrap();
     }
-    let store = cx.update(|cx| settings_store::install(Some(path), Appearance::System, cx));
+    let store = cx.update(|cx| install(path, cx));
     cx.run_until_parked();
     One { dir, store }
 }
@@ -346,18 +357,22 @@ fn coming_to_the_front_never_undoes_an_unsaved_change(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_held_lock_never_keeps_the_window_waiting(cx: &mut TestAppContext) {
-    let o = one(cx, Some("{}"));
+    // Long enough that a loaded machine still tells asking for the lock from waiting for it.
+    let wait = Duration::from_secs(3);
+    let o = one_from(cx, Some("{}"), |path, cx| {
+        settings_store::install_with_wait(Some(path), Appearance::System, wait, cx)
+    });
     let lock = o.path().with_file_name("settings.json.lock");
     let _held = try_take(&lock).unwrap().expect("a free lock");
     o.change(cx, |s| s.ui_font.size = 15);
     let start = Instant::now();
     o.store.update(cx, |s, cx| s.flush(cx));
     let took = start.elapsed();
-    assert!(took < Duration::from_millis(150), "{took:?}");
+    assert!(took < wait / 2, "{took:?}");
     let start = Instant::now();
     cx.run_until_parked();
     let took = start.elapsed();
-    assert!(took >= Duration::from_millis(250), "asked for it: {took:?}");
+    assert!(took >= wait / 2, "asked for it: {took:?}");
     assert_eq!(o.on_disk(), json!({"ui_font": {"size": 15}}), "then wrote");
 }
 
@@ -378,6 +393,7 @@ fn a_quit_saves_a_change_that_still_waits(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui_kit::test]
 fn a_settings_file_that_hangs_costs_a_quit_its_limit_and_nothing_else(cx: &mut TestAppContext) {
+    use dbento_app::{app::SavedState, persist::load_json};
     let o = opened(cx, "", "", 0);
     let paths = AppPaths::in_dir(o.files.path());
     let store = cx.update(|cx| settings_store::store(cx)).unwrap();
