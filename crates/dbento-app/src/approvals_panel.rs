@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     ClipboardItem, Context, ElementId, EventEmitter, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, TestSupportExt,
-    Window, div,
+    Window, div, px,
 };
 
 use crate::approvals::{CliPath, Countdown, cli_hint, connect_command, countdown};
@@ -226,7 +226,13 @@ impl Render for ApprovalsPanel {
                     .into_any_element()
             })
             .collect();
-        let section = |title: &str| ui::panel_header(title, cx);
+        // Without buttons to make room for, a section's title wraps instead of losing its end.
+        let section = |id: &'static str, title: &'static str| {
+            let label = ui::section_label(title, cx).min_w_0();
+            ui::header_row(label.id(id).aria_label(title).test_support())
+                .h_auto()
+                .min_h(px(36.))
+        };
         // The command an AI client needs, with a button that copies it.
         let connect = self.workspace.as_deref().map(|dir| {
             let command = connect_command(&self.cli, dir);
@@ -290,13 +296,13 @@ impl Render for ApprovalsPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(section("Waiting for you"))
+            .child(section("approvals-section-waiting", "Waiting for you"))
             .children(pending)
             .children(no_pending)
-            .child(section("This session"))
+            .child(section("approvals-section-session", "This session"))
             .children(decided)
             .children(no_decided)
-            .child(section("Connect an AI client"))
+            .child(section("approvals-section-connect", "Connect an AI client"))
             .children(connect)
             .scrolls(ScrollbarAxis::Vertical);
         div()
