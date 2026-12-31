@@ -114,7 +114,13 @@ fn every_catch_is_listed_with_its_thread() {
 
 /// What makes the UI kit parse Markdown. It does so on the main thread, and catches the panics
 /// its parser is known for, which would end the app instead.
-const MARKDOWN: [&str; 4] = ["TextView", "hover_provider", "documentation", "diagnostics"];
+const MARKDOWN: [&str; 5] = [
+    "TextView",
+    "markdown(",
+    "hover_provider",
+    "documentation",
+    "diagnostics",
+];
 
 #[test]
 fn the_app_gives_the_ui_kit_no_markdown_to_parse() {
