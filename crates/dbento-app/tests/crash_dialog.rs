@@ -130,6 +130,25 @@ fn the_keyboard_reaches_every_button_and_enter_opens_nothing_unasked(cx: &mut Te
     assert_eq!(cx.opened_url(), Some(report(3).issue_url()));
 }
 
+// On Linux a screen reader takes the name of a label from its value.
+#[gpui_kit::test]
+fn every_text_has_a_value_to_read_out(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    seed(files.path(), "a", &report(3).with_stack(long()));
+    let win = window(cx, files.path());
+    click_id(cx, win, "crash-report");
+    for id in [
+        "crash-banner-text",
+        "crash-dialog-sends",
+        "crash-dialog-text",
+        "crash-dialog-cut",
+    ] {
+        let label = label_of(cx, win, id).expect(id);
+        let value = cx.update_window(win, |_, w, _| w.find(id).value().map(str::to_owned));
+        assert_eq!(value.unwrap(), Some(label), "{id}");
+    }
+}
+
 #[gpui_kit::test]
 fn one_cut_line_is_told_as_one(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();

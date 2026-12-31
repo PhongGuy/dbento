@@ -239,6 +239,8 @@ fn report_view(shown: &Shown, notice: &Entity<CrashNotice>, cx: &App) -> AnyElem
     let text = div()
         .id("crash-dialog-text")
         .role(Role::Label)
+        // AT-SPI names a Label by its value.
+        .aria_value(shown.text.clone())
         .aria_label(shown.text.clone())
         .test_support()
         .w_full()
