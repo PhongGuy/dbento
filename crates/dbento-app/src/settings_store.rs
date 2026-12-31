@@ -10,6 +10,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
 };
 
+use crate::crash::{self, writes::InFlight};
 use crate::persist::LOCK_WAIT;
 use crate::quit_save::{Job, report};
 use crate::settings::{self, Settings};
@@ -28,6 +29,9 @@ const SECOND_LOOK: Duration = Duration::from_millis(300);
 pub enum SettingsEvent {
     /// A write failed; holds the I/O error text. Emitted at most once per session.
     SaveFailed(String),
+    /// A save that [`SettingsStore::set_crash_reports`] started failed; holds the I/O error text.
+    /// Emitted every time, since the next start would go against what the user chose.
+    CrashReportsNotSaved(String),
 }
 
 /// The user's settings, owned by one entity installed as a global.
@@ -65,6 +69,18 @@ impl SettingsStore {
         self.save_later(cx);
     }
 
+    /// Turns crash reports on or off. The crash hook is told first, before any of the save, which
+    /// starts at once in the background: a crash inside the save delay would lose the choice. A
+    /// failure emits CrashReportsNotSaved, every time.
+    pub fn set_crash_reports(&mut self, on: bool, cx: &mut Context<Self>) {
+        crash::set_enabled(on);
+        self.change(cx, |s| s.crash_reports = on);
+        self.pending = None;
+        self.save(cx, |_, error, cx| {
+            cx.emit(SettingsEvent::CrashReportsNotSaved(error));
+        });
+    }
+
     /// Every known field to its default; unknown fields kept; saved like a change, over what
     /// another window set too.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
@@ -82,7 +98,7 @@ impl SettingsStore {
             // Replacing the task cancels the previous countdown, so a burst costs one write.
             self.pending = Some(cx.spawn(async move |this, cx| {
                 timer.await;
-                let _ = this.update(cx, |s, cx| s.save(cx));
+                let _ = this.update(cx, |s, cx| s.save(cx, Self::report));
             }));
         }
         cx.notify();
@@ -92,21 +108,31 @@ impl SettingsStore {
     /// is saved or the store is not writable. A failure emits SaveFailed (once).
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
-        self.save(cx);
+        self.save(cx, Self::report);
     }
 
     // Detached, so a change made meanwhile starts its countdown without losing this outcome.
-    fn save(&self, cx: &mut Context<Self>) {
+    // `failed` tells the error.
+    fn save(
+        &self,
+        cx: &mut Context<Self>,
+        failed: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
         let Some(file) = self.file.clone().filter(|f| !f.settled()) else {
             return;
         };
-        let job = cx.background_spawn(async move { file.save() });
+        // Counted from here on, so a crash waits for the save.
+        let in_flight = InFlight::start();
+        let job = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            file.save()
+        });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |s, cx| match saved {
                 Ok(Some(read)) => s.show(read, cx),
                 Ok(None) => {}
-                Err(e) => s.report(e.to_string(), cx),
+                Err(e) => failed(s, e.to_string(), cx),
             });
         })
         .detach();

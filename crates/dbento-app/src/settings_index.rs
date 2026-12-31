@@ -22,7 +22,7 @@ pub enum SettingsPage {
     Keyboard,
     /// What an AI client may tune about its own MCP limits.
     Ai,
-    /// The update checks.
+    /// The update checks and the crash reports.
     Updates,
 }
 
@@ -71,7 +71,7 @@ impl SettingsPage {
             SettingsPage::Ai => {
                 "What an AI client may change about its own MCP limits in this workspace."
             }
-            SettingsPage::Updates => "How Dbento finds new versions.",
+            SettingsPage::Updates => "New versions, and what happens after a crash.",
         }
     }
 
@@ -267,6 +267,13 @@ pub const ENTRIES: &[SettingEntry] = &[
         label: "Check now",
         description: "Look for a new version right away.",
         keywords: &["updates", "version", "manual"],
+    },
+    SettingEntry {
+        key: "crash-reports",
+        page: SettingsPage::Updates,
+        label: "Crash reports",
+        description: "After a crash, the next start offers a report you can read. Dbento sends nothing itself.",
+        keywords: &["crash", "error", "bug", "privacy"],
     },
 ];
 

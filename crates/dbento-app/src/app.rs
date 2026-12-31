@@ -47,6 +47,8 @@ pub struct AppPaths {
     pub ai_policy: PathBuf,
     /// The log of AI tuning attempts, one JSON object per line.
     pub ai_tuning: PathBuf,
+    /// The folder of crash reports and the locks of the runs that may write one.
+    pub crashes: PathBuf,
 }
 
 impl AppPaths {
@@ -80,6 +82,7 @@ impl From<StatePaths> for AppPaths {
             keymap: p.keymap,
             ai_policy: p.ai_policy,
             ai_tuning: p.ai_tuning,
+            crashes: p.crashes,
         }
     }
 }
@@ -520,6 +523,14 @@ pub fn start(
         saved.value.appearance,
         cx,
     );
+    // Before the window opens, which watches the notice.
+    crate::crash::notice::install(services.paths.crashes.clone(), &store, cx);
+    // After the hooks that save, so a crash while they run still leaves its report.
+    cx.on_app_quit(|_| {
+        crate::crash::hook::quit();
+        async {}
+    })
+    .detach();
     if seeding {
         store.update(cx, |s, cx| {
             s.change(cx, |_| {});
