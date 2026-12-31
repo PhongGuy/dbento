@@ -1,15 +1,22 @@
 //! The row that offers a crash report at the next start, and what each of its buttons does.
-use std::path::Path;
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::crash_hook::installed;
 use crate::support::crash_child::{Folders, child, until};
+use crate::support::rail::bounds;
 use crate::support::{self, centred_banner, click_id, label_of, present};
+use crate::update_arm::{IMAGE, prepare, rig_with};
 use dbento_app::app::AppPaths;
 use dbento_app::crash::files::{claim, report_path};
+use dbento_app::launch::Target;
 use dbento_app::theme::Appearance;
-use dbento_app::updates::{self, CheckResult, Offer, UpdateHooks};
-use dbento_app::{crash, settings_store};
+use dbento_app::updates::{self, CheckResult, Launcher, Offer, UpdateHooks};
+use dbento_app::{crash, quit_save, settings_store};
 use dbento_core::crash::{Place, Report, ThreadKind, write};
+use dbento_core::update::Relaunch;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 
@@ -207,6 +214,96 @@ fn the_update_row_waits_for_the_crash_row(cx: &mut TestAppContext) {
     assert!(!present(cx, win, "update-banner"));
     click_id(cx, win, "crash-dismiss");
     assert!(present(cx, win, "update-banner"));
+}
+
+// Above the side bar and the workspace, where one row takes the other's place.
+#[gpui_kit::test]
+fn a_failed_update_waits_for_the_crash_row_over_the_side_bar(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    seed(files.path(), RUN, &report(1));
+    let ws = files.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::write(ws.join("dbento.toml"), "dbento = 1\n").unwrap();
+    let updates = files.path().join("update-state.json");
+    let failed = r#"{"failed":{"version":"99.0.0","install":"/apps/a","at":"1-a"}}"#;
+    std::fs::write(&updates, failed).unwrap();
+    support::init(cx);
+    let hooks = UpdateHooks::none().with_install("/apps/a".into());
+    cx.update(|cx| updates::install(Some(updates), hooks, cx));
+    let target = Some(Target::Workspace(ws));
+    let (win, _) = support::start(cx, support::services(files.path()), target).unwrap();
+    let crashed = bounds(cx, win, "crash-banner");
+    assert!(!present(cx, win, "update-failure-banner"));
+    assert!(bounds(cx, win, "rail").top() >= crashed.bottom());
+    click_id(cx, win, "crash-dismiss");
+    let failed = bounds(cx, win, "update-failure-banner");
+    assert_eq!(failed.top(), crashed.top());
+    assert!(bounds(cx, win, "rail").top() >= failed.bottom());
+}
+
+/// Notes the kinds of the files in the crash folder when the new release is started.
+struct Starts {
+    crashes: PathBuf,
+    kinds: Rc<RefCell<Vec<OsString>>>,
+}
+impl Launcher for Starts {
+    fn restart(&self, _: &Path) -> std::io::Result<()> {
+        let files = std::fs::read_dir(&self.crashes)?;
+        let kinds = files.map(|f| f.unwrap().path().extension().unwrap().to_owned());
+        self.kinds.borrow_mut().extend(kinds);
+        Ok(())
+    }
+    fn start_installer(&self, _: &Path, _: &[OsString]) -> std::io::Result<()> {
+        panic!("it restarts")
+    }
+    fn start_again(&self) -> std::io::Result<()> {
+        panic!("the install worked")
+    }
+}
+
+#[gpui_kit::test]
+fn child_that_restarts_for_an_update(cx: &mut TestAppContext) {
+    let Some((dir, paths)) = child("child_that_restarts_for_an_update") else {
+        return;
+    };
+    let state = dir.join("state");
+    seed(&state, RUN, &report(1));
+    installed(&paths);
+    support::init(cx);
+    // In the order of `main`.
+    cx.update(quit_save::install);
+    let kinds = Rc::default();
+    let launcher = Rc::new(Starts {
+        crashes: paths.crashes.clone(),
+        kinds: Rc::clone(&kinds),
+    });
+    let then = Relaunch::Restart(IMAGE.into());
+    let r = rig_with(cx, then, None, false, |h| h.with_launcher(launcher));
+    let win = window(cx, &state);
+    assert!(present(cx, win, "crash-banner"));
+    prepare(cx, &r);
+    r.updates.update(cx, |u, cx| u.arm(cx));
+    // No job runs between the click and the quit, which restarts only once no window is open.
+    cx.update_window(win, |_, w, cx| {
+        w.click("crash-dismiss", cx);
+        w.remove_window();
+    })
+    .unwrap();
+    cx.quit();
+    assert_eq!(
+        *kinds.borrow(),
+        ["lock"],
+        "only this run's, which still lives"
+    );
+    assert_eq!(left(&state), 0, "a run that ended well leaves nothing");
+}
+
+// In a process of its own, since the hook that holds the run's lock is the whole process's.
+#[test]
+fn an_update_restart_leaves_no_crash_report_to_the_new_release() {
+    let f = Folders::new();
+    let ended = f.run("crash_notice", "child_that_restarts_for_an_update");
+    assert!(ended.status.success(), "{}", ended.out);
 }
 
 #[gpui_kit::test]
