@@ -11,8 +11,12 @@ use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
 use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
 use dbento_core::{ExplainMode, RelationKind, RelationRef, Sort};
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
+use gpui_kit::component::input::EditorState;
+use gpui_kit::test::{TestInput, TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityId, TestAppContext, Window,
+};
+use std::ops::Range;
 use std::time::Duration;
 
 const TITLE: &str = "Discard an unapplied value panel draft?";
@@ -71,6 +75,40 @@ fn typed(cx: &mut TestAppContext, parked: bool) -> Opened {
 fn type_note(cx: &mut TestAppContext, o: &Opened, text: &str) {
     select(cx, o, 0, NOTE);
     type_draft(cx, o, text);
+}
+// The first row's `note` with the input method's `text` after it, not committed yet.
+fn composing(cx: &mut TestAppContext, text: &str) -> (Opened, Entity<EditorState>) {
+    let o = browsing_v(cx, "");
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    select(cx, &o, 0, NOTE);
+    let e = draft(cx, &o).expect("a draft editor");
+    cx.update_window(o.win, |_, w, cx| e.update(cx, |e, cx| e.focus(w, cx)))
+        .unwrap();
+    let end = "plain".len();
+    compose(cx, &o, &e, Some(end..end), text);
+    assert!(e.read_with(cx, |e, _| e.is_composing()), "composing");
+    (o, e)
+}
+fn compose(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    e: &Entity<EditorState>,
+    at: Option<Range<usize>>,
+    text: &str,
+) {
+    cx.update_window(o.win, |_, w, cx| {
+        let handler = ElementInputHandler::new(Bounds::default(), e.clone());
+        TestInput::new(handler, w).compose_text(at, text, None, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+// Runs from the model, so no click takes the focus and ends the composition first.
+fn request_run(cx: &mut TestAppContext, o: &Opened) -> bool {
+    let ran = (o.model(cx)).update(cx, |m, cx| m.request_run("SELECT 'zz' AS n".into(), cx));
+    cx.run_until_parked();
+    ran
 }
 fn key(cx: &mut TestAppContext, o: &Opened, keys: &str) {
     let editor = (o.shell).read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
@@ -369,6 +407,39 @@ fn one_question_names_the_edits_and_the_draft(cx: &mut TestAppContext) {
     click_id(cx, o.win, "discard-keep");
     assert_eq!(texts(cx, &o), ["typed"]);
     assert_eq!(o.model(cx).read_with(cx, |m, _| m.edits().len()), 1);
+}
+
+#[gpui_kit::test]
+fn a_run_while_composing_asks_about_the_text(cx: &mut TestAppContext) {
+    let (o, _) = composing(cx, "ni");
+    let run = run_id(cx, &o);
+    assert!(!request_run(cx, &o), "it asks before it runs");
+    assert_eq!(question(cx, &o), Some(drops("Running")));
+    click_id(cx, o.win, "discard-keep");
+    cx.run_until_parked();
+    let left = (texts(cx, &o), run_id(cx, &o));
+    assert_eq!(left, (vec!["plainni".to_owned()], run));
+}
+
+#[gpui_kit::test]
+fn a_cancelled_composition_asks_nothing(cx: &mut TestAppContext) {
+    let (o, e) = composing(cx, "ni");
+    assert_eq!(texts(cx, &o), ["plainni"], "a text while composing");
+    compose(cx, &o, &e, None, "");
+    assert_eq!(e.read_with(cx, |e, _| e.value().to_string()), "plain");
+    assert!(texts(cx, &o).is_empty(), "nothing is left of it");
+    assert!(request_run(cx, &o), "it runs");
+    assert_eq!(question(cx, &o), None);
+}
+
+#[gpui_kit::test]
+fn closing_the_panel_while_composing_keeps_the_text(cx: &mut TestAppContext) {
+    let (o, _) = composing(cx, "ni");
+    toggle(cx, &o);
+    assert_eq!(texts(cx, &o), ["plainni"], "closed");
+    toggle(cx, &o);
+    let shown = draft(cx, &o).map(|e| e.read_with(cx, |e, _| e.value().to_string()));
+    assert_eq!(shown.as_deref(), Some("plainni"), "open again");
 }
 
 /// The next page adds rows below, so the changed row and its text stay and can be applied.

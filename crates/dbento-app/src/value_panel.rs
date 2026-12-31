@@ -188,11 +188,13 @@ struct Draft {
     opening: String,
     editor: Entity<EditorState>,
     dirty: bool,
+    // Whether an input method was still composing in the editor when it last notified.
+    composing: bool,
     // Its rows went while it was parked: it only waits to say so in the panel.
     lost: bool,
     check: DraftCheck,
     hidden: bool,
-    _changes: Subscription,
+    _changes: [Subscription; 2],
 }
 
 // What became of the followed tab's parked draft on a refresh.
@@ -1138,6 +1140,9 @@ impl ValuePanel {
                 this.draft_changed(cx);
             }
         });
+        let preedits = cx.observe(&editor, |this, editor, cx| {
+            this.preedit_changed(&editor, cx)
+        });
         self.editor = None;
         self.draft = Some(Draft {
             at,
@@ -1150,10 +1155,24 @@ impl ValuePanel {
             opening,
             editor,
             dirty: false,
+            composing: false,
             lost: false,
             check: DraftCheck::Fine,
-            _changes: changes,
+            _changes: [changes, preedits],
         });
+    }
+
+    // Follows text an input method has not committed, which the editor reports only by notifying.
+    // The notify after a composition counts too: a cancelled one takes its text back in silence.
+    fn preedit_changed(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        // A parked draft's editor still notifies, and is not the live one.
+        let Some(d) = self.draft.as_mut().filter(|d| d.editor == *editor) else {
+            return;
+        };
+        let composing = editor.read(cx).is_composing();
+        if std::mem::replace(&mut d.composing, composing) || composing {
+            self.draft_changed(cx);
+        }
     }
 
     // Re-checks the draft after each edit; any edit clears a refused Apply's error.
