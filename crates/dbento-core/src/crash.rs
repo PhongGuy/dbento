@@ -239,9 +239,12 @@ impl Report {
             let cut = all - own.len() - before.len();
             let mut text = self.text_of(own.len(), before.len());
             if cut > 0 {
-                let lines = if cut == 1 { "line" } else { "lines" };
+                let (lines, rest) = match cut {
+                    1 => ("line", "it"),
+                    _ => ("lines", "them all"),
+                };
                 text += &format!(
-                    "\n({cut} more {lines} did not fit in the link. Copy details has them all.)"
+                    "\n({cut} more {lines} did not fit in the link. Copy details has {rest}.)"
                 );
             }
             let url = format!("{form}&logs={}", encoded(&text));

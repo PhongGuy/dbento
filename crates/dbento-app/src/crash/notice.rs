@@ -1,26 +1,37 @@
 //! What a start offers of the crashes before it: one row with the newest report, to copy, to
-//! dismiss, or to never see again.
+//! dismiss, or to never see again, and the dialog that shows all of it before a browser opens.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dbento_core::crash::Report;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Global, IntoElement as _,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Subscription, TestSupportExt as _,
-    Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FontFeatures, Global,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    px,
 };
 
 use super::files::{self, Claimed};
+use crate::confirm::{
+    ChoiceStyle, DIALOG_WIDTH, capped, capped_top, footer, frame, title_row, with_keys,
+};
 use crate::quit_save::Job;
+use crate::scroll::ScrollArea as _;
 use crate::settings_store::SettingsStore;
+use crate::theme;
 use crate::ui::{self, Notice, NoticeKind};
 use crate::update_banner::{banner_row, label};
 
 /// What the row says: a report is all that is known of the crash.
 pub const CRASHED: &str = "Dbento crashed earlier. A report is ready.";
+
+/// What the dialog says of its Open GitHub button.
+pub const SENDS: &str = "Your browser sends this text to GitHub to fill in the form. \
+    Nothing is posted until you submit it.";
 
 /// The reports earlier runs left, while their row shows.
 pub struct CrashNotice {
@@ -121,7 +132,7 @@ impl CrashNotice {
         }
     }
 
-    // The row stays, since the paste may yet fail.
+    // The row stays here and after the browser, since the paste or the browser may yet fail.
     fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(report) = &self.report {
             cx.write_to_clipboard(ClipboardItem::new_string(report.text()));
@@ -147,7 +158,8 @@ impl CrashNotice {
 pub fn banner(cx: &App) -> Option<AnyElement> {
     let notice = global(cx)?;
     notice.read(cx).report()?;
-    let (copy, dismiss, never) = (notice.clone(), notice.clone(), notice);
+    let (report, copy) = (notice.clone(), notice.clone());
+    let (dismiss, never) = (notice.clone(), notice);
     let button =
         |id: &'static str, text: &'static str| ui::secondary(Button::new(id)).small().label(text);
     let row = banner_row("crash-banner", cx)
@@ -159,7 +171,10 @@ pub fn banner(cx: &App) -> Option<AnyElement> {
             CRASHED.to_owned(),
             cx.theme().foreground,
         ))
-        .child(button("crash-report", "Report on GitHub"))
+        .child(
+            button("crash-report", "Report on GitHub")
+                .on_click(move |_, window, cx| show_report(&report, window, cx)),
+        )
         .child(
             button("crash-copy", "Copy details")
                 .on_click(move |_, _, cx| copy.update(cx, |n, cx| n.copy(cx))),
@@ -173,4 +188,141 @@ pub fn banner(cx: &App) -> Option<AnyElement> {
                 .on_click(move |_, window, cx| never.update(cx, |n, cx| n.never(window, cx))),
         );
     Some(row.into_any_element())
+}
+
+/// What the dialog shows and hands over, made once as it opens: it stays right after the files
+/// or the row are gone.
+#[derive(Clone)]
+struct Shown {
+    text: SharedString,
+    link: String,
+    cut: Option<String>,
+}
+
+impl Shown {
+    fn of(report: &Report) -> Shown {
+        let cut = match report.lines_cut() {
+            0 => None,
+            1 => Some("1 stack line did not fit in the link. Copy details has it.".to_owned()),
+            n => Some(format!(
+                "{n} stack lines did not fit in the link. Copy details has them all."
+            )),
+        };
+        Shown {
+            text: report.text().into(),
+            link: report.issue_url(),
+            cut,
+        }
+    }
+}
+
+/// Opens the dialog with the whole report. Only its Open GitHub button opens the browser; that
+/// and Copy details remove the files, while Cancel and Escape leave them.
+fn show_report(notice: &Entity<CrashNotice>, window: &mut Window, cx: &mut App) {
+    let Some(shown) = notice.read(cx).report().map(Shown::of) else {
+        return;
+    };
+    let notice = notice.clone();
+    window.defer(cx, move |window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let frame = frame(dialog, DIALOG_WIDTH, None, cx);
+            let (shown, notice) = (shown.clone(), notice.clone());
+            capped(frame, capped_top(window), window, move |column, _, cx| {
+                column.child(report_view(&shown, &notice, cx))
+            })
+        });
+    });
+}
+
+fn report_view(shown: &Shown, notice: &Entity<CrashNotice>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let text = div()
+        .id("crash-dialog-text")
+        .role(Role::Label)
+        .aria_label(shown.text.clone())
+        .test_support()
+        .w_full()
+        .font_family(theme.mono_font_family.clone())
+        // The text as it is copied and sent: a ligature draws `<<` or `::` as something else.
+        .font_features(FontFeatures::disable_ligatures())
+        .text_size(theme.mono_font_size)
+        .child(shown.text.clone());
+    let says = label("crash-dialog-sends", SENDS.to_owned(), theme::dim(cx));
+    let cut = shown
+        .cut
+        .clone()
+        .map(|cut| label("crash-dialog-cut", cut, theme.foreground));
+    v_flex()
+        .id("crash-dialog")
+        .aria_label("Crash report")
+        .test_support()
+        .flex_1()
+        .min_h_0()
+        .child(title_row(None, "Crash report", cx).flex_none())
+        .child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .text_sm()
+                .child(div().flex_none().child(says))
+                .child(
+                    div()
+                        .id("crash-dialog-scroll")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(px(360.))
+                        .p_2()
+                        // Clear of the bar, which lies over the text.
+                        .pr_4()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme::code_edge(cx))
+                        .bg(theme::editor_fill(cx))
+                        .child(text)
+                        .scrolls(ScrollbarAxis::Vertical)
+                        .always_shown(),
+                )
+                .children(cut.map(|cut| div().flex_none().child(cut))),
+        )
+        .child(report_buttons(shown, notice, cx))
+        .into_any_element()
+}
+
+fn report_buttons(shown: &Shown, notice: &Entity<CrashNotice>, cx: &App) -> Div {
+    let (copied, copier) = (shown.text.clone(), notice.clone());
+    let copy = ui::secondary(Button::new("crash-dialog-copy"))
+        .label("Copy details")
+        .h(px(32.))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+            copier.update(cx, |n, cx| n.remove_files(cx));
+        });
+    let cancel = with_keys(
+        ui::secondary(Button::new("crash-dialog-cancel"))
+            .label("Cancel")
+            .h(px(32.)),
+        Some("Esc"),
+        ChoiceStyle::Neutral,
+        cx,
+    )
+    .on_click(|_, window, cx| window.close_dialog(cx));
+    let (link, opener) = (shown.link.clone(), notice.clone());
+    let open = Button::new("crash-dialog-open")
+        .primary()
+        .label("Open GitHub")
+        .h(px(32.))
+        .on_click(move |_, window, cx| {
+            cx.open_url(&link);
+            opener.update(cx, |n, cx| n.remove_files(cx));
+            window.close_dialog(cx);
+        });
+    footer(cx)
+        .child(copy)
+        .child(div().flex_1())
+        .child(cancel)
+        .child(open)
 }

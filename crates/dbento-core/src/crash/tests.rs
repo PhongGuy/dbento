@@ -230,7 +230,7 @@ fn one_line_that_is_cut_is_told_as_one() {
         .find(|r| r.lines_cut() == 1)
         .expect("a stack with one line too many");
     let logs = logs(&r.issue_url());
-    let said = "\n(1 more line did not fit in the link. Copy details has them all.)";
+    let said = "\n(1 more line did not fit in the link. Copy details has it.)";
     assert!(logs.ends_with(said), "{logs}");
 }
 
