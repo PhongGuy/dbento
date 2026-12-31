@@ -259,6 +259,8 @@ pub(crate) struct Temp {
     file: File,
     /// None once the file has moved.
     path: Option<TempPath>,
+    /// Whether there was a record at first, which is given up when it cannot be marked.
+    recorded: bool,
     record: Option<Record>,
 }
 
@@ -268,6 +270,7 @@ impl Temp {
         Self {
             file,
             path: Some(path),
+            recorded: record.is_some(),
             record,
         }
     }
@@ -315,10 +318,13 @@ impl Temp {
         };
         match moved {
             Ok(()) => {
-                if let Some(record) = self.record.take() {
-                    // Before the record goes: after a power cut both could be back, and a sweep
-                    // would remove the finished file. The file is there, so a failure is no error.
+                if self.recorded {
+                    // Before the record goes: a power cut that undoes the rename would leave the
+                    // finished file under its hidden name with nothing to tell the user of it. The
+                    // file has landed, so a failure is no error.
                     let _ = sync_folder(folder_of(to));
+                }
+                if let Some(record) = self.record.take() {
                     // Some disks move a file by a second name, and the first may stay.
                     let gone = fs::symlink_metadata(&old);
                     if gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {

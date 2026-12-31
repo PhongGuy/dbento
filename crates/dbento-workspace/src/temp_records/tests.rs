@@ -870,6 +870,21 @@ fn a_rename_is_synced_before_the_record_goes() {
 }
 
 #[test]
+fn a_landing_without_a_record_syncs_no_folder() {
+    let place = place();
+    let to = place.user.join("a.csv");
+    let landing = Landing::begin(&to, Over::Nothing, false).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let note = Rc::clone(&seen);
+    let landed = land_watched(landing, move |step, _| {
+        note.borrow_mut().push(step);
+        Ok(())
+    });
+    landed.unwrap();
+    assert_eq!(*seen.borrow(), [Step::TempSync, Step::Check, Step::Rename]);
+}
+
+#[test]
 fn the_steps_of_a_landing_keep_their_order() {
     let place = place();
     let (landing, _) = landing(&place, Over::Nothing);
@@ -990,16 +1005,25 @@ fn a_record_that_cannot_be_marked_goes_before_the_file_lands() {
         let record = only_record(&place);
         let copy = place.user.with_file_name("same-record");
         fs::hard_link(&record, &copy).unwrap();
-        let landed = land_watched(landing, move |step, _| {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let note = Rc::clone(&seen);
+        let landed = land_watched(landing, move |step, path| {
             if step == fails {
                 return Err(io::ErrorKind::StorageFull.into());
             }
-            if step == Step::Rename && record.exists() {
-                return Err(io::ErrorKind::Other.into());
+            if matches!(step, Step::Rename | Step::FolderSync) {
+                note.borrow_mut()
+                    .push((step, path.to_owned(), record.exists()));
             }
             Ok(())
         });
         landed.unwrap();
+        // Without a record nothing but the sync keeps the finished file from being hidden again.
+        let steps = [
+            (Step::Rename, to.clone(), false),
+            (Step::FolderSync, place.user.clone(), false),
+        ];
+        assert_eq!(*seen.borrow(), steps, "{fails:?}");
         assert_eq!(fs::read(&to).unwrap(), b"rows");
         assert_eq!(names(&place.user), ["a.csv"]);
         assert_eq!(names(&place.state), [""; 0], "{fails:?}");
