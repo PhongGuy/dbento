@@ -10,6 +10,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
 };
 
+use crate::crash::writes::InFlight;
 use crate::persist::LOCK_WAIT;
 use crate::quit_save::{Job, report};
 use crate::settings::{self, Settings};
@@ -100,7 +101,12 @@ impl SettingsStore {
         let Some(file) = self.file.clone().filter(|f| !f.settled()) else {
             return;
         };
-        let job = cx.background_spawn(async move { file.save() });
+        // Counted from here on, so a crash waits for the save.
+        let in_flight = InFlight::start();
+        let job = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            file.save()
+        });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |s, cx| match saved {

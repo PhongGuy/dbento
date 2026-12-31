@@ -24,12 +24,12 @@ fn leave() -> ! {
 }
 
 /// Has a main-thread panic end this child through [`leave`].
-fn leaves(dir: &Path) {
+pub(crate) fn leaves(dir: &Path) {
     LEFT.set(dir.join("left")).unwrap();
     exit::end_after_main_panic(leave);
 }
 
-fn left(dir: &Path) -> bool {
+pub(crate) fn left(dir: &Path) -> bool {
     dir.join("left").exists()
 }
 
