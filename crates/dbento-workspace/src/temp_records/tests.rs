@@ -92,7 +92,7 @@ fn only_record(place: &Place) -> PathBuf {
 }
 
 fn content(temp: &Path) -> String {
-    format!("dbento-temp 1\n{}\n", temp.to_str().unwrap())
+    format!("dbento-temp 1 w\n{}\n", temp.to_str().unwrap())
 }
 
 fn set_time(path: &Path, time: SystemTime) {
@@ -241,7 +241,12 @@ fn a_record_of_a_newer_version_is_kept_until_it_is_old() {
     let place = place();
     let temp = place.user.join(TEMP);
     fs::write(&temp, "rows").unwrap();
-    for first in ["dbento-temp 2", "dbento-temp 1 ", "something"] {
+    for first in [
+        "dbento-temp 2",
+        "dbento-temp 1",
+        "dbento-temp 1 ww",
+        "something",
+    ] {
         let text = format!("{first}\n{}\n", temp.to_str().unwrap());
         let record = place.left(&text, DAY);
         did_nothing(&place.records.sweep());
@@ -263,7 +268,9 @@ fn a_record_cut_off_halfway_goes_after_a_minute_and_its_file_stays() {
         "",
         "dbento",
         "dbento-temp 1",
-        "dbento-temp 1\n",
+        "dbento-temp 1 ",
+        "dbento-temp 1 w",
+        "dbento-temp 1 w\n",
         whole.trim_end(),
     ] {
         let record = place.left(text, 50 * SECOND);
@@ -582,6 +589,25 @@ mod unix {
     }
 
     #[test]
+    fn a_hidden_second_name_goes_and_the_export_stays_whole() {
+        let place = place();
+        let (landing, to) = landing(&place, Over::Nothing);
+        let temp = land_with_second_name(landing, &to);
+        let file = |path: &Path| {
+            let meta = fs::symlink_metadata(path).unwrap();
+            (meta.ino(), meta.nlink())
+        };
+        let (inode, _) = file(&to);
+        assert_eq!((file(&to), file(&temp)), ((inode, 2), (inode, 2)));
+        let swept = place.records.sweep();
+        assert_eq!((swept.removed, swept.kept.len()), (1, 0), "{swept:?}");
+        assert_eq!(names(&place.user), ["a.csv"]);
+        assert_eq!(file(&to), (inode, 1));
+        assert_eq!(fs::read(&to).unwrap(), b"rows");
+        assert_eq!(names(&place.state), [""; 0]);
+    }
+
+    #[test]
     fn a_hidden_name_that_cannot_be_looked_for_keeps_its_record() {
         let place = place();
         let (landing, _) = landing(&place, Over::Nothing);
@@ -856,6 +882,8 @@ fn the_steps_of_a_landing_keep_their_order() {
     landed.unwrap();
     let order = [
         Step::TempSync,
+        Step::Mark,
+        Step::MarkSync,
         Step::Check,
         Step::Rename,
         Step::FolderSync,
@@ -887,6 +915,141 @@ fn a_hidden_name_that_outlives_the_landing_keeps_its_record() {
     assert!(temp.exists() && to.exists(), "not two names");
     let record = only_record(&place);
     assert!(!is_locked(&record), "no sweep can look at it");
+}
+
+/// Lands and then undoes the rename and the removal of the record, as a power cut may. Returns the
+/// temporary name, which has the finished file again, and the record.
+fn land_and_lose_power(place: &Place, landing: Landing, to: &Path) -> (PathBuf, PathBuf) {
+    let (temp, record) = (landing.temp_path().to_owned(), only_record(place));
+    let saved = place.user.with_file_name("saved");
+    let (from, name) = (record.clone(), saved.clone());
+    let landed = land_watched(landing, move |step, _| {
+        if step == Step::Release {
+            fs::hard_link(&from, &name)?;
+        }
+        Ok(())
+    });
+    landed.unwrap();
+    fs::rename(to, &temp).unwrap();
+    fs::rename(&saved, &record).unwrap();
+    (temp, record)
+}
+
+#[test]
+fn a_finished_export_that_a_power_cut_hides_again_is_kept_whole() {
+    let place = place();
+    let (landing, to) = landing(&place, Over::Nothing);
+    let (temp, record) = land_and_lose_power(&place, landing, &to);
+    for age in [Duration::ZERO, 31 * DAY, 400 * DAY] {
+        set_time(&record, SystemTime::now() - age);
+        let kept = only_kept(place.records.sweep());
+        assert_eq!(kept.path, temp);
+        assert!(matches!(kept.why, KeptWhy::Finished), "{kept:?}");
+        assert_eq!(fs::read(&temp).unwrap(), b"rows", "after {age:?}");
+    }
+    let kept = only_kept(place.records.sweep());
+    place.records.told(&kept);
+    did_nothing(&place.records.sweep());
+    assert_eq!(names(&place.state), [""; 0], "listed for ever");
+    assert_eq!(fs::read(&temp).unwrap(), b"rows", "telling removed it");
+}
+
+#[test]
+fn only_the_mark_of_a_file_in_writing_lets_it_go() {
+    let mark = "dbento-temp 1 ".len();
+    for (state, goes) in [
+        (b'w', true),
+        (b'f', false),
+        (b'W', false),
+        (b' ', false),
+        (b'\n', false),
+        (0, false),
+        (0xff, false),
+    ] {
+        let place = place();
+        let (landing, to) = landing(&place, Over::Nothing);
+        let (temp, record) = land_and_lose_power(&place, landing, &to);
+        let mut text = fs::read(&record).unwrap();
+        text[mark] = state;
+        fs::write(&record, text).unwrap();
+        let swept = place.records.sweep();
+        assert_eq!(swept.removed, usize::from(goes), "{state}: {swept:?}");
+        assert_eq!(temp.exists(), !goes, "{state}");
+        if !goes {
+            assert!(matches!(only_kept(swept).why, KeptWhy::Finished), "{state}");
+        }
+    }
+}
+
+// The record could then only say that the finished file is a cut-off one.
+#[test]
+fn a_record_that_cannot_be_marked_goes_before_the_file_lands() {
+    for fails in [Step::Mark, Step::MarkSync] {
+        let place = place();
+        let (landing, to) = landing(&place, Over::Nothing);
+        let record = only_record(&place);
+        let copy = place.user.with_file_name("same-record");
+        fs::hard_link(&record, &copy).unwrap();
+        let landed = land_watched(landing, move |step, _| {
+            if step == fails {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            if step == Step::Rename && record.exists() {
+                return Err(io::ErrorKind::Other.into());
+            }
+            Ok(())
+        });
+        landed.unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"rows");
+        assert_eq!(names(&place.user), ["a.csv"]);
+        assert_eq!(names(&place.state), [""; 0], "{fails:?}");
+        assert_eq!(fs::read(&copy).unwrap(), b"", "it still names the file");
+    }
+}
+
+#[test]
+fn a_landing_refused_after_the_mark_leaves_nothing() {
+    let place = place();
+    let (landing, to) = landing(&place, Over::Nothing);
+    let target = to.clone();
+    let landed = land_watched(landing, move |step, _| {
+        if step == Step::MarkSync {
+            fs::write(&target, "mine")?;
+        }
+        Ok(())
+    });
+    assert!(
+        matches!(landed, Err(LandError::Exists { .. })),
+        "{landed:?}"
+    );
+    assert_eq!(names(&place.user), ["a.csv"]);
+    assert_eq!(names(&place.state), [""; 0]);
+    assert_eq!(fs::read(&to).unwrap(), b"mine");
+}
+
+#[test]
+fn a_finished_file_that_is_out_of_reach_ages_out() {
+    let place = place();
+    let temp = place.user.join(TEMP);
+    let text = content(&temp).replacen(" w\n", " f\n", 1);
+    let record = place.left(&text, 29 * DAY);
+    did_nothing(&place.records.sweep());
+    assert!(record.exists(), "its disk may only be unplugged");
+    place.left(&text, 31 * DAY);
+    did_nothing(&place.records.sweep());
+    assert!(!record.exists(), "kept for ever");
+}
+
+// Windows does not say how many names a file has, so there the hidden one is kept and told.
+#[cfg(not(unix))]
+#[test]
+fn a_finished_file_with_a_second_name_is_kept() {
+    let place = place();
+    let (landing, to) = landing(&place, Over::Nothing);
+    let temp = land_with_second_name(landing, &to);
+    let kept = only_kept(place.records.sweep());
+    assert_eq!(kept.path, temp);
+    assert_eq!(fs::read(&to).unwrap(), b"rows");
 }
 
 // An unplugged disk looks just like this, and the file is back when it is.

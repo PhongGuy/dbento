@@ -148,7 +148,7 @@ fn a_panic_takes_the_file_and_its_record_along() {
 // The empty folder is the mount point that is left when a disk is unplugged.
 #[cfg(unix)]
 #[test]
-fn a_disk_pulled_halfway_is_swept_once_it_is_back() {
+fn a_disk_pulled_halfway_is_looked_at_once_it_is_back() {
     for land in [false, true] {
         let place = place();
         let (user, away) = (place.dir.path().join("user"), place.dir.path().join("away"));
@@ -165,7 +165,15 @@ fn a_disk_pulled_halfway_is_swept_once_it_is_back() {
         assert_eq!(place.count("away"), 1);
         fs::remove_dir(&user).unwrap();
         fs::rename(&away, &user).unwrap();
-        assert_eq!(place.records.sweep().removed, 1, "land: {land}");
-        assert_eq!((place.count("user"), place.count("state")), (0, 0));
+        let swept = place.records.sweep();
+        // Once it was to land, the file is complete and only the user may delete it.
+        assert_eq!(swept.removed, usize::from(!land), "{swept:?}");
+        assert_eq!(swept.kept.len(), usize::from(land), "{swept:?}");
+        if let [kept] = &swept.kept[..] {
+            assert_eq!(fs::read(&kept.path).unwrap(), b"rows");
+            place.records.told(kept);
+        }
+        assert_eq!(place.count("user"), usize::from(land));
+        assert_eq!(place.count("state"), 0);
     }
 }

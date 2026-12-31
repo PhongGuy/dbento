@@ -3,10 +3,11 @@
 //!
 //! A record is one small file in Dbento's own folder. It names one temporary file and stays locked
 //! while that file is in use. A lock ends with its process, so an unlocked record means a leftover.
+//! It is marked before a finished file gets its real name, and a finished file is never removed.
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -20,8 +21,14 @@ pub(crate) const PREFIX: &str = ".dbento-export-";
 const RANDOM: usize = 16;
 
 const SUFFIX: &str = ".rec";
-/// The first line of a record. A newer format gets another one, which this version leaves alone.
-const FIRST_LINE: &[u8] = b"dbento-temp 1\n";
+/// How a record starts; one byte that says how far its file is, and the end of the line, follow. A
+/// newer format starts in another way, which this version leaves alone.
+const HEAD: &[u8] = b"dbento-temp 1 ";
+/// The file is being written, so without its run it is worth nothing. Any other byte counts as
+/// finished: a state that is not known never removes a file.
+const WRITING: u8 = b'w';
+/// The file is complete. Just one byte differs, so no power cut leaves half a mark.
+const FINISHED: u8 = b'f';
 /// The longest record that is written or read.
 const MAX_RECORD: u64 = 64 * 1024;
 /// Covers the moment between making a record and locking it.
@@ -60,6 +67,8 @@ pub struct KeptTemp {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum KeptWhy {
+    /// It is a complete export under its temporary name, perhaps the only copy.
+    Finished,
     /// It belongs to another user.
     OtherOwner,
     /// It could not be looked at or removed; a later sweep tries again.
@@ -70,6 +79,8 @@ pub enum KeptWhy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     TempSync,
+    Mark,
+    MarkSync,
     Check,
     Rename,
     FolderSync,
@@ -114,7 +125,7 @@ impl TempRecords {
     }
 
     /// Removes the temporary files that runs which were cut off left behind, best effort. Whatever
-    /// is in use, is not certainly Dbento's or cannot be checked is kept. Blocks on every disk
+    /// is in use, is complete, is not certainly Dbento's or cannot be checked is kept. Blocks on every disk
     /// that has a leftover.
     pub fn sweep(&self) -> Swept {
         self.sweep_with(&System::real())
@@ -125,14 +136,15 @@ impl TempRecords {
     /// sweep may still remove stays recorded.
     pub fn told(&self, kept: &KeptTemp) {
         match kept.why {
-            KeptWhy::OtherOwner => {}
+            KeptWhy::Finished | KeptWhy::OtherOwner => {}
             KeptWhy::Failed(_) => return,
         }
         let Some(file) = lock_record(&kept.record, &File::try_lock) else {
             return;
         };
-        let same = read_record(&file)
-            .is_some_and(|content| matches!(content, Content::Temp(temp) if temp == kept.path));
+        let same = read_record(&file).is_some_and(
+            |content| matches!(content, Content::Temp { path, .. } if path == kept.path),
+        );
         if same {
             let _ = fs::remove_file(&kept.record);
         }
@@ -274,6 +286,20 @@ impl Temp {
         self.file.sync_all()
     }
 
+    /// Syncs what was written and marks the file as complete, so that no sweep removes it even if
+    /// a power cut undoes what follows. Without the mark the record would have to go.
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        self.sync()?;
+        if let Some(record) = self.record.take() {
+            if record.mark().is_ok() {
+                self.record = Some(record);
+            } else {
+                record.discard();
+            }
+        }
+        Ok(())
+    }
+
     /// Renames the file to `to`, over a file there only if `replace` says so. On an error the
     /// file is removed.
     pub(crate) fn persist(mut self, to: &Path, replace: bool) -> io::Result<()> {
@@ -327,16 +353,26 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    /// Says on the disk that the file is complete.
+    fn mark(&self) -> io::Result<()> {
+        step(Step::Mark, &self.path)?;
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(HEAD.len() as u64))?;
+        file.write_all(&[FINISHED])?;
+        step(Step::MarkSync, &self.path)?;
+        file.sync_data()
+    }
+
     /// Removes the record, as its file is known to be gone.
     fn release(self) {
         let _ = step(Step::Release, &self.path);
         let _ = fs::remove_file(&self.path);
     }
 
-    /// Gives the record up because its path is not known to be Dbento's file.
+    /// Gives the record up because it must not lead a sweep to its file.
     fn discard(self) {
-        // Emptied first, so it names nothing even if it cannot be removed.
-        let _ = self.file.set_len(0);
+        // Emptied first, so it names nothing even if it cannot be removed or comes back.
+        let _ = self.file.set_len(0).and_then(|()| self.file.sync_data());
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -388,7 +424,7 @@ enum Content {
     /// Another version wrote it, or something else did.
     Unknown,
     /// It names this file.
-    Temp(PathBuf),
+    Temp { path: PathBuf, finished: bool },
 }
 
 /// Whether the locked record `file` has served, after removing the leftover it names.
@@ -406,15 +442,19 @@ fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> 
     match content {
         Content::HalfMade => waited(HALF_MADE),
         Content::Unknown => waited(GIVEN_UP),
-        Content::Temp(temp) => {
+        Content::Temp {
+            path: temp,
+            finished,
+        } => {
             let owner = (system.owner)(path, &meta);
-            let (why, done) = match remove_temp(&temp, owner, system) {
+            let (why, done) = match remove_temp(&temp, finished, owner, system) {
                 Outcome::Removed => {
                     swept.removed += 1;
                     return true;
                 }
                 Outcome::Kept => return waited(GIVEN_UP),
-                // It waits for the user to know, however long that takes.
+                // These wait for the user to know, however long that takes.
+                Outcome::Finished => (KeptWhy::Finished, false),
                 Outcome::OtherOwner => (KeptWhy::OtherOwner, false),
                 Outcome::Failed(e) => (KeptWhy::Failed(e), waited(GIVEN_UP)),
             };
@@ -433,6 +473,8 @@ enum Outcome {
     Removed,
     /// A rule keeps it, or it is out of reach.
     Kept,
+    /// It is complete and has no other name.
+    Finished,
     /// It belongs to another user.
     OtherOwner,
     /// It could not be looked at or removed.
@@ -440,7 +482,7 @@ enum Outcome {
 }
 
 /// Removes the leftover at `temp` if every rule allows it.
-fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> Outcome {
+fn remove_temp(temp: &Path, finished: bool, owner: u32, system: &System<'_>) -> Outcome {
     let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
         return Outcome::Kept;
     };
@@ -459,6 +501,10 @@ fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> Outcome {
         if (system.owner)(temp, &meta) != owner {
             return Ok(Outcome::OtherOwner);
         }
+        // Of a complete file only a spare name may go, never the last one.
+        if finished && !has_other_name(&meta) {
+            return Ok(Outcome::Finished);
+        }
         (system.remove)(temp).map(|()| Outcome::Removed)
     });
     outcome.unwrap_or_else(|e| {
@@ -468,6 +514,18 @@ fn remove_temp(temp: &Path, owner: u32, system: &System<'_>) -> Outcome {
             Outcome::Failed(e)
         }
     })
+}
+
+/// Whether a file is known to have more names than the one it was found by.
+#[cfg(unix)]
+fn has_other_name(meta: &Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) > 1
+}
+
+// std tells no link count here.
+#[cfg(not(unix))]
+fn has_other_name(_: &Metadata) -> bool {
+    false
 }
 
 /// Whether `e` means that the file is gone or only in use, which is nothing to tell the user.
@@ -498,7 +556,7 @@ fn record_text(temp: &Path) -> Option<Vec<u8>> {
     let path = std::os::unix::ffi::OsStrExt::as_bytes(temp.as_os_str());
     #[cfg(not(unix))]
     let path = temp.to_str()?.as_bytes();
-    let text = [FIRST_LINE, path, b"\n"].concat();
+    let text = [HEAD, &[WRITING], b"\n", path, b"\n"].concat();
     (text.len() as u64 <= MAX_RECORD).then_some(text)
 }
 
@@ -507,16 +565,11 @@ fn content(text: &[u8]) -> Content {
     if text.len() as u64 > MAX_RECORD {
         return Content::Unknown;
     }
-    let Some(path) = text.strip_prefix(FIRST_LINE) else {
-        let whole_line = text.contains(&b'\n');
-        return if whole_line {
-            Content::Unknown
-        } else {
-            Content::HalfMade
-        };
-    };
-    let Some(path) = path.strip_suffix(b"\n") else {
-        return Content::HalfMade;
+    let (state, path) = match text.strip_prefix(HEAD) {
+        Some([state, b'\n', path @ .., b'\n']) => (*state, path),
+        Some([] | [_] | [_, b'\n', ..]) => return Content::HalfMade,
+        None if !text.contains(&b'\n') => return Content::HalfMade,
+        Some(_) | None => return Content::Unknown,
     };
     #[cfg(unix)]
     let path = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
@@ -524,7 +577,10 @@ fn content(text: &[u8]) -> Content {
     let Ok(path) = std::str::from_utf8(path) else {
         return Content::Unknown;
     };
-    Content::Temp(path.into())
+    Content::Temp {
+        path: path.into(),
+        finished: state != WRITING,
+    }
 }
 
 /// Opens a record for a sweep. Never follows a link, nor waits for a pipe that took its place. For

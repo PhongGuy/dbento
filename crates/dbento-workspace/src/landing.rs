@@ -295,13 +295,13 @@ impl Landing {
     }
 
     /// Like [`land`](Self::land), at another name in the same folder, which gets the same checks.
-    pub fn land_at(self, dest: &Path) -> Result<(), LandError> {
+    pub fn land_at(mut self, dest: &Path) -> Result<(), LandError> {
         let io = |source| LandError::Io {
             path: dest.to_owned(),
             source,
         };
         // A sync can take long, so it comes before the check, not between it and the rename.
-        self.tmp.sync().map_err(io)?;
+        self.tmp.finish().map_err(io)?;
         let target = check(dest, self.over, self.follow)?;
         self.keep_attributes(&target)?;
         let new = self.over == Over::Nothing;
