@@ -303,7 +303,8 @@ impl DbentoServer {
     pub fn new(options: McpOptions, store: Arc<dyn SecretStore>) -> Result<DbentoServer, McpError> {
         let root = Workspace::open(&options.workspace)?.dir().to_path_buf();
         crate::export::sweep_at_start(&options, &root);
-        crate::export::sweep_leftovers(&options);
+        // Not joined: the sweep may hang on a disk that does not answer.
+        drop(crate::export::sweep_leftovers(&options));
         Ok(DbentoServer {
             root,
             options,

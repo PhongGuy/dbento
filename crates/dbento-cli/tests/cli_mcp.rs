@@ -386,17 +386,26 @@ fn the_start_removes_leftovers_without_a_word_even_about_one_it_cannot_remove() 
     let place = place.path().canonicalize().unwrap();
     let records = state.path().join("temp-files");
     std::fs::create_dir(&records).unwrap();
-    let leftover = |folder: &str, random: &str| {
+    for name in ["0000000000000000.rec", "1111111111111111.rec"] {
+        std::fs::write(records.join(name), "").unwrap();
+    }
+    // The sweep takes the records as the folder lists them, so once the last is gone it has tried
+    // the first.
+    let listed: Vec<_> = std::fs::read_dir(&records)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let leftover = |folder: &str, random: &str, record: &Path| {
         let dir = place.join(folder);
         std::fs::create_dir(&dir).unwrap();
         let left = dir.join(format!(".dbento-export-{random}"));
         std::fs::write(&left, "x").unwrap();
-        let text = format!("dbento-temp 1\n{}\n", left.to_str().unwrap());
-        std::fs::write(records.join(format!("{random}.rec")), text).unwrap();
+        let text = format!("dbento-temp 1 w\n{}\n", left.to_str().unwrap());
+        std::fs::write(record, text).unwrap();
         left
     };
-    let stuck = leftover("closed", "0000000000000000");
-    let gone = leftover("open", "1111111111111111");
+    let stuck = leftover("closed", "0000000000000000", &listed[0]);
+    let gone = leftover("open", "1111111111111111", &listed[1]);
     let closed = place.join("closed");
     std::fs::set_permissions(&closed, Permissions::from_mode(0o555)).unwrap();
     // Root may write there all the same, so nothing can be stuck.
@@ -414,11 +423,9 @@ fn the_start_removes_leftovers_without_a_word_even_about_one_it_cannot_remove() 
             .expect("spawns"),
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while gone.exists() && std::time::Instant::now() < deadline {
+    while listed[1].exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Leaves the sweep time to reach the other one, whichever came first.
-    std::thread::sleep(Duration::from_millis(300));
     let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
     let done = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
     let mut stdin = child.0.stdin.take().expect("stdin");
@@ -431,7 +438,8 @@ fn the_start_removes_leftovers_without_a_word_even_about_one_it_cannot_remove() 
     stderr.read_to_string(&mut err).expect("stderr ends");
     std::fs::set_permissions(&closed, Permissions::from_mode(0o755)).unwrap();
 
-    assert!(!gone.exists(), "the leftover stays");
+    assert!(!gone.exists() && !listed[1].exists(), "the leftover stays");
+    assert!(as_root || listed[0].exists(), "a later sweep tries again");
     assert!(as_root || stuck.exists());
     assert_eq!(err, "dbento mcp: client t 0\n");
     assert_eq!(out.lines().count(), 1, "only the handshake: {out}");

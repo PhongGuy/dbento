@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dbento_core::TempRecords;
+use dbento_core::{KeptWhy, TempRecords};
 use dbento_mcp::McpOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -743,7 +743,7 @@ async fn the_server_removes_what_a_cut_off_export_left_when_it_starts() {
     std::fs::create_dir(state.temp_records()).unwrap();
     std::fs::write(
         state.temp_records().join("0123456789abcdef.rec"),
-        format!("dbento-temp 1\n{}\n", left.to_str().unwrap()),
+        format!("dbento-temp 1 w\n{}\n", left.to_str().unwrap()),
     )
     .unwrap();
     let _server = TestServer::sqlite_with("", "", |o| {
@@ -754,6 +754,54 @@ async fn the_server_removes_what_a_cut_off_export_left_when_it_starts() {
         until(10, || !left.exists() && state.on_record() == 0).await,
         "the leftover stays"
     );
+}
+
+#[tokio::test]
+async fn a_finished_leftover_is_still_there_to_tell_of_after_a_start() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    state.enable(server.root(), json!({"keep_hours": 168}));
+    let dir = state.temp_records();
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["0000000000000000.rec", "1111111111111111.rec"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    // The sweep takes the records as the folder lists them, so once the last is gone it has seen
+    // the first.
+    let listed: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let folder = canonical(&state.folder(server.root()));
+    let leftover = |random: &str, mark: char, record: &Path| {
+        let left = folder.join(format!(".dbento-export-{random}"));
+        std::fs::write(&left, "{}\n").unwrap();
+        let text = format!("dbento-temp 1 {mark}\n{}\n", left.to_str().unwrap());
+        std::fs::write(record, text).unwrap();
+        left
+    };
+    let finished = leftover("aaaaaaaaaaaaaaaa", 'f', &listed[0]);
+    let cut_off = leftover("bbbbbbbbbbbbbbbb", 'w', &listed[1]);
+    age(&finished, 30);
+    let again = dbento_mcp::DbentoServer::new(
+        state
+            .options(McpOptions::new(server.root()))
+            .temp_records(TempRecords::new(&dir)),
+        std::sync::Arc::new(dbento_core::MemoryStore::new()),
+    );
+    assert!(again.is_ok(), "the server starts");
+    assert!(
+        until(10, || !cut_off.exists() && !listed[1].exists()).await,
+        "the sweep never came to the last record"
+    );
+    // What the app or the CLI finds on its next sweep.
+    let kept = TempRecords::new(&dir).sweep().kept;
+    let [left] = &kept[..] else {
+        panic!("one leftover to tell of: {kept:?}");
+    };
+    assert_eq!(left.path, finished);
+    assert!(matches!(left.why, KeptWhy::Finished), "{left:?}");
+    assert!(finished.exists());
 }
 
 /// Starts another server on `server`'s workspace with an export file 30 hours old in its folder.

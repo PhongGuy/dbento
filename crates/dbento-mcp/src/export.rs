@@ -5,6 +5,7 @@ mod folder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dbento_core::ai_policy::{AiTuningPolicy, ExportPolicy, ReadPolicyError};
@@ -13,7 +14,7 @@ use dbento_core::export::{
     ExportSummary, export_statement,
 };
 use dbento_core::{
-    Engine, ExecuteError, HistoryEntry, HistoryOutcome, HistorySource, statement_count,
+    Engine, ExecuteError, HistoryEntry, HistoryOutcome, HistorySource, Swept, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -453,18 +454,13 @@ fn discard_if_cancelled<T>(
     }
 }
 
-/// Removes the temporary files of runs that were cut off, once, while the server goes on. What it
-/// could not remove is told to nobody: this server only talks to the AI's host.
-pub(crate) fn sweep_leftovers(options: &McpOptions) {
-    if let Some(records) = options.temp_records.clone() {
-        detached(move || drop(records.sweep()));
-    }
-}
-
-/// Runs `work` on a thread nobody waits for; without a thread it is not done.
-fn detached(work: impl FnOnce() + Send + 'static) {
-    let sweep = std::thread::Builder::new().name("dbento-sweep".into());
-    let _ = sweep.spawn(work);
+/// Removes the temporary files of runs that were cut off, on a thread of its own that nobody has to
+/// wait for. What stays is told to nobody, since this server only talks to the AI's host, and so it
+/// is never confirmed as told: the app or the CLI still lists it.
+pub(crate) fn sweep_leftovers(options: &McpOptions) -> Option<JoinHandle<Swept>> {
+    let records = options.temp_records.clone()?;
+    let thread = std::thread::Builder::new().name("dbento-sweep".into());
+    thread.spawn(move || records.sweep()).ok()
 }
 
 /// Sweeps the default export folder of `root` as the server starts, when it already exists and
@@ -617,7 +613,7 @@ fn refused(refusal: ExportRefusal, engine: Engine, sql: &str) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbento_core::{Landing, Over};
+    use dbento_core::{Landing, Over, TempRecords};
 
     #[test]
     fn a_stop_names_its_cause_and_a_write_error_names_the_folder() {
@@ -693,15 +689,20 @@ mod tests {
     }
 
     #[test]
-    fn nobody_waits_for_the_sweep_of_leftovers() {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (tell, told) = std::sync::mpsc::channel();
-        // Run in place, the work would give up on its signal and report a failure.
-        detached(move || {
-            let _ = tell.send(wait.recv_timeout(Duration::from_secs(5)).is_ok());
-        });
-        go.send(()).unwrap();
-        assert_eq!(told.recv_timeout(Duration::from_secs(60)), Ok(true));
+    fn the_leftovers_are_swept_on_a_thread_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let left = place.join(".dbento-export-0123456789abcdef");
+        std::fs::write(&left, "x").unwrap();
+        let records = place.join("temp-files");
+        std::fs::create_dir(&records).unwrap();
+        let text = format!("dbento-temp 1 w\n{}\n", left.to_str().unwrap());
+        std::fs::write(records.join("0123456789abcdef.rec"), text).unwrap();
+        let options = McpOptions::new(&place).temp_records(TempRecords::new(&records));
+        // The thread's own result is the sweep's, so the sweep did not run in place.
+        let thread = sweep_leftovers(&options).expect("a thread");
+        assert_eq!(thread.join().unwrap().removed, 1);
+        assert!(!left.exists());
     }
 
     #[test]
