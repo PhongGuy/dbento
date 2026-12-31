@@ -1028,3 +1028,31 @@ fn a_rowid_used_again_by_the_commit_takes_no_save(cx: &mut TestAppContext) {
     refuses_the_save(cx, &o, "rowid");
     assert_eq!(o.fx.count(new), 1, "untouched");
 }
+
+// With no table to describe its SQL runs as it stands, unless that would drop what was typed.
+#[gpui_kit::test]
+fn an_untouched_cell_lets_the_sql_of_a_table_run(cx: &mut TestAppContext) {
+    for text in [None, Some("typed")] {
+        let o = stuck_cell(cx, text);
+        let sql = "SELECT *\nFROM main.t";
+        act(cx, &o, |s, w, cx| {
+            let tab = s.tab().unwrap().clone();
+            tab.update(cx, |t, cx| t.set_sql(sql, w, cx));
+        });
+        exec(&o.fx, "DROP TABLE t");
+        let run = run_id(cx, &o);
+        o.open_relation(cx, "t", RelationKind::Table);
+        wait_real(cx, "the answer", |cx| {
+            (o.model(cx)).read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+        });
+        linger(cx);
+        let left = (cell_text(cx, &o), question(cx, &o), run_id(cx, &o));
+        let kept = text.map(str::to_owned);
+        let ran = u64::from(text.is_none());
+        assert_eq!(left, (kept, None, run + ran), "{text:?}");
+        let ends = (o.model(cx)).read_with(cx, |m, _| m.results()[0].sql.clone());
+        let says = said(cx, &o).unwrap_or_default();
+        assert_eq!(ends == sql, text.is_none(), "{text:?}: {ends}");
+        assert_eq!(says.contains("did not open"), text.is_some(), "{says}");
+    }
+}
