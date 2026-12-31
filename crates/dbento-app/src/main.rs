@@ -150,6 +150,8 @@ fn main() {
                     Ok((window, shell)) => cx.update(|cx| {
                         os_open::attach(window, &shell, cx);
                         cx.activate(true);
+                        #[cfg(feature = "crash-test")]
+                        dbento_app::crash::on_purpose::crash(cx);
                     }),
                     Err(e) => {
                         eprintln!("dbento: {e}");

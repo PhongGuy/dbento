@@ -86,6 +86,7 @@ mod connection_url_paste;
 mod copy;
 mod count_footer;
 mod count_toolbar;
+mod crash_endings;
 mod crash_exit;
 mod crash_files;
 mod crash_hook;

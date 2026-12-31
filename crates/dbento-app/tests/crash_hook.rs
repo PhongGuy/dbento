@@ -9,6 +9,13 @@ use dbento_app::{crash, exit};
 /// Longer than the hook may run, with room for a slow machine to start and reap the process.
 pub(crate) const ENDS: Duration = Duration::from_millis(3500);
 
+/// As `ENDS`, for a child that aborts: macOS lets its crash reporter look at the process first.
+pub(crate) const ABORTED: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(10)
+} else {
+    ENDS
+};
+
 /// Installs the hook as `main` does and waits until the helper holds its lock.
 pub(crate) fn installed(paths: &AppPaths) {
     exit::install_panic_hook(Some(paths));

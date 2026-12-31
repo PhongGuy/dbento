@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::support::crash_child::leave_no_core;
 use dbento_core::{SshEnv, SshHome, SshSecrets, StatePaths, Workspace, probe_host_key};
 
 /// Names the child scenario to run; unset, every child test returns at once.
@@ -120,18 +121,15 @@ impl Drop for Reaped {
     }
 }
 
-/// Runs child test `name` of this file against the prepared `dir`, core dumps off.
+/// Runs child test `name` of this file against the prepared `dir`.
 fn spawn_child(name: &str, dir: &Path) -> Reaped {
     spawn_child_of("exit_stop", name, dir)
 }
 
-/// Runs child test `name` of test file `file` against the prepared `dir`, core dumps off, with
+/// Runs child test `name` of test file `file` against the prepared `dir`, with
 /// a home, XDG folders and no session bus of its own.
 pub(crate) fn spawn_child_of(file: &str, name: &str, dir: &Path) -> Reaped {
-    let child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-        .arg(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .arg(format!("{file}::{name}"))
         .args(["--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
@@ -175,9 +173,13 @@ pub(crate) fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String
     (status, out)
 }
 
-/// The prepared directory when this process is the child for `name`.
+/// The prepared directory when this process is the child for `name`, whose core dumps it turns off.
 pub(crate) fn child_dir(name: &str) -> Option<PathBuf> {
-    (std::env::var(CHILD).as_deref() == Ok(name)).then(|| std::env::var_os(DIR).unwrap().into())
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return None;
+    }
+    leave_no_core();
+    Some(std::env::var_os(DIR).unwrap().into())
 }
 
 /// Starts the host-key probe of `pg` on its own thread and runtime, which never returns

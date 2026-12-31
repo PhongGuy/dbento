@@ -32,6 +32,8 @@ s3 = ["dbento-core/s3"]
 libsql = ["dbento-core/libsql"]
 # A self-driving bench window run by `cargo xtask app-bench`; off in a normal build.
 bench = ["dep:dbento-bench"]
+# Lets DBENTO_CRASH crash the app on purpose; a release build refuses to compile with it.
+crash-test = []
 
 [dependencies]
 dbento-core = { path = "../dbento-core", default-features = false, features = ["keychain", "update", "watch", "team"] }

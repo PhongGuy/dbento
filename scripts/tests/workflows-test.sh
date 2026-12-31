@@ -127,11 +127,19 @@ test_ci_macos_runs_locked_clippy() {
   grep -qxF '    runs-on: macos-latest' "$CI" || fail "no macos-latest job"
   grep -qxF '        run: cargo clippy --workspace --all-targets --all-features --locked -- -Dwarnings' "$CI" \
     || fail "macOS clippy line"
-  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'" "$CI" \
+  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::' 'crash::'" "$CI" \
     || fail "macOS core tests line"
   # Only this runner swaps a bundle on APFS.
   grep -qxF '        run: cargo test --locked -p dbento-core --no-default-features --features update --lib --test integration -- update:: update_install::' \
     <<<"$(job_runs "$CI" macos-clippy)" || fail "macOS updater tests line"
+}
+
+# How a crash ends the process, and its locks, differ on macOS, so those tests run there too.
+test_ci_macos_runs_the_crash_report_tests() {
+  local job app="crash_files:: crash_hook:: crash_exit:: crash_endings::"
+  job=$(job_runs "$CI" macos-clippy)
+  grep -qxF "        run: cargo test --locked -p dbento-app --no-default-features --features dbento-core/keychain --test integration -- $app" <<<"$job" \
+    || fail "macOS app crash report tests line"
 }
 
 # Each engine feature builds on its own, so a cfg gap under reduced features fails CI; the
@@ -183,7 +191,7 @@ test_release_profile_strips_debug_info_only() {
 # The Windows run has no condition and no dispatch input, so it can be a required check. It
 # builds what the release ships with the release's Windows features, and runs only tests that
 # need no database server, since the runner has no podman: the updater, add to workspace,
-# script save and workspace text files.
+# script save, crash reports and workspace text files.
 test_ci_windows_runs_on_every_push_and_pr() {
   local dispatch job features
   dispatch=$(awk '/^  workflow_dispatch:$/ { on = 1; next } on && /^([a-z]|  [a-z])/ { on = 0 } on' "$CI")
@@ -201,13 +209,14 @@ test_ci_windows_runs_on_every_push_and_pr() {
     || fail "the windows job does not build the CLI and app with the release's features ($features)"
   local m
   for m in update:: update_check:: update_config:: update_download:: update_install:: update_install_kind:: \
-    update_manifest:: update_signature:: parse_stack:: reached:: ai_policy::; do
+    update_manifest:: update_signature:: parse_stack:: reached:: ai_policy:: crash::; do
     grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --features keychain,update --lib --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the core $m tests"
   done
   grep -qxF "        run: cargo test --locked -p dbento-cli $features --test integration -- cli_update::" <<<"$job" \
     || fail "the windows job does not run the CLI update tests"
-  for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save::; do
+  for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save:: \
+    crash_files:: crash_hook:: crash_exit:: crash_endings:: crash_setting::; do
     grep -qE "^        run: cargo test --locked -p dbento-app $features --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the app $m tests"
   done

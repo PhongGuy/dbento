@@ -5,18 +5,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::crash_hook::{ENDS, installed};
+use crate::crash_hook::{ABORTED, ENDS, installed};
 use crate::support::crash_child::{Folders, child, crashing};
 use dbento_app::crash::hook::{HOOK_LIMIT, HOOK_WAIT};
 use dbento_app::crash::writes::InFlight;
 use dbento_app::{crash, exit, quit_save};
-
-/// As `ENDS`, for a child that aborts: macOS lets its crash reporter look at the process first.
-const ABORTED: Duration = if cfg!(target_os = "macos") {
-    Duration::from_secs(10)
-} else {
-    ENDS
-};
 
 /// Where [`leave`] notes that it ran.
 static LEFT: OnceLock<PathBuf> = OnceLock::new();

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod files;
 pub mod hook;
+#[cfg(feature = "crash-test")]
+pub mod on_purpose;
 pub mod writes;
 
 // Kept outside the app's state, since a panic hook on any thread must be able to read it.

@@ -121,11 +121,11 @@ Every pull request runs `.github/workflows/ci.yml`. A push to `master` runs it o
 The jobs:
 
 - **gate:** `make workflows-lint script-test check icons-check windows-check notices-check` with `LOCKED=--locked`, so a stale `Cargo.lock` fails. SQL Server runs here, since the licence is accepted for this job.
-- **macos-clippy:** clippy on macOS, and the core's ProxyCommand, shell command and updater tests, which need no container.
+- **macos-clippy:** clippy on macOS, the core's ProxyCommand, shell command and updater tests, and the crash report tests, which need no container.
 - **each-feature:** `make each-feature`.
 - **pilot:** `make pilot-check` against gpui-pilot on software Vulkan, without the session-mode scenarios, which need KDE's KWin and stay in the local gate along with the wheel recordings.
 - **oldest-rust:** `cargo check` on the `rust-version` that `Cargo.toml` promises.
-- **windows:** builds the CLI and app with the release's Windows features and runs the updater, add-to-workspace, script-save and text-file tests, which need no database.
+- **windows:** builds the CLI and app with the release's Windows features and runs the updater, add-to-workspace, script-save, crash report and text-file tests, which need no database.
 
 `zizmor.yml` audits the workflows on every pull request and on any change to `.github/` on `master`, and `attribution.yml` fails a pull request whose title, body or commits credit an AI agent. `advisories.yml` scans both lockfiles daily and on any change to a `Cargo.toml`, `Cargo.lock` or `deny.toml`, and `weekly.yml` runs clippy on beta and a check after `cargo update`.
 

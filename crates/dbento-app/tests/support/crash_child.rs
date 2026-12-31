@@ -42,16 +42,9 @@ impl Folders {
         assert_eq!(files.len(), 1, "one report: {out}");
         read(&files[0]).expect("a readable report")
     }
-    /// Starts child test `file::name` with core dumps off and nothing of the user's in reach.
+    /// Starts child test `file::name` with nothing of the user's in reach.
     pub fn spawn(&self, file: &str, name: &str) -> Running {
         let exe = std::env::current_exe().unwrap();
-        #[cfg(unix)]
-        let mut command = {
-            let mut sh = Command::new("/bin/sh");
-            sh.args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""]).arg(exe);
-            sh
-        };
-        #[cfg(not(unix))]
         let mut command = Command::new(exe);
         let home = self.path().join("canary-home");
         for (var, folder) in [
@@ -152,9 +145,29 @@ pub fn child(name: &str) -> Option<(PathBuf, AppPaths)> {
     if std::env::var(CHILD).as_deref() != Ok(name) {
         return None;
     }
+    #[cfg(unix)]
+    leave_no_core();
     let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
     let paths = paths(&dir);
     Some((dir, paths))
+}
+
+/// Keeps a crash of this process out of the system's dumps. One byte and not none, since Linux
+/// still runs its crash logger at none and skips it at exactly one.
+#[cfg(unix)]
+pub fn leave_no_core() {
+    let one = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    // SAFETY: setrlimit only reads the struct, which outlives the call.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &one) };
+    // Refused only where the limit is none already.
+    let error = std::io::Error::last_os_error();
+    assert!(
+        set == 0 || error.raw_os_error() == Some(libc::EPERM),
+        "{error}"
+    );
 }
 
 /// Panics here, so a report shows which of two panics it names.
