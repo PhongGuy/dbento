@@ -2,6 +2,8 @@
 //! rules every update request follows. Compiled only with the `update` feature.
 
 mod apply;
+#[cfg(any(windows, test))]
+mod aside;
 mod bundle;
 mod error;
 mod fetch;

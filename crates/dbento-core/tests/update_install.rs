@@ -584,6 +584,8 @@ fn a_running_cli_replaces_itself() {
         .path()
         .join(format!("dbento{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+    let own = dir.path().join("dbento.exe.old");
+    std::fs::write(&own, "the user's own").unwrap();
     let out = std::process::Command::new(&copy)
         .env(REPLACE_SELF, "1")
         .args([
@@ -599,6 +601,10 @@ fn a_running_cli_replaces_itself() {
         "{out:?}"
     );
     assert_eq!(std::fs::read(&copy).unwrap(), NEW);
+    assert_eq!(std::fs::read(&own).unwrap(), b"the user's own");
+    // Windows cannot remove a program that runs, so one moved aside here would still be there.
+    let names = leftovers(dir.path());
+    assert!(!names.iter().any(|n| n.contains(".old-")), "{names:?}");
 }
 
 // A time an hour from now; `-1` is an hour ago.

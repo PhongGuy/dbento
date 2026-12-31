@@ -137,7 +137,7 @@ fn replace_file(staged: &Staged, target: &Path) -> Result<(), InstallError> {
     let beside = path.parent().is_some() && path.parent() == target.parent() && path != target;
     let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     let result = if beside && regular {
-        swap(path, target)
+        swap(staged, target)
     } else {
         Err(InstallError::Io {
             path: path.to_path_buf(),
@@ -153,49 +153,36 @@ fn replace_file(staged: &Staged, target: &Path) -> Result<(), InstallError> {
 /// Unix: give the staged file the target's permission bits (never setuid, setgid or sticky),
 /// then one atomic `rename` over it.
 #[cfg(unix)]
-fn swap(staged: &Path, target: &Path) -> Result<(), InstallError> {
+fn swap(staged: &Staged, target: &Path) -> Result<(), InstallError> {
+    let path = staged.path();
     use std::os::unix::fs::PermissionsExt as _;
     let mode = std::fs::metadata(target)
         .map_err(|e| failed(target, target, e))?
         .permissions()
         .mode();
-    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode & 0o777))
-        .map_err(|e| failed(staged, target, e))?;
-    std::fs::rename(staged, target).map_err(|e| failed(target, target, e))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777))
+        .map_err(|e| failed(path, target, e))?;
+    std::fs::rename(path, target).map_err(|e| failed(target, target, e))
 }
 
 /// Windows cannot rename over a running executable: `self-replace` handles the running one,
 /// and any other target is moved aside, then restored if the staged file cannot take its place.
 #[cfg(windows)]
-fn swap(staged: &Path, target: &Path) -> Result<(), InstallError> {
+fn swap(staged: &Staged, target: &Path) -> Result<(), InstallError> {
+    let path = staged.path();
     let running = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
         .zip(std::fs::canonicalize(target).ok())
         .is_some_and(|(exe, t)| exe == t);
     if running {
-        self_replace::self_replace(staged).map_err(|e| failed(target, target, e))?;
-        let _ = std::fs::remove_file(staged);
+        self_replace::self_replace(path).map_err(|e| failed(target, target, e))?;
+        let _ = std::fs::remove_file(path);
         return Ok(());
     }
-    let mut old = target.as_os_str().to_owned();
-    old.push(".old");
-    let old = PathBuf::from(old);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(target, &old).map_err(|e| failed(target, target, e))?;
-    // A failed restore leaves the previous version only at `.old`, so the error names it.
-    std::fs::rename(staged, target).map_err(|e| match std::fs::rename(&old, target) {
-        Ok(()) => failed(target, target, e),
-        Err(restore) => InstallError::Io {
-            message: format!(
-                "{e}; the previous version could not be put back ({restore}) and is at {}",
-                old.display()
-            ),
-            path: old.clone(),
-        },
-    })?;
-    let _ = std::fs::remove_file(&old);
-    Ok(())
+    super::aside::replace(path, staged.version(), target, |from, to| {
+        std::fs::rename(from, to)
+    })
 }
 
 /// Windows runs only a file named like an executable, so the installer is renamed to an
