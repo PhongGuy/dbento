@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::file_look;
-use crate::temp_records::{PREFIX, RANDOM, Temp, TempRecords};
+use crate::temp_records::{PREFIX, Temp, TempRecords};
 
 /// Which existing files a [`Landing`] may replace. A database file never is, whatever this says.
 #[non_exhaustive]
@@ -572,14 +572,15 @@ pub(crate) fn folder_of(path: &Path) -> &Path {
 }
 
 /// A temporary file in `folder`, open to others as far as the umask lets a new file be, or only
-/// to its owner when `closed`, recorded if `records` is given.
+/// to its owner when `closed`, recorded in `records` when that is given and works.
 fn temp_in(folder: &Path, closed: bool, records: Option<&TempRecords>) -> io::Result<Temp> {
     let mode = if closed { 0o600 } else { 0o666 };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(PREFIX).rand_bytes(RANDOM);
-    if let Some(records) = records {
-        return records.make_in(&builder, folder, |path| open_new(path, mode));
+    // Whatever stops the recorded file, a longer name included, may not stop this one.
+    if let Some(tmp) = records.and_then(|r| r.make_in(folder, |path| open_new(path, mode))) {
+        return Ok(tmp);
     }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

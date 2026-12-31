@@ -17,7 +17,7 @@ use crate::landing::folder_of;
 /// How the name of every temporary file starts. The export folder's sweep and quota know it too.
 pub(crate) const PREFIX: &str = ".dbento-export-";
 /// How many random characters follow. They are the proof that a file is the one recorded.
-pub(crate) const RANDOM: usize = 16;
+const RANDOM: usize = 16;
 
 const SUFFIX: &str = ".rec";
 /// The first line of a record. A newer format gets another one, which this version leaves alone.
@@ -102,39 +102,42 @@ impl TempRecords {
     }
 
     /// Makes a temporary file in `folder` with `open`, each name recorded before its file is
-    /// there. The file comes without a record when none can be written.
+    /// there. None when no name can be recorded or no file made under one, and then nothing is
+    /// left of either.
     pub(crate) fn make_in(
         &self,
-        builder: &tempfile::Builder<'_, '_>,
         folder: &Path,
         open: impl Fn(&Path) -> io::Result<File>,
-    ) -> io::Result<Temp> {
+    ) -> Option<Temp> {
+        let real = fs::canonicalize(folder).ok()?;
+        // Only the canonical form lets Windows rename a file whose path is long.
+        let at = if cfg!(windows) { &real } else { folder };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX).rand_bytes(RANDOM);
         let mut record = None;
-        let tmp = builder.make_in(folder, |path| {
-            let noted = self.record(path, &File::try_lock);
+        let tmp = builder.make_in(at, |path| {
+            let name = path.file_name().unwrap_or_default();
+            let Some(noted) = self.record(&real.join(name), &File::try_lock) else {
+                return Err(io::ErrorKind::Other.into());
+            };
             match open(path) {
                 Ok(file) => {
-                    record = noted;
+                    record = Some(noted);
                     Ok(file)
                 }
                 // What is at the path now may be somebody else's file.
                 Err(e) => {
-                    if let Some(noted) = noted {
-                        noted.discard();
-                    }
+                    noted.discard();
                     Err(e)
                 }
             }
-        })?;
-        Ok(Temp::new(tmp, record))
+        });
+        Some(Temp::new(tmp.ok()?, record))
     }
 
-    /// A locked record on the disk for `temp`, a path where nothing is yet.
+    /// A locked record on the disk for `temp`, a canonical path where nothing is yet.
     fn record(&self, temp: &Path, lock: Lock<'_>) -> Option<Record> {
-        let temp = fs::canonicalize(temp.parent()?)
-            .ok()?
-            .join(temp.file_name()?);
-        let text = record_text(&temp)?;
+        let text = record_text(temp)?;
         let mut dir = DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]

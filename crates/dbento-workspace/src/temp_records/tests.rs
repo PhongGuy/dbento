@@ -80,12 +80,6 @@ fn did_nothing(swept: &Swept) {
     assert!(swept.kept.is_empty(), "{swept:?}");
 }
 
-fn builder() -> tempfile::Builder<'static, 'static> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(super::PREFIX).rand_bytes(super::RANDOM);
-    builder
-}
-
 fn open_new(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
@@ -117,10 +111,7 @@ fn a_leftover_and_its_record_are_removed_and_nothing_else() {
 #[test]
 fn what_a_cut_off_run_wrote_is_what_a_sweep_reads() {
     let place = place();
-    let tmp = place
-        .records
-        .make_in(&builder(), &place.user, open_new)
-        .unwrap();
+    let tmp = place.records.make_in(&place.user, open_new).unwrap();
     let record = tmp.record.as_ref().unwrap();
     // As when the process ends: no destructor runs and the system lets go of the lock.
     record.file.unlock().unwrap();
@@ -159,10 +150,7 @@ fn the_record_is_locked_until_the_leftover_is_gone() {
 #[test]
 fn a_file_in_use_is_kept() {
     let place = place();
-    let tmp = place
-        .records
-        .make_in(&builder(), &place.user, open_new)
-        .unwrap();
+    let tmp = place.records.make_in(&place.user, open_new).unwrap();
     did_nothing(&place.records.sweep());
     assert!(tmp.path().exists(), "removed a live file");
     assert!(
@@ -511,7 +499,7 @@ mod unix {
         let place = place();
         let folder = place.user.join("a\nb\n");
         fs::create_dir(&folder).unwrap();
-        let made = place.records.make_in(&builder(), &folder, open_new);
+        let made = place.records.make_in(&folder, open_new);
         let tmp = made.unwrap();
         tmp.record.as_ref().unwrap().file.unlock().unwrap();
         assert_eq!(place.records.sweep().removed, 1);
@@ -526,7 +514,7 @@ mod unix {
         let place = place();
         let folder = place.user.join(std::ffi::OsStr::from_bytes(b"\xff"));
         fs::create_dir(&folder).unwrap();
-        let made = place.records.make_in(&builder(), &folder, open_new);
+        let made = place.records.make_in(&folder, open_new);
         let tmp = made.unwrap();
         tmp.record.as_ref().unwrap().file.unlock().unwrap();
         assert_eq!(place.records.sweep().removed, 1);
@@ -541,12 +529,9 @@ fn a_folder_whose_name_is_not_unicode_is_not_recorded() {
     let place = place();
     let folder = place.user.join(std::ffi::OsString::from_wide(&[0xd800]));
     fs::create_dir(&folder).unwrap();
-    let made = place.records.make_in(&builder(), &folder, open_new);
-    let tmp = made.unwrap();
-    assert!(
-        tmp.record.is_none(),
-        "recorded a path that cannot be read back"
-    );
+    let made = place.records.make_in(&folder, open_new);
+    assert!(made.is_none(), "recorded a path that cannot be read back");
+    assert_eq!(names(&place.state), [""; 0]);
 }
 
 // Writing a record.
@@ -571,7 +556,7 @@ fn the_record_is_whole_and_locked_before_the_file_is_made() {
         seen.set(seen.get() + 1);
         open_new(path)
     };
-    let made = place.records.make_in(&builder(), &place.user, open);
+    let made = place.records.make_in(&place.user, open);
     let tmp = made.unwrap();
     assert_eq!(seen.get(), 1);
     assert!(tmp.path().exists() && tmp.record.is_some(), "not made");
@@ -588,7 +573,7 @@ fn a_name_that_is_taken_loses_its_record_and_another_is_tried() {
         }
         open_new(path)
     };
-    let made = place.records.make_in(&builder(), &place.user, open);
+    let made = place.records.make_in(&place.user, open);
     let tmp = made.unwrap();
     let record = tmp.record.as_ref().unwrap();
     let stranger = stranger.into_inner().unwrap();
@@ -603,8 +588,8 @@ fn a_name_that_is_taken_loses_its_record_and_another_is_tried() {
 fn a_file_that_cannot_be_made_leaves_no_record() {
     let place = place();
     let open = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
-    let made = place.records.make_in(&builder(), &place.user, open);
-    assert_eq!(made.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let made = place.records.make_in(&place.user, open);
+    assert!(made.is_none(), "{made:?}");
     assert_eq!(names(&place.state), [""; 0]);
 }
 
@@ -623,15 +608,13 @@ fn a_record_given_up_no_longer_names_the_file() {
 }
 
 #[test]
-fn a_file_is_made_without_a_record_when_none_can_be_written() {
+fn no_file_is_made_when_no_record_can_be_written() {
     let place = place();
     let blocked = place.state.join("a-file");
     fs::write(&blocked, "").unwrap();
-    let records = TempRecords::new(&blocked);
-    let made = records.make_in(&builder(), &place.user, open_new);
-    let tmp = made.unwrap();
-    assert!(tmp.record.is_none(), "recorded in a file");
-    assert!(tmp.path().exists(), "the file is not made");
+    let made = TempRecords::new(&blocked).make_in(&place.user, open_new);
+    assert!(made.is_none(), "{made:?}");
+    assert_eq!(names(&place.user), [""; 0]);
 }
 
 #[test]
@@ -693,7 +676,7 @@ fn a_record_that_went_before_its_lock_is_made_again() {
 fn a_record_goes_when_its_file_is_deleted_or_moved() {
     let place = place();
     let make = || {
-        let made = place.records.make_in(&builder(), &place.user, open_new);
+        let made = place.records.make_in(&place.user, open_new);
         made.unwrap()
     };
     let temp = make();
@@ -715,7 +698,7 @@ fn a_record_goes_when_its_file_is_deleted_or_moved() {
 fn a_rename_is_synced_before_the_record_goes() {
     let place = place();
     let to = place.user.join("a.csv");
-    let made = place.records.make_in(&builder(), &place.user, open_new);
+    let made = place.records.make_in(&place.user, open_new);
     let seen = Cell::new(0);
     let sync = |folder: &Path| {
         assert_eq!(folder, place.user);
@@ -737,7 +720,7 @@ fn a_rename_is_synced_before_the_record_goes() {
 fn a_file_that_is_not_found_keeps_its_record() {
     let place = place();
     for (n, land) in [(1, false), (2, true)] {
-        let made = place.records.make_in(&builder(), &place.user, open_new);
+        let made = place.records.make_in(&place.user, open_new);
         let temp = made.unwrap();
         fs::remove_file(temp.path()).unwrap();
         if land {
