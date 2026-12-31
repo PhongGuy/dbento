@@ -755,3 +755,108 @@ async fn the_server_removes_what_a_cut_off_export_left_when_it_starts() {
         "the leftover stays"
     );
 }
+
+/// Starts another server on `server`'s workspace with an export file 30 hours old in its folder.
+/// Whether the file is still there.
+fn survives_a_start(state: &ExportState, server: &TestServer) -> bool {
+    let folder = state.folder(server.root());
+    let old = folder.join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 30);
+    let again = dbento_mcp::DbentoServer::new(
+        state.options(McpOptions::new(server.root())),
+        std::sync::Arc::new(dbento_core::MemoryStore::new()),
+    );
+    assert!(again.is_ok(), "the server starts");
+    old.exists()
+}
+
+/// A server whose default export folder is there, and no policy file.
+async fn exported_once(state: &ExportState) -> TestServer {
+    let server = serve(state, "", "").await;
+    state.enable(server.root(), json!({}));
+    server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    std::fs::remove_file(state.policy_path()).unwrap();
+    server
+}
+
+/// Policy files that say nothing certain about `root`.
+fn broken_policies(root: &Path) -> Vec<String> {
+    let entry = |v: u64, export: Value| {
+        let key = canonical(root).to_str().unwrap().to_owned();
+        json!({"v": v, "workspaces": {key: {"export": export}}}).to_string()
+    };
+    let on = json!({"enabled": true, "keep_hours": 168});
+    let whole = entry(1, on.clone());
+    vec![
+        whole[..whole.len() - 1].to_owned(),
+        String::new(),
+        entry(2, on),
+        entry(1, json!({"enabled": true, "keep_hours": "168"})),
+        entry(1, json!({"enabled": true, "keep_hours": -1})),
+        entry(1, json!([true])),
+    ]
+}
+
+#[tokio::test]
+async fn the_start_sweep_waits_when_the_policy_cannot_be_read() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    for text in broken_policies(server.root()) {
+        std::fs::write(state.policy_path(), &text).unwrap();
+        assert!(survives_a_start(&state, &server), "{text}");
+    }
+    std::fs::remove_file(state.policy_path()).unwrap();
+    std::fs::create_dir(state.policy_path()).unwrap();
+    assert!(survives_a_start(&state, &server), "a folder");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_start_sweep_waits_when_a_link_to_the_policy_leads_nowhere() {
+    use std::os::unix::fs::symlink;
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    let target = state.exports().with_file_name("dotfiles.json");
+    symlink(&target, state.policy_path()).unwrap();
+    assert!(survives_a_start(&state, &server), "the file is a link");
+    // Once the target is there the sweep goes by what it says.
+    std::fs::write(&target, "{\"v\": 1}").unwrap();
+    assert!(!survives_a_start(&state, &server));
+}
+
+#[tokio::test]
+async fn the_start_sweep_goes_by_the_defaults_when_the_policy_is_silent() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    assert!(!survives_a_start(&state, &server), "no file");
+    std::fs::write(state.policy_path(), "{\"v\": 1, \"workspaces\": {}}").unwrap();
+    assert!(!survives_a_start(&state, &server), "no workspace");
+    for export in [Value::Null, json!({}), json!({"keep_hours": null})] {
+        state.policy(server.root(), json!({"export": export}));
+        assert!(!survives_a_start(&state, &server), "{export}");
+    }
+    state.enable(server.root(), json!({"keep_hours": 48}));
+    assert!(survives_a_start(&state, &server), "the user's own hours");
+}
+
+#[tokio::test]
+async fn a_policy_that_cannot_be_read_answers_the_ai_as_no_policy_does_and_deletes_nothing() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    let folder = state.folder(server.root());
+    let old = folder.join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 24 * 30);
+    let limits = server.ok("get_limits", json!({})).await;
+    let refused = server.err("export", ex("lite", "SELECT 1 AS a")).await;
+    assert_eq!(refused["code"], "export_off");
+    assert_eq!(limits["export"]["keep_hours"], 24);
+    for text in broken_policies(server.root()) {
+        std::fs::write(state.policy_path(), &text).unwrap();
+        assert_eq!(server.ok("get_limits", json!({})).await, limits, "{text}");
+        let e = server.err("export", ex("lite", "SELECT 1 AS a")).await;
+        assert_eq!(e, refused, "{text}");
+        assert!(old.exists(), "{text}");
+    }
+}
