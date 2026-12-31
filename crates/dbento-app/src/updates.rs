@@ -323,6 +323,7 @@ pub struct UpdateHooks {
     sweeper: Option<Sweeper>,
     launcher: Rc<dyn Launcher>,
     install: Option<PathBuf>,
+    by_installer: bool,
 }
 
 impl UpdateHooks {
@@ -335,6 +336,7 @@ impl UpdateHooks {
             sweeper: None,
             launcher: Rc::new(NoLauncher),
             install: None,
+            by_installer: false,
         }
     }
 
@@ -347,6 +349,7 @@ impl UpdateHooks {
             sweeper: None,
             launcher: Rc::new(NoLauncher),
             install: None,
+            by_installer: false,
         }
     }
 
@@ -390,6 +393,14 @@ impl UpdateHooks {
         }
     }
 
+    /// Has a separate installer do the updating, which may put a release in another folder.
+    pub fn with_installer(self) -> Self {
+        UpdateHooks {
+            by_installer: true,
+            ..self
+        }
+    }
+
     /// The checker over `build_config(Product::App)`; none when this build is not configured.
     /// A configuration that is present but invalid gives a checker that reports why. The
     /// stager and the sweeper are added only when the app owns its install (AppImage, `.app`
@@ -406,6 +417,7 @@ impl UpdateHooks {
         let kind = local_kind();
         // Taken before the first check, so an update another copy installs later is told apart.
         let stamp = InstallStamp::of(&kind);
+        let by_installer = kind == InstallKind::WindowsNsis;
         let owned = installed_at(&kind).map(|path| {
             (
                 real_stager(cfg.clone(), kind.clone(), stamp),
@@ -438,6 +450,11 @@ impl UpdateHooks {
         let hooks = UpdateHooks::checking(checker)
             .with_notes(notes)
             .with_launcher(Rc::new(SystemLauncher));
+        let hooks = if by_installer {
+            hooks.with_installer()
+        } else {
+            hooks
+        };
         match owned {
             Some((stager, sweeper, path)) => hooks
                 .with_stager(stager)
@@ -502,7 +519,7 @@ pub async fn stage(
     }
     let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
     update::check_replaceable(&kind, &stamp).map_err(|e| {
-        // Nothing waited yet; this copy is only older than the install it was started from.
+        // Nothing waited yet, so the words for the quit would not fit.
         if matches!(e, InstallError::Replaced(_)) {
             "Dbento was changed since it started. Close it and start it again.".to_owned()
         } else {
@@ -620,6 +637,7 @@ pub struct Updates {
     sweeping: Option<Task<()>>,
     launcher: Rc<dyn Launcher>,
     install: Option<PathBuf>,
+    by_installer: bool,
     /// This install's failed update, as it was when this copy started.
     failure: Option<FailedUpdate>,
     phase: InstallPhase,
@@ -658,6 +676,7 @@ impl Updates {
             sweeping: None,
             launcher: hooks.launcher,
             install: hooks.install,
+            by_installer: hooks.by_installer,
             failure: None,
             phase: InstallPhase::Idle,
             prepared: None,
@@ -678,7 +697,7 @@ impl Updates {
         let (Some(install), Some(failed)) = (&self.install, self.state.failed.clone()) else {
             return;
         };
-        match failed.at_start(env!("CARGO_PKG_VERSION"), install) {
+        match failed.at_start(env!("CARGO_PKG_VERSION"), install, self.by_installer) {
             AtStart::Tell => self.failure = Some(failed),
             AtStart::Forget => self.drop_record(failed),
             AtStart::Leave => {}

@@ -571,14 +571,23 @@ fn another_installs_failure_is_neither_told_nor_forgotten(cx: &mut TestAppContex
     }
 }
 
-// An installer may put the new version in another folder than the one it was started from.
+// An installer may put the new version in another folder than the one it was started from. An
+// AppImage or a `.app` is replaced where it is, so there the other install's update is still open.
 #[gpui_kit::test]
-fn an_unreported_update_is_forgotten_wherever_its_version_runs(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    write_record(dir.path(), &record(RUNNING, ELSEWHERE, None));
-    let u = start_here(cx, dir.path());
-    assert_eq!(shown(cx, &u), None);
-    assert!(saved(dir.path())["failed"].is_null());
+fn an_unreported_update_elsewhere_is_forgotten_only_after_an_installer(cx: &mut TestAppContext) {
+    let theirs = record(RUNNING, ELSEWHERE, None);
+    for by_installer in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), &theirs);
+        let mut hooks = UpdateHooks::none().with_install(HERE.into());
+        if by_installer {
+            hooks = hooks.with_installer();
+        }
+        let u = model(cx, dir.path(), hooks);
+        assert_eq!(shown(cx, &u), None);
+        let kept = saved(dir.path())["failed"] == theirs;
+        assert_eq!(kept, !by_installer, "by an installer: {by_installer}");
+    }
 }
 
 #[gpui_kit::test]
