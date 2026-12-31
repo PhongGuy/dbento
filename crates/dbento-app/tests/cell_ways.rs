@@ -31,7 +31,7 @@ const WAYS: [Way; 17] = [
             let rel = dbento_core::RelationRef::new("main", "t");
             o.model(cx).update(cx, |m, cx| m.load_target(rel, cx));
         },
-        [Asked, Told],
+        [Asked, Asked],
     ),
     (
         "sort by header",
@@ -73,7 +73,7 @@ const WAYS: [Way; 17] = [
             let m = o.model(cx);
             m.update(cx, |m, cx| m.load_target(rel, cx));
         },
-        [Asked, Told],
+        [Asked, Asked],
     ),
     (
         "hide column",

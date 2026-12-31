@@ -156,7 +156,8 @@ impl NotLanded {
 pub const COLUMNS_RELOADED: &str =
     "The table's columns changed since it loaded, so it was loaded again.";
 
-/// The notice of a column change found with edits staged; saving stays off until a fresh load.
+/// The notice of a column change found while something held the rows; saving stays off until a
+/// fresh load.
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
@@ -4969,8 +4970,8 @@ impl TabModel {
         staged
     }
 
-    /// Browses a landed target with the pending filters, asking `Discard::Open` first over staged
-    /// edits, which keep their table. On failure a tab with filters holds them unrun with the
+    /// Browses a landed target with the pending filters, asking `Discard::Open` first while
+    /// anything holds the rows shown. On failure a tab with filters holds them unrun with the
     /// reason, and one without emits `BrowseEvent::Unavailable`. The pump calls it after events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
         self.land_browse(cx);
@@ -4999,11 +5000,7 @@ impl TabModel {
                     })
             }),
         };
-        // An open field holds its table as staged edits do. A reload of the same table is the
-        // app's own, so only the edits and the value panel drafts, which outlive the browse, hold
-        // that back.
-        let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
-        let edited = (self.browse.is_some() && typed) || self.holds_rows();
+        let edited = self.holds_rows();
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
         let unfound = self.stays_if_unfound
             && self.browse.is_some()
@@ -5012,7 +5009,7 @@ impl TabModel {
                 Err(NotLanded::Failed(_) | NotLanded::Cut(LOAD_FENCED))
             );
         match state {
-            // The rows and edits shown are the browse's, so the table waits for the answer.
+            // What holds the rows would go with them, so the table waits for the answer.
             Ok(state) if edited => {
                 self.drop_questions_before(&state);
                 self.target_browse = browse;
@@ -5031,8 +5028,9 @@ impl TabModel {
                 self.target_browse = browse;
                 self.target_landed = Some((rel, landed));
             }
-            // Staged edits keep their table as it was, and so do a hop whose table was not found
-            // and an unfiltered load the user stopped, whose rows shown are still the browse's.
+            // Whatever holds the rows keeps their table as it was, and so do a hop whose table was
+            // not found and an unfiltered load the user stopped, whose rows shown are still the
+            // browse's.
             Err(refusal)
                 if edited || unfound || cut && !filtered(&browse) && self.browse.is_some() =>
             {
@@ -5098,8 +5096,8 @@ impl TabModel {
     }
 
     /// Marks the browse stale after a column change. With nothing holding its rows the pump loads
-    /// it fresh; staged edits and value panel drafts stay, visible but unsaveable, until the user
-    /// runs it again.
+    /// it fresh; staged edits, open editors and value panel drafts stay, visible but unsaveable,
+    /// until the user runs it again.
     fn columns_changed(&mut self) {
         self.stale = true;
         self.reload_stopped = false;
