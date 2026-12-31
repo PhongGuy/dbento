@@ -125,8 +125,8 @@ impl TempRecords {
     }
 
     /// Removes the temporary files that runs which were cut off left behind, best effort. Whatever
-    /// is in use, is complete, is not certainly Dbento's or cannot be checked is kept. Blocks on every disk
-    /// that has a leftover.
+    /// is in use, is complete, is not certainly Dbento's or cannot be checked is kept. Blocks on
+    /// every disk that has a leftover.
     pub fn sweep(&self) -> Swept {
         self.sweep_with(&System::real())
     }
@@ -252,8 +252,8 @@ impl TempRecords {
 }
 
 /// A landing's temporary file and its record. Dropped, it removes the file. The record goes only
-/// when the file was moved or deleted here and its old name is gone: one that is merely not found may be on a disk that is
-/// unplugged, so its record is left for a sweep.
+/// when the file was moved or deleted here and its old name is gone: one that is merely not found
+/// may be on a disk that is unplugged, so its record is left for a sweep.
 #[derive(Debug)]
 pub(crate) struct Temp {
     file: File,
