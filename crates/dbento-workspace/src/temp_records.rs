@@ -210,7 +210,7 @@ impl TempRecords {
 }
 
 /// A landing's temporary file and its record. Dropped, it removes the file. The record goes only
-/// when the file was moved or deleted here: one that is merely not found may be on a disk that is
+/// when the file was moved or deleted here and its old name is gone: one that is merely not found may be on a disk that is
 /// unplugged, so its record is left for a sweep.
 #[derive(Debug)]
 pub(crate) struct Temp {
@@ -250,6 +250,7 @@ impl Temp {
         let Some(path) = self.path.take() else {
             return Err(io::ErrorKind::NotFound.into());
         };
+        let old = path.to_path_buf();
         let _ = step(Step::Rename, to);
         let moved = if replace {
             path.persist(to)
@@ -262,7 +263,11 @@ impl Temp {
                     // Before the record goes: after a power cut both could be back, and a sweep
                     // would remove the finished file. The file is there, so a failure is no error.
                     let _ = sync_folder(folder_of(to));
-                    record.release();
+                    // Some disks move a file by a second name, and the first may stay.
+                    let gone = fs::symlink_metadata(&old);
+                    if gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                        record.release();
+                    }
                 }
                 Ok(())
             }

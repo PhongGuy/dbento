@@ -535,6 +535,27 @@ mod unix {
     }
 
     #[test]
+    fn a_hidden_name_that_cannot_be_looked_for_keeps_its_record() {
+        let place = place();
+        let (landing, _) = landing(&place, Over::Nothing);
+        let user = place.user.clone();
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let landed = land_watched(landing, move |step, _| {
+            if step == Step::FolderSync {
+                mode(&user, 0o600)?;
+            }
+            Ok(())
+        });
+        landed.unwrap();
+        let root = fs::symlink_metadata(place.user.join("a.csv")).is_ok();
+        mode(&place.user, 0o700).unwrap();
+        // Root may enter any folder, so there is nothing to see as root.
+        if !root {
+            assert_eq!(names(&place.state).len(), 1, "took no answer for gone");
+        }
+    }
+
+    #[test]
     fn a_folder_with_a_line_break_in_its_name_is_recorded_whole() {
         let place = place();
         let folder = place.user.join("a\nb\n");
@@ -794,6 +815,31 @@ fn the_steps_of_a_landing_keep_their_order() {
         Step::Release,
     ];
     assert_eq!(*seen.borrow(), order);
+}
+
+/// Lands `landing` so that its hidden name is there again after the rename, as a second hard link:
+/// what is left when a disk has no rename that replaces nothing and does not remove the old name.
+fn land_with_second_name(landing: Landing, to: &Path) -> PathBuf {
+    let temp = landing.temp_path().to_owned();
+    let (from, name) = (to.to_owned(), temp.clone());
+    let landed = land_watched(landing, move |step, _| {
+        if step == Step::FolderSync {
+            fs::hard_link(&from, &name)?;
+        }
+        Ok(())
+    });
+    landed.unwrap();
+    temp
+}
+
+#[test]
+fn a_hidden_name_that_outlives_the_landing_keeps_its_record() {
+    let place = place();
+    let (landing, to) = landing(&place, Over::Nothing);
+    let temp = land_with_second_name(landing, &to);
+    assert!(temp.exists() && to.exists(), "not two names");
+    let record = only_record(&place);
+    assert!(!is_locked(&record), "no sweep can look at it");
 }
 
 // An unplugged disk looks just like this, and the file is back when it is.
