@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::bundle::{check_bundle, failed, unpack_bundle};
+use super::bundle::{check_bundle, failed, refused, unpack_bundle};
 use super::staged::sweep_staged;
 use super::{
     INSTALLER_RESTARTS, InstallError, InstallKind, InstallStamp, Reason, Relaunch, Staged,
@@ -139,10 +139,10 @@ fn replace_file(staged: &Staged, target: &Path) -> Result<(), InstallError> {
     let result = if beside && regular {
         swap(staged, target)
     } else {
-        Err(InstallError::Io {
-            path: path.to_path_buf(),
-            message: "the staged update is not a file beside the install target".into(),
-        })
+        Err(refused(
+            path,
+            "the staged update is not a file beside the install target",
+        ))
     };
     if result.is_err() && path != target {
         let _ = std::fs::remove_file(path);
@@ -190,12 +190,10 @@ fn swap(staged: &Staged, target: &Path) -> Result<(), InstallError> {
 fn hand_off_installer(staged: &Staged) -> Result<Relaunch, InstallError> {
     let path = staged.path();
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        let error = refused(path, "the staged update is not a regular file");
         // Removing a link removes only the link; a directory is never removed here.
         let _ = std::fs::remove_file(path);
-        return Err(InstallError::Io {
-            path: path.to_path_buf(),
-            message: "the staged update is not a regular file".into(),
-        });
+        return Err(error);
     }
     let program = path.with_file_name(format!("dbento-update-{}-setup.exe", staged.version()));
     std::fs::rename(path, &program).map_err(|e| {

@@ -5,11 +5,11 @@ use std::fs::File;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::Path;
 
-use rustix::fs::{Mode, OFlags, RenameFlags};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::InstallError;
-use super::bundle::failed;
+use super::bundle::{GONE, failed};
 use super::work::{PREVIOUS, WorkDir};
 
 /// What a disk or system answers to a step it does not have. For the exchange, nothing else
@@ -50,12 +50,22 @@ fn swap_with(
     bundle: &Path,
     steps: Steps<'_>,
 ) -> Result<(), InstallError> {
-    let refused = |e: Errno| failed(bundle, bundle, e.into());
+    let from = work.folder();
+    let refused = |e: Errno| {
+        // Either app may be the missing one, and only the new one is the download.
+        let new_app = rustix::fs::statat(from, new, AtFlags::SYMLINK_NOFOLLOW);
+        if e == Errno::NOENT && new_app.is_err_and(|e| e == Errno::NOENT) {
+            return InstallError::Io {
+                path: work.path().join(new),
+                message: GONE.into(),
+            };
+        }
+        failed(bundle, bundle, e.into())
+    };
     let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name()) else {
         return Err(refused(Errno::NOENT));
     };
     let name = Path::new(name);
-    let from = work.folder();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let to = rustix::fs::open(parent, flags, Mode::empty()).map_err(refused)?;
     match (steps.exchange)(from.as_fd(), new, to.as_fd(), name) {

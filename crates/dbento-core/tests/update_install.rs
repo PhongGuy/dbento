@@ -460,6 +460,44 @@ fn a_missing_app_cannot_be_replaced_and_other_kinds_are_not_judged() {
     }
 }
 
+// A cleaner may remove the download, or the app unpacked from it, before the quit.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_that_is_gone_is_said_to_be_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = executable(dir.path(), "dbento");
+    let (bundle, app) = mac_app(dir.path());
+    let archive = bundle_tarball(b"new exe");
+    for (kind, format, body, unpacked) in [
+        (
+            InstallKind::Standalone(target.clone()),
+            "binary",
+            NEW,
+            false,
+        ),
+        (InstallKind::WindowsNsis, "nsis", NEW, false),
+        (app.clone(), "app", &archive[..], false),
+        (app, "app", &archive[..], true),
+    ] {
+        let (_s, mut st) = staged(dir.path(), format, body).await;
+        if unpacked {
+            st = unpack(&kind, st).await.unwrap();
+            std::fs::remove_dir_all(st.path()).unwrap();
+        } else {
+            std::fs::remove_file(st.path()).unwrap();
+        }
+        let got = install(&kind, st).unwrap_err();
+        let InstallError::Io { message, .. } = got else {
+            panic!("{got:?}")
+        };
+        let gone = "the downloaded update is no longer there";
+        assert_eq!(message, gone, "{format}, unpacked: {unpacked}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(exe(&bundle), b"old exe");
+        assert_eq!(leftovers(dir.path()), ["Dbento.app", "dbento"]);
+    }
+}
+
 /// Puts `body` at `path` the way another copy's update does: a new file renamed over it.
 fn replaced(path: &Path, body: &[u8]) {
     let other = path.with_extension("other");

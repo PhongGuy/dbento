@@ -74,7 +74,8 @@ pub enum DownloadError {
     },
 }
 
-/// Why installing a staged update failed. The install target is unchanged on every error.
+/// Why installing a staged update failed. The install target is unchanged on every error, unless
+/// it was moved aside and could not be put back; the error then names where it is.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {
