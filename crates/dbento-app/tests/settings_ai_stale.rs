@@ -9,31 +9,37 @@ use serde_json::{Value, json};
 
 use dbento_app::settings_dialog::SettingsView;
 
-const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n";
-const CHANGED: &str = "Another Dbento window changed the AI settings";
+pub(crate) const TOML: &str =
+    "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+pub(crate) const CHANGED: &str = "Another Dbento window changed the AI settings";
 
 /// Writes `entry` as another window or a text editor would, and returns the file's text.
-fn outside(s: &Started, entry: Value) -> String {
+pub(crate) fn outside(s: &Started, entry: Value) -> String {
     let text = json!({"v": 1, "workspaces": {key(s): entry}}).to_string();
     std::fs::write(policy(s), &text).unwrap();
     text
 }
-fn rows(ceiling: u64) -> Value {
+pub(crate) fn rows(ceiling: u64) -> Value {
     json!({"limits": {"max_rows": {"ceiling": ceiling}}})
 }
-fn text(s: &Started) -> String {
+pub(crate) fn text(s: &Started) -> String {
     std::fs::read_to_string(policy(s)).unwrap()
 }
-fn error(cx: &mut TestAppContext, s: &Started) -> String {
+pub(crate) fn error(cx: &mut TestAppContext, s: &Started) -> String {
     label_of(cx, s.win, "settings-ai-error").unwrap_or_default()
 }
-fn focus(cx: &mut TestAppContext, s: &Started, view: &Entity<SettingsView>, limit: Limit) {
+pub(crate) fn focus(
+    cx: &mut TestAppContext,
+    s: &Started,
+    view: &Entity<SettingsView>,
+    limit: Limit,
+) {
     let input = view.read_with(cx, |v, _| v.ai_ceiling_input(limit).unwrap());
     cx.update_window(s.win, |_, w, cx| input.update(cx, |st, cx| st.focus(w, cx)))
         .unwrap();
     cx.run_until_parked();
 }
-fn reactivate(cx: &mut TestAppContext, s: &Started) {
+pub(crate) fn reactivate(cx: &mut TestAppContext, s: &Started) {
     VisualTestContext::from_window(s.win, cx).deactivate_window();
     cx.run_until_parked();
     cx.update_window(s.win, |_, w, _| w.activate_window())

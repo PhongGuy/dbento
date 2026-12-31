@@ -1283,6 +1283,9 @@ impl Shell {
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
         // drawn for a while, and nobody would clear what is typed into it then.
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.ai_commit_typed(window, cx));
+        }
         let form = self.drop_connection_form(window, cx);
         let team = self.drop_team_dialog(window, cx);
         if form || team || !open_work::held(window, cx).is_empty() {
@@ -6849,8 +6852,11 @@ impl Shell {
                     .margin_top(top)
                     .on_close({
                         let view = view.clone();
-                        move |_, _, cx| {
-                            view.update(cx, |v, cx| v.cancel_recording(cx));
+                        move |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.cancel_recording(cx);
+                                v.ai_commit_typed(window, cx);
+                            });
                             let _ = shell.update(cx, |s, _| s.settings_view = None);
                         }
                     })

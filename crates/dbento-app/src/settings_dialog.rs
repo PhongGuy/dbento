@@ -331,6 +331,7 @@ impl SettingsView {
             self.nav_scroll.scroll_to_item(ix);
         }
         if self.page != page {
+            self.ai_commit_typed_soon(cx);
             self.page = page;
             self.picker = None;
             cx.notify();
@@ -368,6 +369,7 @@ impl SettingsView {
     // An open family list stays only while its row is still on screen.
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
+        self.ai_commit_typed_soon(cx);
         if let Some(t) = self.picker {
             let shown = match self.results(&keymap::commands(cx), cx) {
                 None => self.page == SettingsPage::Fonts,
@@ -1454,8 +1456,9 @@ impl Render for SettingsView {
                     .h(px(32.))
                     .primary()
                     .label("Close")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.cancel_recording(cx);
+                        this.ai_commit_typed(window, cx);
                         cx.emit(SettingsViewEvent::Close);
                     })),
             );
@@ -1465,6 +1468,12 @@ impl Render for SettingsView {
             .aria_label("Settings")
             .test_support()
             .key_context("SettingsView")
+            // Escape takes a typed limit back before the dialog closes on it; every other way out
+            // saves it.
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                this.ai_take_back(window, cx);
+                cx.propagate();
+            }))
             .track_focus(&self.focus)
             .size_full()
             .flex_1()

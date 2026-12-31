@@ -3,16 +3,18 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use dbento_core::{
     AiTuningPolicy, EditPolicyError, Limit, LogOutcome, PolicyEdit, ReadPolicyError,
     TuningLogEntry, Workspace, WorkspacePolicy, edit_ai_policy,
 };
+use gpui_kit::{App, Global};
 
 use crate::app::AppPaths;
 use crate::file_lock::{Locked, Locker, WriteHeld, lock_path};
+use crate::quit_save::{Job, report};
 
 /// What the AI page works on: the app's file locations and the open workspace, if any.
 #[derive(Clone)]
@@ -236,6 +238,46 @@ impl EditQueue {
         let done = edit_in_turn(&mut count, paths, dir, &next.seen, next.edit);
         Some((next, done))
     }
+}
+
+// Every page's queue with the paths and the folder it edits. A closed page's queue lives on in
+// the background jobs that still have to run it.
+#[derive(Default)]
+struct Queues(Vec<(Weak<EditQueue>, AppPaths, PathBuf)>);
+impl Global for Queues {}
+
+/// Has a quit finish the edits of `queue`, a page's over `context`, that are still on their way.
+pub(crate) fn finish_at_quit(queue: &Arc<EditQueue>, context: &AiPageContext, cx: &mut App) {
+    let Some(dir) = context.dir() else {
+        return;
+    };
+    let queues = &mut cx.default_global::<Queues>().0;
+    queues.retain(|(queue, ..)| queue.strong_count() > 0);
+    queues.push((
+        Arc::downgrade(queue),
+        context.paths().clone(),
+        dir.to_path_buf(),
+    ));
+}
+
+/// What a quit still owes the AI policy: each page's edits, in order and under the same lock and
+/// rules as ever. One already running is waited for, since it holds the turn.
+pub(crate) fn quit_jobs(cx: &App) -> Vec<Job> {
+    let Some(queues) = cx.try_global::<Queues>() else {
+        return Vec::new();
+    };
+    let live = (queues.0.iter())
+        .filter_map(|(queue, paths, dir)| Some((queue.upgrade()?, paths.clone(), dir.clone())));
+    live.map(|(queue, paths, dir)| -> Job {
+        Box::new(move || {
+            while let Some((_, done)) = queue.run_next(&paths, &dir) {
+                if let Err(e) = done.result {
+                    report(&e.to_string());
+                }
+            }
+        })
+    })
+    .collect()
 }
 
 /// Reads `dir`'s entry strictly, stamped in the same order as edits. Blocking.

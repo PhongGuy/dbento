@@ -323,6 +323,7 @@ mod segmented_look;
 mod session;
 mod session_count;
 mod settings_ai;
+mod settings_ai_leave;
 mod settings_ai_stale;
 mod settings_apply;
 mod settings_density;
