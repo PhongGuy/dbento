@@ -175,6 +175,12 @@ fn on_panic(info: &PanicHookInfo<'_>, previous: &dyn Fn(&PanicHookInfo<'_>)) {
         }
         thread::sleep(POLL);
     }
+    // Still watched, so an exit that hangs is cut short too.
+    if thread == ThreadKind::Main
+        && let Some(end) = crate::exit::main_panic_end()
+    {
+        end();
+    }
     returned.store(true, Ordering::SeqCst);
 }
 

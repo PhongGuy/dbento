@@ -181,16 +181,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 
 #[test]
 fn every_direct_open_is_listed_with_its_reason() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut code = BTreeMap::new();
-    let mut tests = BTreeSet::new();
-    for name in CRATES {
-        read_sources(&root.join(name).join("src"), &mut code, &mut tests);
-    }
-    let found: Vec<(String, usize)> = code
-        .iter()
-        .filter(|(path, _)| !is_test_file(path, &tests))
-        .map(|(path, text)| (shown(path, root), opens_in(text)))
+    let found: Vec<(String, usize)> = product_code(&CRATES)
+        .into_iter()
+        .map(|(path, text)| (path, opens_in(&text)))
         .filter(|(_, n)| *n > 0)
         .collect();
     let listed: Vec<_> = ALLOWED
@@ -205,6 +198,21 @@ fn every_direct_open_is_listed_with_its_reason() {
          Closing a file drops a SQLite or DuckDB session's locks on it. Read a path that may be \
          a database with file_look::Look; list an open that never is one, with the reason."
     );
+}
+
+/// Every source file of `crates` as its path below `crates/` and its text, both in path order and
+/// without comments or anything only a test build has.
+pub(crate) fn product_code(crates: &[&str]) -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut code = BTreeMap::new();
+    let mut tests = BTreeSet::new();
+    for name in crates {
+        read_sources(&root.join(name).join("src"), &mut code, &mut tests);
+    }
+    code.into_iter()
+        .filter(|(path, _)| !is_test_file(path, &tests))
+        .map(|(path, text)| (shown(&path, root), text))
+        .collect()
 }
 
 fn shown(path: &Path, root: &Path) -> String {

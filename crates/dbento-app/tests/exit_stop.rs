@@ -29,7 +29,7 @@ fn system_ssh() -> Option<PathBuf> {
     found
 }
 
-fn pid_file(dir: &Path) -> PathBuf {
+pub(crate) fn pid_file(dir: &Path) -> PathBuf {
     dir.join("proxy.pid")
 }
 
@@ -60,7 +60,7 @@ fn prepare(dir: &Path) {
 }
 
 /// The pid in `file`, waiting up to `limit` for it.
-fn pid_within(file: &Path, limit: Duration) -> Option<u32> {
+pub(crate) fn pid_within(file: &Path, limit: Duration) -> Option<u32> {
     let deadline = Instant::now() + limit;
     loop {
         if let Ok(text) = std::fs::read_to_string(file)
@@ -87,7 +87,7 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Asserts `pid` ends within `limit`.
-fn gone_within(pid: u32, limit: Duration, what: &str) {
+pub(crate) fn gone_within(pid: u32, limit: Duration, what: &str) {
     let deadline = Instant::now() + limit;
     while alive(pid) {
         assert!(Instant::now() < deadline, "{what}");
@@ -96,7 +96,7 @@ fn gone_within(pid: u32, limit: Duration, what: &str) {
 }
 
 /// SIGKILLs the proxy named in the pid file on drop if it still runs.
-struct KillOnDrop(PathBuf);
+pub(crate) struct KillOnDrop(pub(crate) PathBuf);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -182,7 +182,7 @@ pub(crate) fn child_dir(name: &str) -> Option<PathBuf> {
 
 /// Starts the host-key probe of `pg` on its own thread and runtime, which never returns
 /// while the ProxyCommand stalls, and gives the ProxyCommand's pid once it wrote it.
-fn start_proxy(dir: &Path) -> u32 {
+pub(crate) fn start_proxy(dir: &Path) -> u32 {
     let ssh = system_ssh().unwrap();
     let at = dir.to_owned();
     std::thread::spawn(move || {
@@ -202,7 +202,7 @@ fn start_proxy(dir: &Path) -> u32 {
 }
 
 /// A fresh prepared directory, or `None` without a system ssh.
-fn prepared() -> Option<tempfile::TempDir> {
+pub(crate) fn prepared() -> Option<tempfile::TempDir> {
     system_ssh()?;
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());

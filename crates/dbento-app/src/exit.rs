@@ -2,8 +2,8 @@
 //! process down, and SIGTERM, SIGHUP and SIGINT quit the app with a bounded wait, so no
 //! stalled tunnel outlives it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::App;
@@ -87,6 +87,22 @@ impl QuitRequests {
 /// ProxyCommands. The hook gives up on both after [`crate::crash::hook::HOOK_WAIT`].
 pub fn install_panic_hook(paths: Option<&AppPaths>) {
     crate::crash::hook::install(paths);
+}
+
+/// What ends the process after a main-thread panic, once set.
+static END: OnceLock<fn() -> !> = OnceLock::new();
+
+/// Has every panic on the main thread end the process through `end`, called when the panic hook
+/// has done its work or run out of time; the first call wins. `end` must run no destructor or
+/// exit handler: other threads still run and may hold any lock. Without this the hook returns
+/// and the thread unwinds. Only `main` sets it, as nothing may catch a main-thread panic then.
+pub fn end_after_main_panic(end: fn() -> !) {
+    let _ = END.set(end);
+}
+
+/// What [`end_after_main_panic`] was given.
+pub(crate) fn main_panic_end() -> Option<fn() -> !> {
+    END.get().copied()
 }
 
 /// Starts stopping ProxyCommands on a thread of its own, since the caller may hold a lock the stop
