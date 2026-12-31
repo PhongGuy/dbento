@@ -10,7 +10,7 @@ use crate::workspace::{
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -207,12 +207,12 @@ impl SecretStore for MemoryStore {
 
 /// Wraps a store so a call that never returns becomes `Unavailable` instead of a hang.
 ///
-/// The first timeout marks the store stuck; later calls fail at once without spawning a thread,
-/// until a late answer shows that it works again.
+/// While a call that timed out is still running, later ones fail at once without spawning a
+/// thread, so what it writes when it answers after all never replaces anything newer.
 pub struct TimedStore<S> {
     inner: Arc<S>,
     timeout: Duration,
-    stuck: Arc<AtomicBool>,
+    hung: Hung,
 }
 
 impl<S: SecretStore + 'static> TimedStore<S> {
@@ -226,7 +226,7 @@ impl<S: SecretStore + 'static> TimedStore<S> {
         TimedStore {
             inner: Arc::new(inner),
             timeout,
-            stuck: Arc::new(AtomicBool::new(false)),
+            hung: Hung::default(),
         }
     }
 
@@ -234,17 +234,51 @@ impl<S: SecretStore + 'static> TimedStore<S> {
         &self,
         call: impl FnOnce(&S) -> Result<T, SecretError> + Send + 'static,
     ) -> Result<T, SecretError> {
-        timed_call(&self.inner, self.timeout, &self.stuck, call)
+        timed_call(&self.inner, self.timeout, &self.hung, call)
     }
 }
 
-/// Runs `call` on its own thread so a blocked keychain cannot block the caller. The first
-/// timeout sets `stuck`, after which calls fail at once without spawning a thread; a call that
-/// answers after all, as one does once the user unlocks the keychain, clears it.
+/// How many calls of one store timed out and are still running.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hung(Arc<AtomicUsize>);
+
+/// One call's side of [`Hung`], shared by the caller and its worker. Whichever comes second
+/// knows about the other: the caller giving up, or the worker being done.
+struct Running {
+    hung: Hung,
+    settled: Arc<AtomicBool>,
+}
+
+impl Running {
+    /// Marks the caller as gone; false when the worker was done already.
+    fn give_up(&self) -> bool {
+        // Counted before the mark, so the worker never takes off a call not yet counted.
+        self.hung.0.fetch_add(1, Ordering::SeqCst);
+        let first = !self.settled.swap(true, Ordering::SeqCst);
+        if !first {
+            self.hung.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        first
+    }
+}
+
+/// The worker's end of [`Running`]: dropped once the call returned, or panicked.
+struct Done(Running);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        if self.0.settled.swap(true, Ordering::SeqCst) {
+            self.0.hung.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Runs `call` on its own thread so a blocked keychain cannot block the caller. A call that times
+/// out counts as `hung` until it returns, and while any does, calls fail at once without a thread.
 pub(crate) fn timed_call<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
     inner: &Arc<S>,
     timeout: Duration,
-    stuck: &Arc<AtomicBool>,
+    hung: &Hung,
     call: impl FnOnce(&S) -> Result<T, SecretError> + Send + 'static,
 ) -> Result<T, SecretError> {
     let timed_out = || SecretError::Unavailable {
@@ -253,33 +287,30 @@ pub(crate) fn timed_call<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
             crate::workspace::format_duration(timeout)
         ),
     };
-    if stuck.load(Ordering::SeqCst) {
+    let stopped = |_| SecretError::Failed {
+        message: "the keychain worker stopped".to_owned(),
+    };
+    if hung.0.load(Ordering::SeqCst) > 0 {
         return Err(timed_out());
     }
     let (tx, rx) = mpsc::channel();
     let inner = Arc::clone(inner);
-    let answered = Arc::clone(stuck);
+    let settled = Arc::new(AtomicBool::new(false));
+    let running = || Running {
+        hung: hung.clone(),
+        settled: Arc::clone(&settled),
+    };
+    let done = Done(running());
     std::thread::spawn(move || {
+        let _done = done;
         let _ = tx.send(call(&inner));
-        answered.store(false, Ordering::SeqCst);
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            stuck.store(true, Ordering::SeqCst);
-            // The worker clears the mark after it sends, so an answer that came just before the
-            // mark was set is here now, and any later one clears it.
-            match rx.try_recv() {
-                Ok(result) => {
-                    stuck.store(false, Ordering::SeqCst);
-                    result
-                }
-                Err(_) => Err(timed_out()),
-            }
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(SecretError::Failed {
-            message: "the keychain worker stopped".to_owned(),
-        }),
+        Err(mpsc::RecvTimeoutError::Timeout) if running().give_up() => Err(timed_out()),
+        // It was done just as the time ran out, so its answer is here or it panicked.
+        Err(mpsc::RecvTimeoutError::Timeout) => rx.recv().map_err(stopped)?,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped(mpsc::RecvError)),
     }
 }
 

@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use url::{Host, Url};
 
-use crate::secrets::{SecretError, timed_call};
+use crate::secrets::{Hung, SecretError, timed_call};
 
 /// A team server's base address: http or https, lowercase scheme and host, no trailing slash.
 #[non_exhaustive]
@@ -168,13 +167,13 @@ impl TokenStore for MemoryTokenStore {
     }
 }
 
-/// Bounds each call of `inner` to `limit`. The first timeout marks the store stuck, and later
-/// calls fail at once without a thread, until a late answer shows that it works again.
+/// Bounds each call of `inner` to `limit`. While one that timed out is still running, later calls
+/// fail at once without a thread.
 #[non_exhaustive]
 pub struct TimedTokenStore {
     inner: Arc<dyn TokenStore>,
     limit: Duration,
-    stuck: Arc<AtomicBool>,
+    hung: Hung,
 }
 
 impl TimedTokenStore {
@@ -183,7 +182,7 @@ impl TimedTokenStore {
         TimedTokenStore {
             inner,
             limit,
-            stuck: Arc::new(AtomicBool::new(false)),
+            hung: Hung::default(),
         }
     }
 }
@@ -192,7 +191,7 @@ impl fmt::Debug for TimedTokenStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimedTokenStore")
             .field("limit", &self.limit)
-            .field("stuck", &self.stuck)
+            .field("hung", &self.hung)
             .finish_non_exhaustive()
     }
 }
@@ -200,21 +199,21 @@ impl fmt::Debug for TimedTokenStore {
 impl TokenStore for TimedTokenStore {
     fn get(&self, account: &TeamAccount) -> Result<Option<TeamToken>, SecretError> {
         let account = account.clone();
-        timed_call(&self.inner, self.limit, &self.stuck, move |s| {
+        timed_call(&self.inner, self.limit, &self.hung, move |s| {
             s.get(&account)
         })
     }
 
     fn set(&self, account: &TeamAccount, token: &TeamToken) -> Result<(), SecretError> {
         let (account, token) = (account.clone(), token.clone());
-        timed_call(&self.inner, self.limit, &self.stuck, move |s| {
+        timed_call(&self.inner, self.limit, &self.hung, move |s| {
             s.set(&account, &token)
         })
     }
 
     fn delete(&self, account: &TeamAccount) -> Result<(), SecretError> {
         let account = account.clone();
-        timed_call(&self.inner, self.limit, &self.stuck, move |s| {
+        timed_call(&self.inner, self.limit, &self.hung, move |s| {
             s.delete(&account)
         })
     }
