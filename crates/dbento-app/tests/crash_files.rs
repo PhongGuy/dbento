@@ -122,3 +122,49 @@ fn a_file_that_is_no_report_is_removed_and_no_folder_is_no_report() {
     assert!(claim(&dir.path().join("none")).is_empty());
     assert!(!dir.path().join("none").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_report_that_cannot_be_read_now_waits_for_a_later_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), "a", 1, 3600);
+    let at = report_path(dir.path(), "a");
+    let mode = |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    assert!(claim(dir.path()).is_empty());
+    prune(dir.path(), SystemTime::now());
+    assert!(at.exists(), "an error says nothing about the report");
+    mode(0o600);
+    assert_eq!(claim(dir.path()).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stale_lock_beside_a_link_to_nothing_leaves_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    File::create(lock_path(dir.path(), "a")).unwrap();
+    aged(&lock_path(dir.path(), "a"), 3600);
+    let link = report_path(dir.path(), "a");
+    std::os::unix::fs::symlink("nowhere", &link).unwrap();
+    prune(dir.path(), SystemTime::now());
+    assert!(claim(dir.path()).is_empty());
+    assert!(link.is_symlink(), "it was never read");
+}
+
+#[test]
+fn only_reports_take_the_places_a_start_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 1..=4u32 {
+        seed(dir.path(), &format!("r{n}"), n, u64::from(n) * 100);
+    }
+    // All newer than the reports.
+    std::fs::write(dir.path().join("x1.json"), "{").unwrap();
+    std::fs::create_dir(dir.path().join("x2.json")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", dir.path().join("x3.json")).unwrap();
+    prune(dir.path(), SystemTime::now());
+    let kept = |run| report_path(dir.path(), run).exists();
+    assert!(kept("r1") && kept("r2") && kept("r3"));
+    assert!(!kept("r4"), "the oldest of four");
+}

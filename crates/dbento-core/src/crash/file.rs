@@ -21,8 +21,9 @@ pub fn valid_run(run: &str) -> bool {
 }
 
 /// Writes `report` to `<run>.json` in `dir` in one step, over an older one of the same run. The
-/// folder is made when missing, and both are open to this user only. Stack lines that do not fit
-/// in 16 KiB are left out. A `run` that is not a [`valid_run`] is `InvalidInput`.
+/// file is open to this user only (0600), and so is a folder made here (0700); a folder that
+/// exists keeps its mode. Stack lines that do not fit in 16 KiB are left out. A `run` that is not
+/// a [`valid_run`] is `InvalidInput`.
 pub fn write(dir: &Path, run: &str, report: &Report) -> io::Result<()> {
     if !valid_run(run) {
         return Err(io::Error::new(
@@ -42,13 +43,20 @@ pub fn write(dir: &Path, run: &str, report: &Report) -> io::Result<()> {
     written
 }
 
-/// The report in the file at `path`, or `None` when it is missing, larger than 16 KiB, no regular
-/// file or not a report. A path or a name that a report may not show is replaced by what the
-/// report says in its place.
+/// The report in the file at `path`, or `None` when [`try_read`] finds none or fails.
 pub fn read(path: &Path) -> Option<Report> {
+    try_read(path).ok().flatten()
+}
+
+/// The report in the file at `path`, or `None` when its content is larger than 16 KiB or not a
+/// report. A path or a name that a report may not show is replaced by what the report says in its
+/// place. An error means that nothing is known about the content: the file is missing, cannot be
+/// read now, or is no regular file.
+pub fn try_read(path: &Path) -> io::Result<Option<Report>> {
+    let not_a_file = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
     // Asked before the open, since opening a FIFO waits for its other end.
-    if !std::fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(not_a_file());
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -58,18 +66,19 @@ pub fn read(path: &Path) -> Option<Report> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_file());
     }
     let mut json = Vec::new();
     // One byte more than fits tells a file that is too large.
     let limit = MAX_FILE as u64 + 1;
-    file.take(limit).read_to_end(&mut json).ok()?;
+    file.take(limit).read_to_end(&mut json)?;
     if json.len() > MAX_FILE {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_slice::<Stored>(&json).ok()?.checked()
+    let stored = serde_json::from_slice::<Stored>(&json).ok();
+    Ok(stored.and_then(Stored::checked))
 }
 
 /// The file's content, with lines taken off the end of the longer stack until it fits.

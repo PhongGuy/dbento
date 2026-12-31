@@ -96,6 +96,40 @@ fn a_changed_file_shows_nothing_but_what_a_report_may_say() {
 }
 
 #[test]
+fn a_file_that_was_not_read_is_told_from_one_that_is_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("r1.json");
+    for content in ["{".to_owned(), String::new(), " ".repeat(17 * 1024)] {
+        std::fs::write(&at, content).unwrap();
+        assert!(matches!(try_read(&at), Ok(None)));
+    }
+    let missing = try_read(&dir.path().join("none.json")).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    let folder = try_read(dir.path()).unwrap_err();
+    assert_ne!(folder.kind(), io::ErrorKind::NotFound);
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&at, &link).unwrap();
+        assert!(try_read(&link).is_err(), "a link");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wider_folder_keeps_its_mode_and_the_report_stays_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let crashes = dir.path().join("crashes");
+    std::fs::create_dir(&crashes).unwrap();
+    std::fs::set_permissions(&crashes, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&crashes, "r1", &report()).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&crashes), 0o755);
+    assert_eq!(mode(&file(dir.path())), 0o600);
+}
+
+#[test]
 fn version_system_and_processor_are_checked_when_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("r1.json");

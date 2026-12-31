@@ -10,7 +10,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 mod file;
 mod stack;
-pub use file::{read, valid_run, write};
+pub use file::{read, try_read, valid_run, write};
 pub use stack::frames;
 
 /// The longest link a report gives, in bytes.

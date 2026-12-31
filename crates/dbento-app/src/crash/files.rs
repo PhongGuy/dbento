@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -43,29 +44,39 @@ pub(crate) fn remove(dir: &Path, run: &str, lock: File) {
 }
 
 /// Removes all but the newest [`KEPT`] reports, and the locks without a report that are older
-/// than [`STALE`]. The files of a run that still lives stay.
+/// than [`STALE`]. The files of a run that still lives stay, and so does what does not read as a
+/// report: it takes no place of one, and [`claim`] decides about it.
 pub fn prune(dir: &Path, now: SystemTime) {
-    for (_, run) in newest_first(dir, "json").into_iter().skip(KEPT) {
+    let reports = newest_first(dir, "json")
+        .into_iter()
+        .filter(|(_, run)| crash::read(&report_path(dir, run)).is_some());
+    for (_, run) in reports.skip(KEPT) {
         if let Ok(Some(lock)) = try_take(&lock_path(dir, &run)) {
             remove(dir, &run, lock);
         }
     }
     for (changed, run) in newest_first(dir, "lock") {
         let stale = now.duration_since(changed).is_ok_and(|age| age > STALE);
-        if !stale || report_path(dir, &run).exists() {
+        if !stale || !no_report(dir, &run) {
             continue;
         }
         // The run may have crashed since that look, so its report is looked for again.
         if let Ok(Some(lock)) = try_take(&lock_path(dir, &run))
-            && !report_path(dir, &run).exists()
+            && no_report(dir, &run)
         {
             remove(dir, &run, lock);
         }
     }
 }
 
+/// Whether nothing at all is where `run` leaves its report. An error other than that is a no.
+fn no_report(dir: &Path, run: &str) -> bool {
+    std::fs::symlink_metadata(report_path(dir, run)).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
 /// Takes every report whose run has ended, newest first. No other process gets them until they
-/// are dropped. Blocks for up to [`CLAIM_WAIT`] while another process holds one.
+/// are dropped. A file whose content is no report is removed, and one that cannot be read now
+/// stays for a later start. Blocks for up to [`CLAIM_WAIT`] while another process holds one.
 pub fn claim(dir: &Path) -> Vec<Claimed> {
     let start = Instant::now();
     let mut waiting = newest_first(dir, "json");
@@ -74,8 +85,8 @@ pub fn claim(dir: &Path) -> Vec<Claimed> {
         waiting.retain(|(changed, run)| match try_take(&lock_path(dir, run)) {
             Ok(Some(lock)) => {
                 // Read only now: another window may have removed it before the lock was free.
-                match crash::read(&report_path(dir, run)) {
-                    Some(report) => claimed.push((
+                match crash::try_read(&report_path(dir, run)) {
+                    Ok(Some(report)) => claimed.push((
                         *changed,
                         Claimed {
                             dir: dir.to_owned(),
@@ -84,7 +95,10 @@ pub fn claim(dir: &Path) -> Vec<Claimed> {
                             lock,
                         },
                     )),
-                    None => remove(dir, run, lock),
+                    Ok(None) => remove(dir, run, lock),
+                    Err(e) if e.kind() == ErrorKind::NotFound => remove(dir, run, lock),
+                    // A child process being started may hold a copy of the handle for a moment.
+                    Err(_) => drop(lock.unlock()),
                 }
                 false
             }
