@@ -251,18 +251,17 @@ fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> 
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    // A time that cannot be read or lies ahead is not trusted, so everything is kept.
+    // A time that cannot be read or lies ahead says nothing, so the record is not old.
     let written = meta.modified().ok();
-    let Some(age) = written.and_then(|t| system.now.duration_since(t).ok()) else {
-        return false;
-    };
+    let age = written.and_then(|t| system.now.duration_since(t).ok());
+    let waited = |least| age.is_some_and(|age| age >= least);
     let mut text = Vec::new();
     if file.take(MAX_RECORD + 1).read_to_end(&mut text).is_err() {
         return false;
     }
     match content(&text) {
-        Content::HalfMade => age >= HALF_MADE,
-        Content::Unknown => age >= GIVEN_UP,
+        Content::HalfMade => waited(HALF_MADE),
+        Content::Unknown => waited(GIVEN_UP),
         Content::Temp(temp) => {
             let owner = (system.owner)(path, &meta);
             match remove_temp(&temp, owner, system) {
@@ -273,7 +272,7 @@ fn is_done(path: &Path, file: &File, system: &System<'_>, swept: &mut Swept) -> 
                 Ok(false) => {}
                 Err(source) => swept.kept.push(KeptTemp { path: temp, source }),
             }
-            age >= GIVEN_UP
+            waited(GIVEN_UP)
         }
     }
 }

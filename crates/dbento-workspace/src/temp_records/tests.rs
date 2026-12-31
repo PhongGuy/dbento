@@ -303,13 +303,26 @@ fn a_missing_file_keeps_its_record_for_thirty_days() {
     assert!(!record.exists(), "kept for ever");
 }
 
+// The free lock proves the run is gone, whatever the clock said then or says now.
 #[test]
-fn a_record_from_the_future_is_kept_with_its_file() {
+fn a_leftover_goes_even_if_the_clock_was_set_back() {
     let place = place();
     let (temp, record) = place.leftover();
     set_time(&record, SystemTime::now() + DAY);
-    did_nothing(&place.records.sweep());
-    assert!(temp.exists() && record.exists(), "trusted a wrong clock");
+    assert_eq!(place.records.sweep().removed, 1);
+    assert!(!temp.exists() && !record.exists(), "waited for the clock");
+}
+
+#[test]
+fn a_record_from_the_future_is_not_old() {
+    let place = place();
+    let missing = content(&place.user.join(TEMP));
+    for text in ["", "dbento-temp 2\n", &missing] {
+        let record = place.left(text, Duration::ZERO);
+        set_time(&record, SystemTime::now() + DAY);
+        did_nothing(&place.records.sweep());
+        assert!(record.exists(), "dropped {text:?}");
+    }
 }
 
 #[test]
