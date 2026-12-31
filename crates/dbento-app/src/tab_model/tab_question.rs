@@ -55,13 +55,14 @@ impl TabModel {
         self.discard.as_ref().filter(|q| !q.settled).map(|q| q.id)
     }
 
-    /// Words question `id` now that the editors are staged but for `fields` whose text cannot be.
-    /// True when nothing is at stake, so the caller answers it with Discard unasked.
-    pub fn settle_question(&mut self, id: u64, fields: usize, cx: &mut Context<Self>) -> bool {
+    /// Words question `id` now that the editors are staged but for the `open` fields, by name,
+    /// whose text cannot be. True when nothing is at stake, so the caller answers it with Discard
+    /// unasked.
+    pub fn settle_question(&mut self, id: u64, open: &[&str], cx: &mut Context<Self>) -> bool {
+        let fields = open.len();
         let staged = self.edits.len();
         if fields == 0 {
-            // A view that went with its editor open never said so.
-            self.editors.clear();
+            self.forget_editors();
         }
         let Some(q) = self.discard.as_mut().filter(|q| q.id == id && !q.settled) else {
             return false;
@@ -78,7 +79,7 @@ impl TabModel {
         let edits = (staged > 0).then(|| UNSAVED.to_owned());
         let parts = edits
             .into_iter()
-            .chain(field_detail(&verb(&q.action), fields));
+            .chain(field_detail(&verb(&q.action), open));
         q.detail = parts.collect::<Vec<_>>().join(" ");
         cx.notify();
         false

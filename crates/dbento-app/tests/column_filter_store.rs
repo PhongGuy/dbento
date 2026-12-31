@@ -1,6 +1,7 @@
 //! Column filters over a result store: what is shown, in which order, as rows come and go.
 use crate::support;
-use dbento_app::results::{FilterScan, ResultLedger, ResultStore};
+use crate::support::arrange::{catch_up, land};
+use dbento_app::results::{Arrange, ResultLedger, ResultStore};
 use dbento_core::{CellRef, Engine, FilterTextError, ResultBatch};
 
 const ROWS: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
@@ -27,24 +28,8 @@ fn ids(s: &ResultStore) -> Vec<i64> {
         })
         .collect()
 }
-/// Lands `scan`, then every scan the rows that arrived meanwhile need; says how many ran.
-fn land(s: &mut ResultStore, scan: Option<FilterScan>) -> usize {
-    let mut scan = scan;
-    let mut ran = 0;
-    while let Some(next) = scan {
-        s.land_filter(next.run().expect("nothing stopped it"));
-        scan = s.catch_up();
-        ran += 1;
-    }
-    ran
-}
-/// Searches the rows no scan has seen yet.
-fn catch_up(s: &mut ResultStore) -> usize {
-    let scan = s.catch_up();
-    land(s, scan)
-}
 /// Types `text` in column `col` and asks for the scan it needs, if any.
-fn ask(s: &mut ResultStore, col: usize, text: &str) -> Option<FilterScan> {
+fn ask(s: &mut ResultStore, col: usize, text: &str) -> Option<Arrange> {
     s.set_column_text(col, text, Some(Engine::Sqlite));
     s.filter_scan()
 }
@@ -153,7 +138,7 @@ fn rows_that_arrive_wait_until_a_scan_has_searched_them() {
             s.sort_local(1, false);
         }
         filter(&mut s, 2, "=3");
-        assert!(s.catch_up().is_none(), "every row was searched");
+        assert!(s.arrange().is_none(), "every row was searched");
         let (mark, shown, first) = (s.filter_mark(), ids(&s), s.rows());
         for b in batches {
             s.push(b);
@@ -185,17 +170,17 @@ fn rows_that_arrive_during_a_catch_up_wait_for_the_next() {
         let mark = s.filter_mark();
         s.push(batches.next().unwrap());
         let second = s.rows();
-        let scan = s.catch_up().unwrap();
-        assert!(s.awaits(&scan) && s.is_filtered());
+        let scan = s.arrange().unwrap();
+        assert!(s.awaits(scan.id()) && s.is_filtered());
         for b in batches {
             s.push(b);
-            assert!(s.catch_up().is_none(), "one scan at a time");
+            assert!(s.arrange().is_none(), "one scan at a time");
         }
         assert!(
-            ask(&mut s, 2, "=3").is_none() && s.awaits(&scan),
+            ask(&mut s, 2, "=3").is_none() && s.awaits(scan.id()),
             "the same filter asked for again leaves it running"
         );
-        s.land_filter(scan.run().unwrap());
+        s.land(scan.run().unwrap());
         assert_eq!((s.searched(), s.filter_mark()), (second, mark));
         assert!(ids(&s).iter().all(|&id| id as u64 <= second));
         assert_eq!(catch_up(&mut s), 1, "each batch is searched once");
@@ -243,12 +228,12 @@ fn another_filter_replaces_a_catch_up_and_searches_every_row() {
     for b in batches {
         s.push(b);
     }
-    let catching = s.catch_up().unwrap();
+    let catching = s.arrange().unwrap();
     let other = ask(&mut s, 2, "=4").unwrap();
     assert!(catching.run().is_none(), "a replaced catch-up stops");
     // Back at the shown filter the rows it has not searched still wait.
     let back = ask(&mut s, 2, "=3").expect("some rows were not searched");
-    assert!(other.run().is_none() && s.awaits(&back));
+    assert!(other.run().is_none() && s.awaits(back.id()));
     let other = ask(&mut s, 2, "=4").unwrap();
     assert_eq!(land(&mut s, Some(other)), 1);
     assert_ne!(s.filter_mark(), mark);
@@ -256,7 +241,7 @@ fn another_filter_replaces_a_catch_up_and_searches_every_row() {
     assert_eq!(ids(&s), (4..=5_000).step_by(10).collect::<Vec<_>>());
     s.clear_column_filters();
     assert_eq!((s.searched(), s.shown()), (5000, 5000));
-    assert!(s.catch_up().is_none(), "nothing to search without a filter");
+    assert!(s.arrange().is_none(), "nothing to search without a filter");
 }
 
 #[test]
@@ -279,12 +264,12 @@ fn a_scan_lands_over_rows_that_arrived_meanwhile() {
     s.push(batches.next().unwrap());
     let first = s.rows();
     let scan = ask(&mut s, 2, "=3").unwrap();
-    assert!(s.awaits(&scan) && s.holds_filter() && !s.is_filtered());
+    assert!(s.awaits(scan.id()) && s.holds_filter() && !s.is_filtered());
     let done = scan.run().unwrap();
     for b in batches {
         s.push(b);
     }
-    s.land_filter(done);
+    s.land(done);
     assert_eq!(s.searched(), first, "what it saw shows at once");
     assert!(s.is_filtered() && ids(&s).iter().all(|&id| id as u64 <= first));
     assert_eq!(catch_up(&mut s), 1);
@@ -306,9 +291,10 @@ fn a_batch_arriving_while_another_filter_is_scanned_waits_for_it() {
         for b in batches {
             s.push(b);
         }
-        assert!(s.catch_up().is_none(), "the other filter's scan goes first");
+        assert!(s.arrange().is_none(), "the other filter's scan goes first");
         assert_eq!(ids(&s), shown, "the filter in force took no new rows");
-        land(&mut s, Some(done));
+        s.land(done);
+        catch_up(&mut s);
         let mut rebuilt = full();
         if sorted {
             rebuilt.sort_local(1, false);
@@ -332,7 +318,7 @@ fn a_landing_never_searches_what_arrived_meanwhile() {
             s.push(b.clone());
         }
         let rows = s.rows();
-        s.land_filter(done);
+        s.land(done);
         assert_eq!((s.is_filtered(), s.searched(), s.shown()), (true, 0, 0));
         assert_eq!(catch_up(&mut s), 1);
         assert_eq!((s.searched(), s.shown()), (rows, rows / 10));
@@ -344,14 +330,14 @@ fn only_the_latest_scan_lands() {
     let mut s = full();
     let first = ask(&mut s, 0, "<=20").unwrap();
     let second = ask(&mut s, 0, "<=2").unwrap();
-    assert!(!s.awaits(&first));
+    assert!(!s.awaits(first.id()));
     assert!(first.run().is_none(), "a replaced scan stops");
     land(&mut s, Some(second));
     assert_eq!(ids(&s), [1, 2]);
     // An answer that finished before it was replaced, or for another run's rows, is dropped.
     let late = ask(&mut s, 0, "<=9").unwrap().run().unwrap();
     s.clear_column_filters();
-    s.land_filter(late);
+    s.land(late);
     assert_eq!((s.shown(), s.is_filtered()), (5000, false));
     let scan = ask(&mut s, 0, "<=9").unwrap();
     drop(s);
@@ -388,7 +374,7 @@ fn a_closed_result_gives_its_filter_back() {
     let scan = ask(&mut s, 0, "<=30").unwrap();
     s.release_rows();
     assert_eq!((s.shown(), s.is_filtered(), ledger.total()), (0, false, 0));
-    assert!(!s.awaits(&scan));
+    assert!(!s.awaits(scan.id()));
     assert!(scan.run().is_none(), "the scan stopped");
 }
 
@@ -412,7 +398,7 @@ fn going_back_to_the_shown_filter_stops_the_scan_for_another() {
     let mark = s.filter_mark();
     let other = ask(&mut s, 2, "=4").unwrap();
     assert!(ask(&mut s, 2, "=3").is_none(), "the rows already follow it");
-    assert!(!s.awaits(&other) && other.run().is_none());
+    assert!(!s.awaits(other.id()) && other.run().is_none());
     assert_eq!((s.filter_mark(), s.shown()), (mark, 500));
     assert_eq!(s.column_filters().collect::<Vec<_>>(), [(2, "=3")]);
 }
@@ -458,14 +444,14 @@ fn a_scan_lands_over_a_sort_that_changed_meanwhile() {
     let mut s = full();
     let done = ask(&mut s, 2, "=3").unwrap().run().unwrap();
     s.sort_local(1, true);
-    s.land_filter(done);
+    s.land(done);
     let mut rebuilt = full();
     rebuilt.sort_local(1, true);
     filter(&mut rebuilt, 2, "=3");
     assert_eq!(ids(&s), ids(&rebuilt));
     let done = ask(&mut s, 2, "=4").unwrap().run().unwrap();
     s.clear_local_sort();
-    s.land_filter(done);
+    s.land(done);
     assert_eq!(ids(&s), (4..=5_000).step_by(10).collect::<Vec<_>>());
 }
 
@@ -565,10 +551,10 @@ fn a_landing_walks_no_loaded_row() {
             let what = format!("{text} over {rows}, sorted {sorted}");
             let mut s = plain.snapshot();
             let first = ask(&mut s, 2, text).unwrap().run().unwrap();
-            assert_eq!(s.land_filter(first), 0, "the first scan, {what}");
+            assert_eq!(s.land(first), 0, "the first scan, {what}");
             s.push(batches[0].clone());
-            let more = s.catch_up().unwrap().run().unwrap();
-            assert_eq!(s.land_filter(more), 0, "the catch-up, {what}");
+            let more = s.arrange().unwrap().run().unwrap();
+            assert_eq!(s.land(more), 0, "the catch-up, {what}");
             let mut fresh = plain.snapshot();
             fresh.push(batches[0].clone());
             filter(&mut fresh, 2, text);
@@ -582,13 +568,13 @@ fn rows_sorted_in_during_a_scan_leave_its_order_right() {
     let (mut s, batches) = filled(5_000, true);
     let first = ask(&mut s, 2, "<=4").unwrap();
     s.push(batches[1].clone());
-    assert_eq!(s.land_filter(first.run().unwrap()), 0);
+    assert_eq!(s.land(first.run().unwrap()), 0);
     let mut before = filled(5_000, true).0;
     filter(&mut before, 2, "<=4");
     assert_eq!(ids(&s), ids(&before), "the new rows wait");
-    let more = s.catch_up().unwrap();
+    let more = s.arrange().unwrap();
     s.push(batches[2].clone());
-    assert_eq!(s.land_filter(more.run().unwrap()), 0);
+    assert_eq!(s.land(more.run().unwrap()), 0);
     assert_eq!(catch_up(&mut s), 1);
     let mut fresh = filled(5_000, true).0;
     fresh.push(batches[1].clone());
@@ -616,7 +602,7 @@ fn a_sort_changed_during_a_scan_is_followed_by_the_landing() {
         let (mut s, _) = filled(5_000, true);
         let scan = ask(&mut s, 2, "<=4").unwrap();
         resort(&mut s);
-        assert_eq!(s.land_filter(scan.run().unwrap()), walked, "{what}");
+        assert_eq!(s.land(scan.run().unwrap()), walked, "{what}");
         let (mut fresh, _) = filled(5_000, true);
         resort(&mut fresh);
         filter(&mut fresh, 2, "<=4");

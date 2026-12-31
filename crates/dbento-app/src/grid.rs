@@ -13,14 +13,15 @@ use dbento_core::{
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::table::{Column, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::{ActiveTheme as _, Size, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
+    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point,
+    px, size,
 };
 
 use crate::ai_settings::clip_error;
@@ -381,6 +382,8 @@ pub struct GridSelection {
     anchor: (usize, usize),
     focus: (usize, usize),
     extra_rows: BTreeSet<usize>,
+    /// The first loaded row that is no part of the rectangle; None takes in every row inside.
+    limit: Option<u64>,
 }
 
 impl GridSelection {
@@ -390,7 +393,31 @@ impl GridSelection {
             anchor,
             focus,
             extra_rows: BTreeSet::new(),
+            limit: None,
         }
+    }
+
+    /// Keeps rows that land inside the rectangle later out of it: `placed` is how many loaded rows
+    /// the shown order holds now. A limit already set stays; `set_focus` lifts it.
+    pub fn limit_to(&mut self, placed: u64) {
+        self.limit.get_or_insert(placed);
+    }
+
+    /// Whether table row `row`, which shows loaded row `loaded`, landed inside the rectangle after
+    /// its limit was set, so only adding it whole selects it.
+    pub fn excludes(&self, row: usize, loaded: u64) -> bool {
+        self.limit.is_some_and(|limit| loaded >= limit) && !self.extra_rows.contains(&row)
+    }
+
+    /// The same selection with every table row where `to` says it went, added rows that are gone
+    /// left out; None when an end of the rectangle is gone.
+    pub fn map_rows(&self, to: impl Fn(usize) -> Option<usize>) -> Option<Self> {
+        Some(GridSelection {
+            anchor: (to(self.anchor.0)?, self.anchor.1),
+            focus: (to(self.focus.0)?, self.focus.1),
+            extra_rows: self.extra_rows.iter().filter_map(|&r| to(r)).collect(),
+            limit: self.limit,
+        })
     }
 
     /// Where the range started.
@@ -403,9 +430,11 @@ impl GridSelection {
         self.focus
     }
 
-    /// Moves the moving corner, keeping the anchor and the added rows.
+    /// Moves the moving corner, keeping the anchor and the added rows. The rectangle is made anew,
+    /// so it takes in every row now inside it.
     pub fn set_focus(&mut self, focus: (usize, usize)) {
         self.focus = focus;
+        self.limit = None;
     }
 
     /// Adds table row `row` whole, or drops it when it was added.
@@ -499,6 +528,9 @@ fn modifier_click(
     } else {
         range.toggle_row(row);
     }
+    if let Some(store) = table.delegate().store(cx) {
+        range.limit_to(store.searched());
+    }
     let focus = range.focus();
     table.delegate_mut().range = Some(range);
     // The pane keeps the range on the select event naming its focus.
@@ -506,6 +538,95 @@ fn modifier_click(
         table.set_selected_cell(focus.0, focus.1, cx);
     }
     cx.notify();
+}
+
+/// A row as the grid drew it. Rows land between frames, and a press is meant for the row that was
+/// on screen, whichever table row it is by then.
+#[derive(Clone, Copy)]
+struct DrawnRow {
+    run: u64,
+    stmt: usize,
+    row: usize,
+    /// None for an inserted row, which keeps its table row.
+    loaded: Option<u64>,
+}
+
+/// Answers a press on the cell at `col` of `drawn`. The kit picks on the release, by a table row
+/// that others may have taken since, so the press picks and stops there: a release alone is
+/// nothing to the kit.
+fn press_cell(
+    table: &mut TableState<ResultsDelegate>,
+    drawn: Option<DrawnRow>,
+    col: usize,
+    e: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let grid = table.delegate();
+    let Some(row) = drawn.and_then(|drawn| grid.row_now(drawn, cx)) else {
+        cx.stop_propagation();
+        return;
+    };
+    // The open editor's cell keeps its presses, which place the caret and select text.
+    let full = grid.data(col, cx).map_or(0, |data| data + 1);
+    if (grid.editing.as_ref()).is_some_and(|(r, c, _)| (*r, *c) == (row, full)) {
+        return;
+    }
+    if e.modifiers.shift || e.modifiers.secondary(cx) {
+        modifier_click(table, row, col, e.modifiers, window, cx);
+        return;
+    }
+    cx.stop_propagation();
+    window.focus(&table.focus_handle(cx), cx);
+    let grid = table.delegate_mut();
+    grid.range = None;
+    let pinned = grid.menu_cell.take().is_some();
+    // As the kit has it: a second click on the picked cell picks its row, a double one opens it.
+    let double = e.click_count == 2;
+    if !pinned && !double && table.selected_cell() == Some((row, col)) {
+        pick_row(table, row, cx);
+        return;
+    }
+    table.set_selected_cell(row, col, cx);
+    (table.vertical_scroll_handle).scroll_to_item(row, ScrollStrategy::Center);
+    table.scroll_to_col(col, cx);
+    if double {
+        cx.emit(TableEvent::DoubleClickedCell(row, col));
+    }
+}
+
+/// Answers a press on `drawn` beside its cells, which picks the whole row.
+fn press_row(
+    table: &mut TableState<ResultsDelegate>,
+    drawn: Option<DrawnRow>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let grid = table.delegate();
+    let row = drawn.and_then(|drawn| grid.row_now(drawn, cx));
+    // A press in the open editor passes its cell and comes here.
+    if row.is_some_and(|row| grid.editing.as_ref().is_some_and(|(r, ..)| *r == row)) {
+        return;
+    }
+    cx.stop_propagation();
+    window.focus(&table.focus_handle(cx), cx);
+    if let Some(row) = row {
+        pick_row(table, row, cx);
+    }
+}
+
+/// Selects table row `row` and brings a cut-off one into view at the edge it is cut off by.
+fn pick_row(
+    table: &mut TableState<ResultsDelegate>,
+    row: usize,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let edge = match table.selected_row() {
+        Some(before) if row <= before => ScrollStrategy::Top,
+        _ => ScrollStrategy::Bottom,
+    };
+    table.set_selected_row(row, cx);
+    table.vertical_scroll_handle.scroll_to_item(row, edge);
 }
 
 /// How far either side of a header boundary the divider takes the hover colour, matching
@@ -581,7 +702,7 @@ impl ResultsDelegate {
             .child(canvas(|_, _, _| {}, paint).size_full())
     }
 
-    fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
+    pub(crate) fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
         self.model
             .read(cx)
             .results()
@@ -641,6 +762,38 @@ impl ResultsDelegate {
             self.model.read(cx).grid_row(row)
         } else {
             GridRow::Loaded(row as u64)
+        }
+    }
+
+    /// What a press on table row `row` of the frame being drawn is meant for.
+    fn drawn_row(&self, row: usize, cx: &App) -> Option<DrawnRow> {
+        let loaded = match self.grid_row(row, cx) {
+            GridRow::Loaded(shown) => Some(self.store(cx)?.loaded_row(shown)?),
+            GridRow::Inserted(_) => None,
+        };
+        Some(DrawnRow {
+            run: self.model.read(cx).run_id(),
+            stmt: self.stmt,
+            row,
+            loaded,
+        })
+    }
+
+    /// The table row that shows `drawn` now; None once a run, another result or a filter took it
+    /// away.
+    fn row_now(&self, drawn: DrawnRow, cx: &App) -> Option<usize> {
+        let m = self.model.read(cx);
+        if (drawn.run, drawn.stmt) != (m.run_id(), self.stmt) {
+            return None;
+        }
+        let inserted = if self.stmt == 0 {
+            m.edits().inserted()
+        } else {
+            0
+        };
+        match drawn.loaded {
+            Some(loaded) => Some(self.store(cx)?.shown_row(loaded)? as usize + inserted),
+            None => Some(drawn.row).filter(|&row| row < inserted),
         }
     }
 
@@ -841,6 +994,23 @@ impl TableDelegate for ResultsDelegate {
             .children(self.field_out_of_view(window, cx))
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let drawn = self.drawn_row(row_ix, cx);
+        // A layer under the cells: its press is over before the kit's row hears of it.
+        let beside = div().absolute().inset_0().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |table, _: &MouseDownEvent, window, cx| {
+                press_row(table, drawn, window, cx);
+            }),
+        );
+        div().id(("row", row_ix)).child(beside)
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -854,29 +1024,36 @@ impl TableDelegate for ResultsDelegate {
         // Targets and the editor count every column, hidden ones included.
         let full = self.data(col_ix, cx).map_or(0, |d| d + 1);
         let menu_target = Rc::clone(&self.menu_target);
+        let drawn = self.drawn_row(row_ix, cx);
         let target = cell_layer()
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                menu_target.set(GridTarget::Cell(row_ix, full));
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _: &MouseDownEvent, _, cx| {
+                    if let Some(row) = drawn.and_then(|d| table.delegate().row_now(d, cx)) {
+                        menu_target.set(GridTarget::Cell(row, full));
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, e: &MouseDownEvent, window, cx| {
-                    // Shift+click inside the open editor selects its text instead.
-                    let editing = table.delegate().editing.as_ref();
-                    if editing.is_none_or(|(r, c, _)| (*r, *c) != (row_ix, full)) {
-                        modifier_click(table, row_ix, col_ix, e.modifiers, window, cx);
-                    }
+                    press_cell(table, drawn, col_ix, e, window, cx);
                 }),
             );
         let (mono, mono_size) = settings::grid_font(cx);
         let row_height = settings::active_metrics(cx).grid_row;
         let theme = cx.theme();
         let (mark, ring) = selection_marks(self.selection, row_ix, col_ix);
+        let at = self.grid_row(row_ix, cx);
+        // A row that landed inside the range later is no part of it; an inserted one never lands.
+        let landed_later = |range: &GridSelection| match at {
+            GridRow::Loaded(r) => (self.store(cx).and_then(|s| s.loaded_row(r)))
+                .is_some_and(|loaded| range.excludes(row_ix, loaded)),
+            GridRow::Inserted(_) => false,
+        };
         let mark = mark
-            || self
-                .range
-                .as_ref()
-                .is_some_and(|r| r.contains(row_ix, col_ix));
+            || (self.range.as_ref())
+                .is_some_and(|r| r.contains(row_ix, col_ix) && !landed_later(r));
         // The mark spans the cell's padding, so it sits in an absolute layer over the cell.
         let overlay = mark.then(|| {
             cell_layer()
@@ -885,7 +1062,6 @@ impl TableDelegate for ResultsDelegate {
         });
         // Staging covers only the browse result, statement 0; an inserted row has no loaded
         // row, so only its own mark applies.
-        let at = self.grid_row(row_ix, cx);
         let edits = (self.stmt == 0).then(|| self.model.read(cx).edits());
         let (row, inserted) = match at {
             GridRow::Loaded(r) => (Some(r), None),
@@ -1024,7 +1200,15 @@ impl TableDelegate for ResultsDelegate {
                         .px_0()
                         .when(numeric, |i| i.text_right()),
                 );
-            return layered(target, under, editor, overlay, edge).into_any_element();
+            // A click elsewhere takes the keys and the selection, while text that cannot be staged
+            // stays here, so the open cell has a mark of its own.
+            let ring = cell_layer()
+                .id("cell-editor-ring")
+                .test_support()
+                .border_1()
+                .border_color(cx.theme().ring)
+                .into_any_element();
+            return layered(target, under, editor, overlay, Some(ring)).into_any_element();
         }
         let (text, is_dim) = self.display(row_ix, col_ix, cx).unwrap_or_default();
         let value = cell

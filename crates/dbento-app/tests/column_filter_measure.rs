@@ -3,11 +3,13 @@
 use crate::support::filter::{FIELD, open_field, pane};
 use crate::support::loaded_filter::{narrow, rest, shown};
 use crate::support::{Opened, batches, click_id, opened, wait_real};
+use dbento_app::results::{Arrange, ResultStore};
 use dbento_app::runner::Event;
 use dbento_app::tab_model::TabModel;
-use dbento_core::{RelationKind, ResultBatch};
+use dbento_core::{ColumnInfo, Engine, RelationKind, ResultBatch};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Keystroke, TestAppContext};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ROWS: u64 = 500_000;
@@ -18,6 +20,13 @@ const BURSTS: usize = 10;
 const SORTS: usize = 5;
 /// The longest the main thread may be kept in one frame.
 const FRAME: Duration = Duration::from_micros(6_900);
+/// The longest any one wait may take before the measurement gives up.
+const LIMIT: Duration = Duration::from_secs(120);
+/// A stream: its batches of 1,024 rows, one due every so often, about a million rows a second.
+const STREAM: u32 = 100;
+const DUE: Duration = Duration::from_millis(1);
+/// The rows of the one large sorted result.
+const MANY_ROWS: u64 = 5_000_000;
 /// The columns of [`rows`] after `k`, which stands in no order and is the one sorted by.
 const NAME: usize = 1;
 const DOC: usize = 2;
@@ -102,8 +111,9 @@ fn state(cx: &mut TestAppContext, o: &Opened) -> (Option<u64>, u64) {
 /// on this thread too, but in steps of their own. A test window draws as soon as it is dirty, so
 /// the step holds the first frame as well.
 fn landing(cx: &mut TestAppContext, o: &Opened) -> Option<Duration> {
-    let before = state(cx, o);
+    let (before, begun) = (state(cx, o), Instant::now());
     loop {
+        assert!(begun.elapsed() < LIMIT, "no scan landed");
         let at = Instant::now();
         if !cx.executor().tick() {
             return None;
@@ -337,5 +347,144 @@ fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     typing_in_a_browse(cx, &o, &base);
+    println!("total {:.1?}", begun.elapsed());
+}
+
+/// Batches arrive on a sorted store without a window: each step of placing them apart, with every
+/// row placed before the next arrive.
+fn placing(what: &str, s: &mut ResultStore, queued: &[ResultBatch]) {
+    let (mut pushes, mut jobs, mut lands) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..BURSTS {
+        let queued = queued.to_vec();
+        let at = Instant::now();
+        queued.into_iter().for_each(|b| s.push(b));
+        let job = s.arrange().expect("rows wait");
+        pushes.push(at.elapsed());
+        let at = Instant::now();
+        let found = job.run().expect("nothing stops it");
+        jobs.push(at.elapsed());
+        // The store holds the last of the old order by now, so this frees it too.
+        let at = Instant::now();
+        let walked = s.land(found);
+        lands.push(at.elapsed());
+        assert_eq!((walked, s.unsearched()), (0, 0), "all placed, none walked");
+    }
+    report(&format!("arrival alone, {what}"), pushes);
+    report(&format!("landing alone, old order freed, {what}"), lands);
+    line(&format!("job in the background, {what}"), jobs, |_| "");
+}
+
+/// A store of `batches` sorted by its first column, filtered by `text` in the second when given.
+fn sorted_store(
+    columns: &Arc<[ColumnInfo]>,
+    batches: &[ResultBatch],
+    text: Option<&str>,
+) -> ResultStore {
+    let mut s = ResultStore::new(Arc::clone(columns));
+    batches.iter().for_each(|b| s.push(b.clone()));
+    s.sort_local(0, false);
+    if let Some(text) = text {
+        s.set_column_text(NAME, text, Some(Engine::Sqlite));
+        let found = s.filter_scan().and_then(Arrange::run);
+        s.land(found.expect("the filter was searched"));
+    }
+    s
+}
+
+/// Batches of a stream arrive as they fall due, one turn of the pump for all that are, until every
+/// row has its place. A job runs on this thread, so what falls due meanwhile comes at once after
+/// it, as it would wait in the queue; its time is no block.
+fn stream(cx: &mut TestAppContext, o: &Opened, what: &str, batch: &ResultBatch) {
+    let m = o.model(cx);
+    let before = m.read_with(cx, |m, _| m.results()[0].store.rows());
+    let (mut pumps, mut lands, mut came) = (Vec::new(), Vec::new(), 0);
+    let begun = Instant::now();
+    loop {
+        assert!(begun.elapsed() < LIMIT, "the stream never ended");
+        let due = (begun.elapsed().as_micros() / DUE.as_micros()) as u32 + 1;
+        let due = due.min(STREAM);
+        if due > came {
+            let queued = vec![batch.clone(); (due - came) as usize];
+            came = due;
+            let at = Instant::now();
+            m.update(cx, |m, cx| pump(m, queued, cx));
+            pumps.push(at.elapsed());
+        }
+        let shown = state(cx, o);
+        let at = Instant::now();
+        let ran = cx.executor().tick();
+        let took = at.elapsed();
+        if state(cx, o) != shown {
+            lands.push(took);
+        }
+        let waiting = m.read_with(cx, |m, _| m.results()[0].store.unsearched());
+        if came == STREAM && waiting == 0 && !ran {
+            break;
+        }
+    }
+    let took = begun.elapsed();
+    let rows = m.read_with(cx, |m, _| m.results()[0].store.rows());
+    assert_eq!(
+        rows - before,
+        u64::from(STREAM) * batch.len() as u64,
+        "all came"
+    );
+    println!(
+        "{:<58} {} landings in {took:.1?}, {:.0} a second",
+        format!("stream of {STREAM} batches, {what}"),
+        lands.len(),
+        lands.len() as f64 / took.as_secs_f64()
+    );
+    report(&format!("pump in the stream, {what}"), pumps);
+    report(&format!("landing in the stream, {what}"), lands);
+}
+
+#[gpui_kit::test]
+#[ignore = "measurement: placing the rows that arrive on a sorted result"]
+fn placing_rows_at_500_000_and_5_000_000(cx: &mut TestAppContext) {
+    if cfg!(debug_assertions) {
+        panic!("numbers count from a release build only");
+    }
+    let begun = Instant::now();
+    let (columns, base) = batches(&rows(2, ROWS - 1, 100));
+    let batch = batches(&rows(ROWS + 1, 1_024, 100)).1.remove(0);
+    assert_eq!(batch.len(), 1_024);
+    let mut large = batches(&rows(ROWS + 1, 12_000, 4_200)).1;
+    large.truncate(BURST);
+    assert!(large.len() == BURST && large.iter().all(|b| b.heap_bytes() >= 8 << 20));
+    println!("fixture after {:.1?}", begun.elapsed());
+    for (what, text) in [("no filter", None), ("ASCII filter", Some("even"))] {
+        let mut s = sorted_store(&columns, &base, text);
+        placing(&format!("ten 8 MiB, {what}"), &mut s, &large);
+    }
+    drop(large);
+
+    let o = opened(cx, TABLE, "", 0);
+    for (what, text) in [("no filter", None), ("ASCII filter", Some("even"))] {
+        start(cx, &o, &base, true);
+        if let Some(text) = text {
+            let m = o.model(cx);
+            narrow(cx, &m, 0, NAME, text);
+        }
+        stream(cx, &o, what, &batch);
+    }
+    drop(base);
+
+    let one_column = |first: u64, count: u64| {
+        batches(&format!(
+            "WITH RECURSIVE r(x) AS (SELECT {first} UNION ALL SELECT x + 1 FROM r WHERE x < {last}) \
+             SELECT x * 48271 % 1000003 AS k FROM r",
+            last = first + count - 1
+        ))
+    };
+    let (columns, many) = one_column(1, MANY_ROWS);
+    let heap: usize = many.iter().map(ResultBatch::heap_bytes).sum();
+    println!("{MANY_ROWS} rows of one column hold {} MiB", heap >> 20);
+    assert!(heap < 1 << 30, "the fixture is too large");
+    let mut s = sorted_store(&columns, &[], None);
+    many.into_iter().for_each(|b| s.push(b));
+    s.sort_local(0, false);
+    let more = one_column(MANY_ROWS + 1, 1_024).1;
+    placing(&format!("1,024 rows on {MANY_ROWS}"), &mut s, &more);
     println!("total {:.1?}", begun.elapsed());
 }

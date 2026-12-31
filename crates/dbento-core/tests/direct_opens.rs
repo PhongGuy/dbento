@@ -42,15 +42,17 @@ const UPDATE: &str = "an update's own file";
 const HELD: &str = "the engine's own open, under a hold";
 
 /// Each file with direct opens, how many, and why none of them can cost a session its locks.
-const ALLOWED: [(&str, usize, &str); 49] = [
+const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "dbento-app/src/bench.rs",
         2,
         "the bench's config and report",
     ),
     ("dbento-app/src/drafts.rs", 2, STATE),
+    ("dbento-app/src/file_lock.rs", 2, LOCK),
     ("dbento-app/src/keymap.rs", 1, STATE),
     ("dbento-app/src/persist.rs", 1, STATE),
+    ("dbento-app/src/session_share.rs", 1, STATE),
     (
         "dbento-app/src/team.rs",
         1,
