@@ -95,6 +95,15 @@ impl Animator {
         self.offset
     }
 
+    /// Moves the whole motion by `delta`, for a caller that moves the scroller's offset by the same
+    /// because its content moved: the ease goes on where it was, over the same rows.
+    pub fn shift(&mut self, delta: f32) {
+        self.offset += delta;
+        self.from += delta;
+        self.target += delta;
+        self.written += delta;
+    }
+
     /// Ends the motion where the shown offset stands.
     pub fn cancel(&mut self) {
         self.from = self.offset;

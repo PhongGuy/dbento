@@ -11,6 +11,7 @@ use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
 use dbento_app::tab_model::Fence;
 use dbento_core::{RelationKind, RelationRef, Sort};
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, TestAppContext, Window};
 
@@ -24,7 +25,10 @@ const A1: &str = "SELECT *\nFROM main.a\nWHERE (\nid = 1\n)\nORDER BY id ASC";
 const B2: &str = "SELECT *\nFROM main.b\nWHERE (\nid = 2\n)\nORDER BY id ASC";
 
 fn drops(verb: &str) -> String {
-    format!("{verb} drops text in an open field that cannot be staged.")
+    drops_in(verb, "pic")
+}
+fn drops_in(verb: &str, column: &str) -> String {
+    format!("{verb} drops text in the open field \"{column}\" that cannot be staged.")
 }
 fn act<R>(
     cx: &mut TestAppContext,
@@ -38,17 +42,17 @@ fn act<R>(
     cx.run_until_parked();
     done
 }
-fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
+pub(crate) fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
     (o.shell).read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
 }
 fn zz() -> Option<(usize, String)> {
     Some((2, "zz".to_owned()))
 }
-fn notice(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn notice(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "notice")
 }
 // What the question on screen says.
-fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     label_of(cx, o.win, "confirm-detail")
 }
 fn asks(cx: &mut TestAppContext, o: &Opened, title: &str, detail: &str, what: &str) {
@@ -125,6 +129,19 @@ fn new_rows_ask_about_an_open_field_that_cannot_be_staged(cx: &mut TestAppContex
             assert_eq!(run_id(cx, &o), run + 1, "{what}: one run");
         }
     }
+}
+
+#[gpui_kit::test]
+fn a_question_about_two_fields_names_the_first(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_inspector(cx, &o);
+    open_cell(cx, &o, Some("typed"));
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.request_clear_browse(cx));
+    replace_rows(cx, &o, "Running");
+    let title = "Discard text in 2 open fields?";
+    let says = "Running drops text in the open field \"name\" and 1 more that cannot be staged.";
+    asks(cx, &o, title, says, "two");
 }
 
 #[gpui_kit::test]
@@ -438,7 +455,7 @@ fn undo_names_what_frees_a_field_on_a_deleted_row(cx: &mut TestAppContext) {
 }
 
 // Opens the first row's `name` and types `text` over it; none leaves it as it was.
-fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
+pub(crate) fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
     let pane = pane(cx, o);
     cx.update_window(o.win, |_, w, cx| {
         assert!(pane.update(cx, |p, cx| p.begin_edit(0, 2, w, cx)), "opens");
@@ -451,14 +468,14 @@ fn open_cell(cx: &mut TestAppContext, o: &Opened, text: Option<&str>) {
     cx.run_until_parked();
 }
 // The same over a table whose SQL is edited then, so the cell can be staged no more.
-fn stuck_cell(cx: &mut TestAppContext, text: Option<&str>) -> Opened {
+pub(crate) fn stuck_cell(cx: &mut TestAppContext, text: Option<&str>) -> Opened {
     let o = clicked(cx, "");
     open_cell(cx, &o, text);
     o.model(cx).update(cx, |m, cx| m.request_clear_browse(cx));
     cx.run_until_parked();
     o
 }
-fn cell_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+pub(crate) fn cell_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
     pane(cx, o).read_with(cx, |p, cx| {
         p.editing()?;
         Some(p.cell_editor().read(cx).value().to_string())
@@ -484,7 +501,7 @@ fn a_cell_that_can_be_staged_no_more_is_asked_about(cx: &mut TestAppContext) {
         };
         let (verb, run) = (if sort { "Sorting" } else { "Running" }, run_id(cx, &o));
         go(cx);
-        asks(cx, &o, FIELD, &drops(verb), verb);
+        asks(cx, &o, FIELD, &drops_in(verb, "name"), verb);
         click_id(cx, o.win, "discard-keep");
         let text = cell_text(cx, &o);
         assert_eq!(text.as_deref(), Some("typed"), "{verb}: Keep");
@@ -500,7 +517,7 @@ fn a_cell_that_can_be_staged_no_more_is_asked_about(cx: &mut TestAppContext) {
 }
 
 const STUCK: &str =
-    "The text typed in \"name\" cannot be staged now. Press Escape in it to drop it.";
+    "The text typed in \"name\" cannot be staged now. Press Escape in the grid to drop it.";
 
 // Every way out of the cell but Escape keeps its text.
 #[gpui_kit::test]
@@ -533,6 +550,37 @@ fn a_cell_that_can_be_staged_no_more_stays_open_until_escape(cx: &mut TestAppCon
         cx.run_until_parked();
         assert_eq!((cell_text(cx, &o), notice(cx, &o)), (None, None), "{key}");
     }
+}
+
+// The grid keeps the keys, so the cell clicked can be copied. The open one is marked, and Escape
+// drops its text before the selection.
+#[gpui_kit::test]
+fn escape_in_the_grid_drops_the_text_a_click_left_behind(cx: &mut TestAppContext) {
+    let o = stuck_cell(cx, Some("typed"));
+    click_id(cx, o.win, "cell-1-0");
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
+    assert!(present(cx, o.win, "cell-editor-ring"), "it looks open");
+    assert_eq!(notice(cx, &o).as_deref(), Some(STUCK));
+    cx.simulate_keystrokes(o.win, "secondary-c");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("2"), "the cell clicked");
+    let chosen = |cx: &mut TestAppContext| {
+        pane(cx, &o).read_with(cx, |p, cx| p.table().read(cx).selection())
+    };
+    let clicked = chosen(cx);
+    cx.simulate_keystrokes(o.win, "escape");
+    cx.run_until_parked();
+    assert_eq!(cell_text(cx, &o), None);
+    assert!(!present(cx, o.win, "cell-editor-ring"));
+    // It fades out, long before the five seconds after which any notice goes.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(notice(cx, &o), None, "done as asked");
+    assert_eq!(chosen(cx), clicked, "the selection stays");
+    cx.simulate_keystrokes(o.win, "escape");
+    cx.run_until_parked();
+    assert_eq!(chosen(cx), TableSelection::None, "the next one clears it");
 }
 
 #[gpui_kit::test]
@@ -580,7 +628,7 @@ fn closing_the_tab_asks_about_a_cell_that_can_be_staged_no_more(cx: &mut TestApp
     let o = stuck_cell(cx, Some("typed"));
     act(cx, &o, |s, w, cx| s.close_tab_at(0, w, cx));
     let says = question(cx, &o).expect("the close asks");
-    assert!(says.contains("open field"), "{says}");
+    assert!(says.contains("the open field \"name\""), "{says}");
     click_id(cx, o.win, "discard-keep");
     assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"), "Keep");
 }

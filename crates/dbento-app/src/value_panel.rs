@@ -27,7 +27,7 @@ use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::{SaveState, TabModel};
 use crate::value_view::{
-    Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
+    CellCopy, Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
     REPLACE_FILE_CAP, ReadCapped, RgbaPreview, ValueKind, ValueTab, check_draft, copy_cell,
     count_label, default_tab, edit_offer, file_bytes, format_draft, has_hidden, hex_row,
     hex_row_count, image_caption, prepare, read_capped, save_bytes, suggested_name, tabs_for,
@@ -133,9 +133,10 @@ struct Saved {
 }
 
 // A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
-// (it decides which row is at a position), the staged edits' stamp, the position and the shown
-// slice's address and length, so a re-staged or reloaded value reads as a new cell. Stamps
-// only ever compare for equality: undo brings an older one back.
+// (it decides which row is at a position), the staged edits' stamp, the cell by its loaded row, which
+// stays when others land above it, and the shown slice's address and length, so a re-staged or
+// reloaded value reads as a new cell. Stamps only ever compare for equality: undo brings an older one
+// back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
@@ -154,11 +155,15 @@ impl CellKey {
             Some(CellRef::Bytes(b)) => (3, b.as_ptr() as usize, b.len()),
             Some(_) => (4, 0, 0),
         };
+        let (filter, _, loaded) = standing(m, &at);
         Self {
             run: m.run_id(),
-            filter: filter_mark(m, at.stmt),
+            filter,
             stamp: m.edits().stamp(),
-            at,
+            at: CursorCell {
+                row: loaded.map_or(at.row, GridRow::Loaded),
+                ..at
+            },
             cell,
         }
     }
@@ -577,9 +582,10 @@ impl ValuePanel {
         })
     }
 
-    /// Asks where to save the shown value and writes it whole there, never opening the file;
-    /// the value is read from the model once the dialog closes, if the same row still
-    /// shows there under the same run, filter and sort.
+    /// Asks where to save the shown value and writes it whole there, never opening the file. A
+    /// draft, changed or not, is saved as it is shown when asked. Any other value is read from the model
+    /// once the dialog closes, if the same row still shows there under the same run, filter and
+    /// sort.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
             &self.state,
@@ -599,6 +605,13 @@ impl ValuePanel {
             (None, GridRow::Inserted(ix)) => model.read(cx).edits().new_row_id(ix),
             (None, GridRow::Loaded(_)) => None,
         };
+        // The panel shows this text and not the cell's, whichever row stands there by now.
+        // Without a change it is the text the cell held as the draft opened, to the byte.
+        let changed = self.draft.as_ref().is_some_and(|d| d.dirty);
+        let typed = self.draft.as_ref().map(|d| match d.dirty {
+            true => CellCopy::Text(d.editor.read(cx).value().to_string()),
+            false => CellCopy::Text(d.opening.clone()),
+        });
         self.file_error = None;
         cx.notify();
         let run = key.run;
@@ -632,13 +645,17 @@ impl ValuePanel {
                 }
             };
             // The shown value may be a staged edit, which only the model's thread can read.
+            // A draft without a change goes with its row or its result, as any stored value does.
             let copy = model.read_with(cx, |m, _| {
-                let row = draft_row(m, at.row, row_id).filter(|_| {
-                    m.run_id() == run
-                        && filter_mark(m, at.stmt) == key.filter
-                        && standing(m, &at) == saved.stood
-                })?;
-                shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
+                let stands = m.run_id() == run && draft_row(m, at.row, row_id).is_some();
+                typed.filter(|_| changed || stands).or_else(|| {
+                    let row = draft_row(m, at.row, row_id).filter(|_| {
+                        m.run_id() == run
+                            && filter_mark(m, at.stmt) == key.filter
+                            && standing(m, &at) == saved.stood
+                    })?;
+                    shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
+                })
             });
             let Some(copy) = copy else {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -923,6 +940,10 @@ impl ValuePanel {
         });
         // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key && matches!(unparked, Unparked::Nothing) {
+            // Only its place changed, so what the panel holds of the cell stays, its scroll included.
+            if std::mem::replace(&mut self.showing, at) != at {
+                cx.notify();
+            }
             return self.notify_if_outside_changed(cx);
         }
         self.key = key;

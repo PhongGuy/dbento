@@ -124,11 +124,13 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
     }
     // A copy needs a loaded value under the click: an inserted row has none yet.
     let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
+    // A column copy and an export take in the rows that wait for their place in a sort.
+    let any = store.shown() + store.unplaced() > 0;
     let copyable = match target {
         GridTarget::Cell(row, _) => row
             .checked_sub(inserted)
             .is_some_and(|r| (r as u64) < store.shown()),
-        GridTarget::Header(col) => data_col(col).is_some() && store.shown() > 0,
+        GridTarget::Header(col) => data_col(col).is_some() && any,
         GridTarget::Field | GridTarget::Below => false,
     };
     let sql = copyable && insert_table(m, stmt).is_some();
@@ -153,7 +155,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
         .into_iter()
         .chain(sql_result.then(|| entry("grid-menu-copy-sql", "Copy as SQL INSERT", sql)))
         // Export writes every shown row, so it needs rows rather than a target.
-        .chain([entry("grid-menu-export", "Export…", store.shown() > 0)])
+        .chain([entry("grid-menu-export", "Export…", any)])
         .collect(),
     });
     sections
@@ -303,10 +305,10 @@ const LABEL_CLAUSE_CHARS: usize = 40;
 
 /// "Filter: <clause>", the clause cut to 40 chars plus "…".
 pub fn filter_label(clause: &str) -> String {
-    match clause.char_indices().nth(LABEL_CLAUSE_CHARS) {
-        Some((cut, _)) => format!("Filter: {}\u{2026}", &clause[..cut]),
-        None => format!("Filter: {clause}"),
-    }
+    format!(
+        "Filter: {}",
+        crate::ui::clip_name(clause, LABEL_CLAUSE_CHARS)
+    )
 }
 
 /// The engine the statement's result ran on, with the browse target, else `single_source`

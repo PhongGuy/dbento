@@ -10,9 +10,12 @@ use dbento_core::{CellRef, ColumnInfo, DocumentRef, ResultBatch};
 use crate::grid::{cell_display, is_numeric};
 use crate::runner::StatementEnd;
 
+mod arrange;
 mod row_filter;
-use row_filter::{Awaited, Passed};
-pub use row_filter::{ColumnField, FilterScan};
+use arrange::Awaited;
+pub use arrange::{Arrange, Arranged, JobId};
+pub use row_filter::ColumnField;
+use row_filter::Passed;
 
 /// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
 /// wide rows; see the load-on-scroll ceiling research note.
@@ -111,16 +114,11 @@ impl ResultLedger {
 /// converted on receipt; a cell is located by binary search over the batch start rows. They
 /// are shared, so a `snapshot` costs no row copies.
 pub struct ResultStore {
-    columns: Arc<[ColumnInfo]>,
-    batches: Vec<Arc<ResultBatch>>,
-    /// Which rows of each batch are shown, so growth at the top and a trimmed bottom never copy rows.
-    windows: Vec<Window>,
-    starts: Vec<u64>,
-    rows: u64,
+    loaded: Loaded,
     heap_bytes: usize,
     sample_chars: Vec<usize>,
     end: Option<StatementEnd>,
-    /// While locally sorted: the data column, descending, and the loaded row each shown row reads.
+    /// While locally sorted: the data column, descending, and the order of the loaded rows placed.
     local: Option<LocalSort>,
     /// The filter fields by column index, since names can repeat; blank ones may linger until
     /// the next scan is asked for.
@@ -133,6 +131,19 @@ pub struct ResultStore {
     charged: usize,
     /// Once its rows were released: how many it had been sent, late ones included.
     released: Option<u64>,
+}
+
+/// The loaded rows and where each one is. A clone shares the batches, so a job on another thread
+/// takes one along.
+#[derive(Clone)]
+struct Loaded {
+    columns: Arc<[ColumnInfo]>,
+    batches: Vec<Arc<ResultBatch>>,
+    /// Which rows of each batch are shown, so growth at the top and a trimmed bottom never copy rows.
+    windows: Vec<Window>,
+    /// The loaded row each batch begins at.
+    starts: Vec<u64>,
+    rows: u64,
 }
 
 /// A batch's shown rows: its first `len` in order, or its last `len` newest first when
@@ -154,7 +165,7 @@ impl Window {
 struct LocalSort {
     col: usize,
     descending: bool,
-    /// Shared with the scan that filters it on another thread.
+    /// The first loaded rows in sort order; later ones wait for a job, which shares it.
     order: Arc<Vec<u32>>,
 }
 
@@ -174,11 +185,13 @@ impl ResultStore {
     /// An empty store for a result with `columns` whose bytes are charged to `ledger`.
     pub fn with_ledger(columns: Arc<[ColumnInfo]>, ledger: &ResultLedger) -> Self {
         ResultStore {
-            columns,
-            batches: Vec::new(),
-            windows: Vec::new(),
-            starts: Vec::new(),
-            rows: 0,
+            loaded: Loaded {
+                columns,
+                batches: Vec::new(),
+                windows: Vec::new(),
+                starts: Vec::new(),
+                rows: 0,
+            },
             heap_bytes: 0,
             sample_chars: Vec::new(),
             end: None,
@@ -210,8 +223,8 @@ impl ResultStore {
     }
 
     /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row, and
-    /// after `release_rows` one is only counted. Under a column filter its rows stay hidden until
-    /// a scan by `catch_up` has landed.
+    /// after `release_rows` one is only counted. Under a local sort or a column filter its rows
+    /// stay hidden until a job by `arrange` has landed; no loaded row is walked here.
     pub fn push(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
             return;
@@ -221,38 +234,14 @@ impl ResultStore {
             return;
         }
         self.sample_first(&batch);
-        let first = self.rows;
-        self.starts.push(self.rows);
-        self.rows += batch.len() as u64;
+        self.loaded.starts.push(self.loaded.rows);
+        self.loaded.rows += batch.len() as u64;
         self.heap_bytes += batch.heap_bytes();
-        self.windows.push(Window {
+        self.loaded.windows.push(Window {
             len: batch.len(),
             reversed: false,
         });
-        self.batches.push(Arc::new(batch));
-        // A sorted store merges the new rows into its order: they are sorted alone, then
-        // interleaved in one pass, with earlier rows first on a tie.
-        if let Some(mut local) = self.local.take() {
-            let (col, descending) = (local.col, local.descending);
-            let typed = self.typed_numeric(col);
-            let mut fresh = self
-                .sorted_keys(first..self.rows, col, descending)
-                .into_iter()
-                .peekable();
-            let mut merged = Vec::with_capacity(local.order.len() + fresh.len());
-            for &row in local.order.iter() {
-                let key = self.key(row.into(), col, typed);
-                while let Some((_, next)) =
-                    fresh.next_if(|(k, _)| compare(k, &key, descending).is_lt())
-                {
-                    merged.push(next);
-                }
-                merged.push(row);
-            }
-            merged.extend(fresh.map(|(_, row)| row));
-            local.order = Arc::new(merged);
-            self.local = Some(local);
-        }
+        self.loaded.batches.push(Arc::new(batch));
         self.settle();
     }
 
@@ -265,16 +254,16 @@ impl ResultStore {
         self.sample_first(&batch);
         self.local = None;
         self.clear_column_filters();
-        self.rows += batch.len() as u64;
+        self.loaded.rows += batch.len() as u64;
         self.heap_bytes += batch.heap_bytes();
-        self.windows.insert(
+        self.loaded.windows.insert(
             0,
             Window {
                 len: batch.len(),
                 reversed: true,
             },
         );
-        self.batches.insert(0, Arc::new(batch));
+        self.loaded.batches.insert(0, Arc::new(batch));
         self.restart();
         self.settle();
     }
@@ -284,27 +273,27 @@ impl ResultStore {
     /// stay over `max_bytes` by that one batch. Returns the rows dropped; clears a local sort
     /// and the column filters when it drops any.
     pub fn trim_oldest(&mut self, max_rows: u64, max_bytes: usize) -> u64 {
-        let before = self.rows;
+        let before = self.loaded.rows;
         // Bytes go first, in whole batches, since a shrunk window keeps its batch's memory.
-        while self.heap_bytes > max_bytes && self.batches.len() > 1 {
+        while self.heap_bytes > max_bytes && self.loaded.batches.len() > 1 {
             self.drop_bottom();
         }
         // Then rows: a bottom batch that fits inside the excess goes whole, else it is cut.
-        while self.rows > max_rows {
-            let excess = self.rows - max_rows;
-            let Some(last) = self.windows.last_mut() else {
+        while self.loaded.rows > max_rows {
+            let excess = self.loaded.rows - max_rows;
+            let Some(last) = self.loaded.windows.last_mut() else {
                 break;
             };
-            if last.len as u64 <= excess && self.batches.len() > 1 {
+            if last.len as u64 <= excess && self.loaded.batches.len() > 1 {
                 self.drop_bottom();
             } else {
                 let cut = excess.min(last.len as u64);
                 last.len -= cut as usize;
-                self.rows -= cut;
+                self.loaded.rows -= cut;
                 break;
             }
         }
-        let dropped = before - self.rows;
+        let dropped = before - self.loaded.rows;
         if dropped > 0 {
             self.local = None;
             self.clear_column_filters();
@@ -315,9 +304,10 @@ impl ResultStore {
 
     /// Forgets the bottom batch and its shown rows.
     fn drop_bottom(&mut self) {
-        if let (Some(batch), Some(window)) = (self.batches.pop(), self.windows.pop()) {
-            self.starts.pop();
-            self.rows -= window.len as u64;
+        if let (Some(batch), Some(window)) = (self.loaded.batches.pop(), self.loaded.windows.pop())
+        {
+            self.loaded.starts.pop();
+            self.loaded.rows -= window.len as u64;
             self.heap_bytes -= batch.heap_bytes();
         }
     }
@@ -325,7 +315,8 @@ impl ResultStore {
     /// Recomputes every batch's first shown row from the windows.
     fn restart(&mut self) {
         let mut next = 0;
-        self.starts = self
+        self.loaded.starts = self
+            .loaded
             .windows
             .iter()
             .map(|w| {
@@ -339,7 +330,7 @@ impl ResultStore {
     /// Samples column widths from `batch` when the store is empty: only the first batch is
     /// sampled, once, so column widths never cost a render scan.
     fn sample_first(&mut self, batch: &ResultBatch) {
-        if !self.batches.is_empty() {
+        if !self.loaded.batches.is_empty() {
             return;
         }
         self.sample_chars = (0..batch.column_count())
@@ -355,16 +346,13 @@ impl ResultStore {
     /// Reorders every reader of `cell` by data column `col`: numbers before other text, text
     /// before bytes, NULL last ascending; descending reverses it. Ties keep loaded order.
     pub fn sort_local(&mut self, col: usize, descending: bool) {
-        let order = self
-            .sorted_keys(0..self.rows, col, descending)
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>();
         self.local = Some(LocalSort {
             col,
             descending,
-            order: Arc::new(order),
+            order: Arc::default(),
         });
+        self.place_waiting();
+        self.stop_sorting();
         self.rebuild_shown();
         self.settle();
     }
@@ -372,8 +360,15 @@ impl ResultStore {
     /// Restores loaded order.
     pub fn clear_local_sort(&mut self) {
         self.local = None;
+        self.stop_sorting();
         self.rebuild_shown();
         self.settle();
+    }
+
+    /// Calls off a job that only sorts: nothing waits for it any more. One that also searches goes
+    /// on, since what it finds holds under any sort.
+    fn stop_sorting(&mut self) {
+        self.awaited.take_if(|a| a.tests.is_none());
     }
 
     /// (data column, descending) while sorted.
@@ -381,44 +376,14 @@ impl ResultStore {
         self.local.as_ref().map(LocalSort::by)
     }
 
-    /// Loaded rows `rows` with their keys in sort order; each key is computed once.
-    fn sorted_keys(
-        &self,
-        rows: std::ops::Range<u64>,
-        col: usize,
-        descending: bool,
-    ) -> Vec<(SortKey<'_>, u32)> {
-        let typed = self.typed_numeric(col);
-        let mut keyed: Vec<_> = rows
-            .map(|row| (self.key(row, col, typed), row as u32))
-            .collect();
-        keyed.sort_by(|a, b| compare(&a.0, &b.0, descending));
-        keyed
-    }
-
-    /// Whether column `col` is declared numeric, as `grid::is_numeric` judges its type.
-    fn typed_numeric(&self, col: usize) -> bool {
-        self.columns
-            .get(col)
-            .is_some_and(|c| is_numeric(c.type_name(), c.pg_type_oid()))
-    }
-
-    /// Loaded row `row`'s sort key in column `col`. A typed numeric column, or a cell the driver
-    /// stored as a number, renders infinities and NaN as words that are still numbers.
-    fn key(&self, row: u64, col: usize, typed: bool) -> SortKey<'_> {
-        let located = self.locate(row, col);
-        let number = typed || located.is_some_and(|(b, r)| b.is_number(r, col));
-        sort_key(located.map(|(b, r)| b.cell(r, col)), number)
-    }
-
     /// The result's columns.
     pub fn columns(&self) -> &[ColumnInfo] {
-        &self.columns
+        &self.loaded.columns
     }
 
     /// The number of rows received so far.
     pub fn rows(&self) -> u64 {
-        self.rows
+        self.loaded.rows
     }
 
     /// The heap bytes owned by the kept batches, any local sort order and any column
@@ -440,9 +405,10 @@ impl ResultStore {
 
     /// The widest `cell_display` text of column `col` over every loaded row, in chars.
     pub fn max_chars(&self, col: usize) -> usize {
-        self.batches
+        self.loaded
+            .batches
             .iter()
-            .zip(&self.windows)
+            .zip(&self.loaded.windows)
             .filter(|(b, _)| col < b.column_count())
             .flat_map(|(b, w)| (0..w.len).map(move |r| b.cell(w.batch_row(b.len(), r), col)))
             .map(|cell| cell_display(cell).0.chars().count())
@@ -452,7 +418,7 @@ impl ResultStore {
 
     /// The cell at shown row `row`, `col`, or `None` when either is out of range.
     pub fn cell(&self, row: u64, col: usize) -> Option<CellRef<'_>> {
-        if col >= self.columns.len() {
+        if col >= self.loaded.columns.len() {
             return None;
         }
         self.loaded_cell(self.loaded_row(row)?, col)
@@ -461,36 +427,124 @@ impl ResultStore {
     /// The stored document of shown row `row`, following a local sort and the column filters;
     /// None for SQL engines or past the shown rows.
     pub fn document(&self, row: u64) -> Option<DocumentRef<'_>> {
-        let (ix, r) = self.batch_of(self.loaded_row(row)?)?;
-        self.batches[ix].document(r)
+        let (ix, r) = self.loaded.batch_of(self.loaded_row(row)?)?;
+        self.loaded.batches[ix].document(r)
     }
 
     /// Whether the cell at `row`, `col` was stored as a number, as `ResultBatch::is_number` says;
     /// false when either is out of range.
     pub fn is_number(&self, row: u64, col: usize) -> bool {
         self.loaded_row(row)
-            .and_then(|row| self.locate(row, col))
+            .and_then(|row| self.loaded.locate(row, col))
             .is_some_and(|(batch, r)| batch.is_number(r, col))
     }
 
     /// The loaded row that shown row `row` reads under any column filter and local sort; None
     /// past the shown rows.
-    pub(crate) fn loaded_row(&self, row: u64) -> Option<u64> {
+    pub fn loaded_row(&self, row: u64) -> Option<u64> {
         if row >= self.shown() {
             return None;
         }
-        // The filter's order already follows the local sort.
-        let order = match (&self.passed, &self.local) {
-            (Some(passed), _) => &passed.order,
-            (None, Some(local)) => &local.order,
-            (None, None) => return Some(row),
-        };
-        order.get(row as usize).copied().map(u64::from)
+        match self.shown_order() {
+            Some(order) => order.get(row as usize).copied().map(u64::from),
+            None => Some(row),
+        }
+    }
+
+    /// The loaded row each shown row reads; None while the loaded rows show as they came. A
+    /// filter's order already follows the local sort.
+    pub fn shown_order(&self) -> Option<&Arc<Vec<u32>>> {
+        let sorted = self.local.as_ref().map(|local| &local.order);
+        (self.passed.as_ref()).map_or(sorted, |passed| Some(&passed.order))
     }
 
     /// The cell at loaded row `row`, ignoring any local sort and filter.
     fn loaded_cell(&self, row: u64, col: usize) -> Option<CellRef<'_>> {
-        self.locate(row, col).map(|(batch, r)| batch.cell(r, col))
+        self.loaded
+            .locate(row, col)
+            .map(|(batch, r)| batch.cell(r, col))
+    }
+
+    /// The rows loaded so far, in the current local order and under the column filters in
+    /// force, as a store another thread may own; it shares the batches, and later pushes, sorts
+    /// or filters leave it as it was. How the statement ended and the filters' texts are not
+    /// carried over. It is charged to a fresh ledger of its own, so it never counts against the
+    /// shared total.
+    pub fn snapshot(&self) -> ResultStore {
+        let mut copy = ResultStore {
+            loaded: self.loaded.clone(),
+            heap_bytes: self.heap_bytes,
+            sample_chars: self.sample_chars.clone(),
+            end: None,
+            local: self.local.clone(),
+            // A text can be ahead of the rows while a scan is on its way.
+            fields: BTreeMap::new(),
+            passed: self.passed.clone(),
+            awaited: None,
+            ledger: ResultLedger::new(),
+            charged: 0,
+            released: None,
+        };
+        copy.settle();
+        copy
+    }
+
+    /// Drops every row, the local sort and the column filters for good, gives their bytes back
+    /// to the ledger and keeps none of the rows still to come; the columns and the end stay.
+    pub fn release_rows(&mut self) {
+        self.released.get_or_insert(self.loaded.rows);
+        self.loaded.batches = Vec::new();
+        self.loaded.windows = Vec::new();
+        self.loaded.starts = Vec::new();
+        self.local = None;
+        self.fields.clear();
+        self.passed = None;
+        self.awaited = None;
+        self.loaded.rows = 0;
+        self.heap_bytes = 0;
+        self.settle();
+    }
+
+    /// Whether `release_rows` dropped this store's rows.
+    pub fn released(&self) -> bool {
+        self.released.is_some()
+    }
+
+    /// The rows loaded, or once they were released, the rows it had been sent.
+    pub fn received(&self) -> u64 {
+        self.released.unwrap_or(self.loaded.rows)
+    }
+
+    /// Records how the statement ended.
+    pub fn finish(&mut self, end: StatementEnd) {
+        self.end = Some(end);
+    }
+
+    /// Clears the end, so rows can be appended again.
+    pub fn reopen(&mut self) {
+        self.end = None;
+    }
+
+    /// How the statement ended, once it has.
+    pub fn end(&self) -> Option<&StatementEnd> {
+        self.end.as_ref()
+    }
+}
+
+impl Loaded {
+    /// Whether column `col` is declared numeric, as `grid::is_numeric` judges its type.
+    fn typed_numeric(&self, col: usize) -> bool {
+        self.columns
+            .get(col)
+            .is_some_and(|c| is_numeric(c.type_name(), c.pg_type_oid()))
+    }
+
+    /// Loaded row `row`'s sort key in column `col`. A typed numeric column, or a cell the driver
+    /// stored as a number, renders infinities and NaN as words that are still numbers.
+    fn key(&self, row: u64, col: usize, typed: bool) -> SortKey<'_> {
+        let located = self.locate(row, col);
+        let number = typed || located.is_some_and(|(b, r)| b.is_number(r, col));
+        sort_key(located.map(|(b, r)| b.cell(r, col)), number)
     }
 
     /// The batch holding loaded row `row` and the row's index in it, when it has column `col`.
@@ -515,75 +569,6 @@ impl ResultStore {
             ix,
             self.windows[ix].batch_row(batch_len, (row - self.starts[ix]) as usize),
         ))
-    }
-
-    /// The rows loaded so far, in the current local order and under the column filters in
-    /// force, as a store another thread may own; it shares the batches, and later pushes, sorts
-    /// or filters leave it as it was. How the statement ended and the filters' texts are not
-    /// carried over. It is charged to a fresh ledger of its own, so it never counts against the
-    /// shared total.
-    pub fn snapshot(&self) -> ResultStore {
-        let mut copy = ResultStore {
-            columns: Arc::clone(&self.columns),
-            batches: self.batches.clone(),
-            windows: self.windows.clone(),
-            starts: self.starts.clone(),
-            rows: self.rows,
-            heap_bytes: self.heap_bytes,
-            sample_chars: self.sample_chars.clone(),
-            end: None,
-            local: self.local.clone(),
-            // A text can be ahead of the rows while a scan is on its way.
-            fields: BTreeMap::new(),
-            passed: self.passed.clone(),
-            awaited: None,
-            ledger: ResultLedger::new(),
-            charged: 0,
-            released: None,
-        };
-        copy.settle();
-        copy
-    }
-
-    /// Drops every row, the local sort and the column filters for good, gives their bytes back
-    /// to the ledger and keeps none of the rows still to come; the columns and the end stay.
-    pub fn release_rows(&mut self) {
-        self.released.get_or_insert(self.rows);
-        self.batches = Vec::new();
-        self.windows = Vec::new();
-        self.starts = Vec::new();
-        self.local = None;
-        self.fields.clear();
-        self.passed = None;
-        self.awaited = None;
-        self.rows = 0;
-        self.heap_bytes = 0;
-        self.settle();
-    }
-
-    /// Whether `release_rows` dropped this store's rows.
-    pub fn released(&self) -> bool {
-        self.released.is_some()
-    }
-
-    /// The rows loaded, or once they were released, the rows it had been sent.
-    pub fn received(&self) -> u64 {
-        self.released.unwrap_or(self.rows)
-    }
-
-    /// Records how the statement ended.
-    pub fn finish(&mut self, end: StatementEnd) {
-        self.end = Some(end);
-    }
-
-    /// Clears the end, so rows can be appended again.
-    pub fn reopen(&mut self) {
-        self.end = None;
-    }
-
-    /// How the statement ended, once it has.
-    pub fn end(&self) -> Option<&StatementEnd> {
-        self.end.as_ref()
     }
 }
 
