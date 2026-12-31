@@ -67,9 +67,9 @@ pub struct KeptTemp {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum KeptWhy {
-    /// It is a complete export under its temporary name, perhaps the only copy.
+    /// It is a complete export under its temporary name, perhaps the only copy, whoever owns it.
     Finished,
-    /// It belongs to another user.
+    /// It was cut off and belongs to another user.
     OtherOwner,
     /// It could not be looked at or removed; a later sweep tries again.
     Failed(io::Error),
@@ -479,9 +479,9 @@ enum Outcome {
     Removed,
     /// A rule keeps it, or it is out of reach.
     Kept,
-    /// It is complete and has no other name.
+    /// It is complete, and it is not known to be a spare name of our own file.
     Finished,
-    /// It belongs to another user.
+    /// It was cut off and belongs to another user.
     OtherOwner,
     /// It could not be looked at or removed.
     Failed(io::Error),
@@ -504,12 +504,13 @@ fn remove_temp(temp: &Path, finished: bool, owner: u32, system: &System<'_>) -> 
         if !meta.is_file() {
             return Ok(Outcome::Kept);
         }
-        if (system.owner)(temp, &meta) != owner {
-            return Ok(Outcome::OtherOwner);
-        }
-        // Of a complete file only a spare name may go, never the last one.
-        if finished && !has_other_name(&meta) {
+        let ours = (system.owner)(temp, &meta) == owner;
+        // Of a complete file only a spare name of our own may go, never the last one.
+        if finished && !(ours && has_other_name(&meta)) {
             return Ok(Outcome::Finished);
+        }
+        if !ours {
+            return Ok(Outcome::OtherOwner);
         }
         (system.remove)(temp).map(|()| Outcome::Removed)
     });

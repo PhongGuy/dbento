@@ -348,6 +348,36 @@ fn a_file_of_another_user_is_kept_and_listed_until_the_user_knows() {
     assert_eq!(fs::read(&temp).unwrap(), b"rows", "another user's file");
 }
 
+// Landing over another user's file gives the new one to them, so theirs may be a whole export too.
+#[test]
+fn a_file_of_another_user_is_never_removed_and_told_by_how_far_it_is() {
+    for (state, links) in [("w", 1), ("f", 1), ("w", 2), ("f", 2)] {
+        if links == 2 && cfg!(not(unix)) {
+            continue;
+        }
+        let place = place();
+        let (temp, record) = place.leftover();
+        let text = content(&temp).replacen(" w\n", &format!(" {state}\n"), 1);
+        fs::write(&record, text).unwrap();
+        if links == 2 {
+            fs::hard_link(&temp, place.user.join("theirs.csv")).unwrap();
+        }
+        let owner = |path: &Path, _: &Metadata| u32::from(path == temp);
+        let kept = only_kept(place.records.sweep_with(&System {
+            owner: &owner,
+            ..System::real()
+        }));
+        let right = match kept.why {
+            KeptWhy::Finished => state == "f",
+            KeptWhy::OtherOwner => state == "w",
+            KeptWhy::Failed(_) => false,
+        };
+        assert!(right, "{state}, {links} links: {kept:?}");
+        assert_eq!(fs::read(&temp).unwrap(), b"rows", "{state}, {links} links");
+        assert!(record.exists(), "{state}, {links} links: not told yet");
+    }
+}
+
 #[test]
 fn telling_drops_only_a_free_record_of_the_same_file() {
     let place = place();
