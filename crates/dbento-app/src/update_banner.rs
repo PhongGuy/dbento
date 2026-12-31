@@ -45,7 +45,9 @@ pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Opti
     let (can_install, phase) = (u.can_install(), u.install_phase().clone());
     let state = match &phase {
         InstallPhase::Downloading { received, total } => {
+            // The last byte is followed by the check of the download and, on macOS, unpacking.
             let says = match received.saturating_mul(100).checked_div(*total) {
+                Some(100..) => "Preparing the update".to_owned(),
                 Some(percent) => format!("Downloading {percent}%"),
                 None => "Downloading".to_owned(),
             };

@@ -42,15 +42,17 @@ const UPDATE: &str = "an update's own file";
 const HELD: &str = "the engine's own open, under a hold";
 
 /// Each file with direct opens, how many, and why none of them can cost a session its locks.
-const ALLOWED: [(&str, usize, &str); 49] = [
+const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "dbento-app/src/bench.rs",
         2,
         "the bench's config and report",
     ),
     ("dbento-app/src/drafts.rs", 2, STATE),
+    ("dbento-app/src/file_lock.rs", 2, LOCK),
     ("dbento-app/src/keymap.rs", 1, STATE),
     ("dbento-app/src/persist.rs", 1, STATE),
+    ("dbento-app/src/session_share.rs", 1, STATE),
     (
         "dbento-app/src/team.rs",
         1,
@@ -140,9 +142,19 @@ const ALLOWED: [(&str, usize, &str); 49] = [
         "a saved copy, over a path checked for a database",
     ),
     ("dbento-core/src/team/team_file.rs", 2, STATE),
-    ("dbento-core/src/update/apply.rs", 1, UPDATE),
-    ("dbento-core/src/update/bundle.rs", 1, UPDATE),
+    ("dbento-core/src/update/bundle.rs", 2, UPDATE),
     ("dbento-core/src/update/fetch.rs", 1, UPDATE),
+    ("dbento-core/src/update/staged.rs", 1, UPDATE),
+    (
+        "dbento-core/src/update/sweep.rs",
+        1,
+        "the folder the app is in",
+    ),
+    (
+        "dbento-core/src/update/work.rs",
+        1,
+        "the folder the app is in",
+    ),
     (
         "dbento-core/src/write.rs",
         3,

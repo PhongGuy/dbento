@@ -40,7 +40,7 @@ use crate::carriage_return::{Code, ReturnMarks};
 use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask_closable, ask_on};
-use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
+use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot, Moved};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
 use crate::format::format_edit;
@@ -757,6 +757,8 @@ pub enum QueryTabEvent {
     DownloadObject(ObjectKey),
     /// The tab's discard question left the screen.
     DiscardSettled,
+    /// The tab's text went to a new draft, since its own had to be left alone.
+    DraftMoved,
 }
 
 /// The file a query tab edits and saves to.
@@ -1307,19 +1309,22 @@ impl QueryTab {
     /// None when the tab keeps no draft. Cancels any pending debounce.
     pub(crate) fn take_draft_op(&mut self, cx: &mut Context<Self>) -> Option<DraftOp> {
         self.draft_task = None;
-        self.draft_op(cx)
+        self.draft_op(false, cx)
     }
 
-    /// Removes the draft now, for a tab the user closes; a failure is logged.
-    pub fn discard_draft(&mut self, cx: &mut Context<Self>) {
+    /// The draft and its text now, for a tab the user closes, whose draft the caller removes.
+    /// Cancels any pending debounce.
+    pub(crate) fn leave_draft(&mut self, cx: &mut Context<Self>) -> Option<(DraftSlot, Draft)> {
         self.draft_task = None;
-        let Some(slot) = &self.draft else {
-            return;
-        };
-        if let Err(e) = slot.remove_later()() {
-            report(&format!("cannot remove a draft: {e}"));
-        }
-        cx.notify();
+        let slot = self.draft.clone()?;
+        let text = self.draft_text(&slot, cx);
+        Some((slot, text))
+    }
+
+    /// Takes over the new draft a write went to when it had to leave this tab's own alone; the
+    /// one given up, None when nothing changed.
+    pub(crate) fn follow_draft(&mut self) -> Option<Moved> {
+        self.draft.as_mut()?.follow()
     }
 
     // After the text rests for DRAFT_DEBOUNCE, writes or removes the draft off the main
@@ -1330,27 +1335,44 @@ impl QueryTab {
         }
         self.draft_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_DEBOUNCE).await;
-            let Ok(Some(op)) = this.update(cx, |this, cx| this.draft_op(cx)) else {
+            let Ok(Some(op)) = this.update(cx, |this, cx| this.draft_op(true, cx)) else {
                 return;
             };
-            cx.background_spawn(async move {
-                if let Err(e) = op() {
-                    report(&format!("cannot save a draft: {e}"));
-                }
+            // On its own, since the next keystroke ends this task but not the write.
+            cx.spawn(async move |cx| {
+                let write = cx.background_spawn(async move {
+                    if let Err(e) = op() {
+                        report(&format!("cannot save a draft: {e}"));
+                    }
+                });
+                write.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.draft.as_ref().is_some_and(DraftSlot::has_moved) {
+                        cx.emit(QueryTabEvent::DraftMoved);
+                    }
+                });
             })
             .detach();
         }));
     }
 
     // The operation that brings the draft in line with the tab: a write when edited or
-    // labelled, else a removal. It takes its place in the slot's order now.
-    fn draft_op(&self, cx: &gpui_kit::App) -> Option<DraftOp> {
+    // labelled, else a removal. It takes its place in the slot's order now. With `ask` it first
+    // claims an unclaimed draft, so it must run off the main thread.
+    fn draft_op(&self, ask: bool, cx: &gpui_kit::App) -> Option<DraftOp> {
         let slot = self.draft.as_ref()?;
-        if !self.keeps_text(cx) {
-            return Some(Box::new(slot.remove_later()));
+        let text = self.draft_text(slot, cx);
+        if self.keeps_text(cx) {
+            return Some(Box::new(slot.write_later(text, ask)));
         }
+        let remove = slot.remove_later(text, ask);
+        Some(Box::new(move || remove().map(drop)))
+    }
+
+    // What the tab's draft would hold now.
+    fn draft_text(&self, slot: &DraftSlot, cx: &gpui_kit::App) -> Draft {
         let spec = self.model.read(cx).spec();
-        let draft = Draft::new(
+        Draft::new(
             slot.id(),
             spec.workspace.dir(),
             &spec.connection,
@@ -1358,8 +1380,7 @@ impl QueryTab {
             &self.sql(cx),
         )
         .with_label(self.label.as_deref())
-        .with_outside_file(self.outside_file());
-        Some(Box::new(slot.write_later(draft)))
+        .with_outside_file(self.outside_file())
     }
 
     /// The tab strip's name for this tab: the file name when file-backed, else its label,

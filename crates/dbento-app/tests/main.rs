@@ -97,6 +97,9 @@ mod disk_banner;
 mod disk_compare;
 mod disk_state;
 mod downloads;
+mod draft_claims;
+#[cfg(target_os = "linux")]
+mod draft_processes;
 mod draft_tabs;
 mod drafts;
 mod duckdb_app;
@@ -333,6 +336,7 @@ mod settings_open;
 mod settings_scroll;
 mod settings_startup;
 mod settings_store;
+mod shared_drafts;
 #[cfg(unix)]
 mod shell_link;
 mod shortcut_recorder;
@@ -359,6 +363,9 @@ mod start_card;
 mod start_notices;
 mod state_cleaning;
 mod state_dir;
+mod state_lock;
+#[cfg(target_os = "linux")]
+mod state_processes;
 mod state_saves;
 mod statement_states;
 mod statements;

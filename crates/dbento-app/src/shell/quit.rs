@@ -13,8 +13,8 @@ type TabText = (EntityId, String, String);
 
 impl Shell {
     /// What a quit still has to write, the most wanted first: every tab's draft, the active
-    /// tab's ahead, then the layout (with a `window`) and state, then the queued history, which
-    /// has the statements still running as cut short.
+    /// tab's ahead, then the queued history, which has the statements still running as cut short,
+    /// then the layout (with a `window`) and state, whose write may wait for another process.
     pub(crate) fn quit_jobs(
         &mut self,
         window: Option<&mut Window>,
@@ -37,18 +37,24 @@ impl Shell {
                 }));
             }
         }
+        jobs.extend(self.leaving_jobs());
         if let Some(window) = window {
             self.save_layout(window, cx);
         }
+        jobs.push(self.history_log.read(cx).flush_job());
         let state = Arc::clone(&self.state_file);
         jobs.push(Box::new(move || save_state(&state)));
-        jobs.push(self.history_log.read(cx).flush_job());
         jobs
     }
 
     /// Writes every tab's draft, then runs `rest`, all within `WRITE_LIMIT`; the tabs with text to
     /// keep whose draft is not known to be on disk by then.
-    pub(super) fn write_drafts(&self, rest: Vec<Job>, cx: &mut Context<Self>) -> Vec<EntityId> {
+    pub(super) fn write_drafts(
+        &mut self,
+        rest: Vec<Job>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<EntityId> {
         let (kept, ended) = mpsc::channel();
         let (mut jobs, mut wanted): (Vec<Job>, _) = (Vec::new(), Vec::new());
         for tab in &self.tabs {
@@ -66,20 +72,29 @@ impl Shell {
                 Err(e) => report(&format!("cannot save or remove a draft: {e}")),
             }));
         }
+        jobs.extend(self.leaving_jobs());
         jobs.extend(rest);
         if !run_bounded(jobs, WRITE_LIMIT) {
             report("the last changes were not all written in time");
         }
         let kept: Vec<EntityId> = ended.try_iter().collect();
         wanted.retain(|id| !kept.contains(id));
+        self.follow_drafts(cx);
+        self.tell_moved(window, cx);
         wanted
     }
 
     /// Writes any state change no writer has reached yet, for a window about to close, which may
-    /// end the process before a background write lands.
-    pub(super) fn flush_saved(&self) {
+    /// end the process before a background write lands, or for one about to read the file.
+    /// Whether the file has them all.
+    pub(super) fn flush_saved(&self) -> bool {
         let state = Arc::clone(&self.state_file);
-        run_bounded(vec![Box::new(move || save_state(&state))], WRITE_LIMIT);
+        let (written, ended) = mpsc::channel();
+        let job: Job = Box::new(move || match state.write() {
+            Ok(()) => drop(written.send(())),
+            Err(e) => report(&format!("cannot save the app state: {e}")),
+        });
+        run_bounded(vec![job], WRITE_LIMIT) && ended.try_recv().is_ok()
     }
 
     fn texts(&self, cx: &App) -> Vec<TabText> {
@@ -88,6 +103,15 @@ impl Shell {
             (tab.entity_id(), t.title(), t.sql(cx))
         };
         self.tabs.iter().map(text).collect()
+    }
+
+    /// Whether a close of the window has begun: it asks something, or waits for a commit or the
+    /// sessions. A question about open transactions counts whatever asked it.
+    pub(crate) fn close_under_way(&self) -> bool {
+        self.closing
+            || self.commit_waiting
+            || self.txn_asking
+            || self.asking.as_ref().is_some_and(|q| q.window_close)
     }
 
     /// Begins the wait for the sessions, remembering the text that was written or agreed to be
@@ -111,7 +135,7 @@ impl Shell {
             None => {}
         }
         let state = Arc::clone(&self.state_file);
-        let unkept = self.write_drafts(vec![Box::new(move || save_state(&state))], cx);
+        let unkept = self.write_drafts(vec![Box::new(move || save_state(&state))], window, cx);
         let now = self.texts(cx);
         let typed = |t: &&TabText| unkept.contains(&t.0) && !self.closing_texts.contains(t);
         let lost: Vec<&str> = now
