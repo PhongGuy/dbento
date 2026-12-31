@@ -247,6 +247,7 @@ mod palette_catalog;
 mod palette_commands;
 mod palette_model;
 mod palette_rank;
+mod panel_ways;
 mod park_hold;
 mod park_lock;
 mod password_follow;

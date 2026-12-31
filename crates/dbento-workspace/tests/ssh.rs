@@ -346,13 +346,13 @@ fn an_absent_jump_defers_to_the_ssh_config_and_an_empty_one_is_direct() {
 }
 
 #[test]
-fn a_bad_jump_entry_is_refused_at_load_naming_it() {
+fn a_bad_jump_entry_is_refused_at_load_naming_its_place() {
     for entry in ["::1", "-oProxyCommand=x", "h:0"] {
-        let e = refusal(&format!("{PG}{SSH}jump = [\"{entry}\"]\n"));
+        let e = refusal(&format!("{PG}{SSH}jump = [\"ok\", \"{entry}\"]\n"));
         assert!(e.contains("connection `c`"), "names the connection: {e}");
         assert!(
-            e.contains(&format!("`ssh.jump` entry `{entry}`")),
-            "names the entry: {e}"
+            e.contains("`ssh.jump` entry 2 ") && !e.contains(entry),
+            "names the entry by its place: {e}"
         );
     }
     assert!(

@@ -656,6 +656,23 @@ pub fn discard_fields_title(n: usize) -> String {
     }
 }
 
+/// The question's title when only `n` value panel drafts would go.
+pub fn discard_drafts_title(n: usize) -> String {
+    match n {
+        1 => "Discard an unapplied value panel draft?".to_owned(),
+        n => format!("Discard {n} unapplied value panel drafts?"),
+    }
+}
+
+/// The sentence naming the `n` unapplied value panel drafts that `verb` drops; None for none.
+pub(crate) fn draft_detail(verb: &str, n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("{verb} drops an unapplied value panel draft.")),
+        n => Some(format!("{verb} drops {n} unapplied value panel drafts.")),
+    }
+}
+
 /// The most of a column's name in a question.
 const QUESTION_NAME_CHARS: usize = 40;
 

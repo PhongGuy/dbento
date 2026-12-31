@@ -938,6 +938,7 @@ fn discard_and_a_new_run_drop_the_draft(cx: &mut TestAppContext) {
     assert!(!present(cx, o.win, "value-panel-apply"));
     type_draft(cx, &o, "[8]");
     o.run(cx, "SELECT 'zz' AS n");
+    click_id(cx, o.win, "discard-edits");
     o.idle(cx);
     settle(cx, &o);
     assert_eq!(pinned(cx, &o), None);
@@ -1570,7 +1571,9 @@ fn a_new_run_while_parked_drops_the_draft_and_says_so(cx: &mut TestAppContext) {
     select(cx, &o, 0, 4);
     type_draft(cx, &o, "[8]");
     toggle(cx, &o);
-    o.run(cx, "SELECT 'zz' AS n");
+    // A run nobody was asked about, as after a commit: one the user starts asks first.
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.run("SELECT 'zz' AS n".into(), cx));
     o.idle(cx);
     toggle(cx, &o);
     settle(cx, &o);
