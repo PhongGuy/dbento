@@ -1,6 +1,6 @@
 //! The temporary files that runs which were cut off left in the user's folders.
 
-use std::io;
+use std::io::{self, IsTerminal as _};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,7 +18,9 @@ pub(crate) fn swept_records() -> Option<TempRecords> {
     let records = TempRecords::new(StatePaths::from_env()?.temp_records);
     let earlier = records.clone();
     let swept = within(wait(), move || earlier.sweep()).unwrap_or_default();
-    tell(&records, &swept, &mut io::stderr());
+    let mut stderr = io::stderr();
+    let terminal = stderr.is_terminal();
+    tell(&records, &swept, &mut stderr, terminal);
     Some(records)
 }
 
@@ -30,17 +32,24 @@ fn wait() -> Duration {
     millis.map_or(WAIT, Duration::from_millis)
 }
 
-/// Writes a warning for each leftover that stays. Only one that was written counts as told, so a
-/// finished file nobody heard of comes up again.
-fn tell(records: &TempRecords, swept: &Swept, out: &mut dyn io::Write) {
+/// Writes a warning to `out`, which may be a `terminal`, for each leftover that stays. Only one
+/// that was written and [`is_heard`] counts as told, so any other comes up again.
+fn tell(records: &TempRecords, swept: &Swept, out: &mut dyn io::Write, terminal: bool) {
     for left in &swept.kept {
         let Some(text) = warning(&left.path, &left.why) else {
             continue;
         };
-        if writeln!(out, "{text}").and_then(|()| out.flush()).is_ok() {
+        let written = writeln!(out, "{text}").and_then(|()| out.flush());
+        if written.is_ok() && is_heard(&left.why, terminal) {
             records.told(left);
         }
     }
+}
+
+/// Whether a written warning counts as told. A script may throw stderr away, and nothing else says
+/// where a complete export is; another user's leftover would only repeat at every run.
+fn is_heard(why: &KeptWhy, terminal: bool) -> bool {
+    terminal || !matches!(why, KeptWhy::Finished)
 }
 
 /// The warning about the leftover at `path`; none for a reason this version does not know.
@@ -111,6 +120,15 @@ mod tests {
         assert!(text.contains(r": C:\w\x."), "{text}");
     }
 
+    #[test]
+    fn a_script_hears_of_another_users_leftover_once() {
+        for terminal in [false, true] {
+            assert!(is_heard(&KeptWhy::OtherOwner, terminal));
+        }
+        assert!(is_heard(&KeptWhy::Finished, true));
+        assert!(!is_heard(&KeptWhy::Finished, false));
+    }
+
     /// A stderr that has gone away.
     struct Closed;
 
@@ -125,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_warning_that_was_not_written_comes_again() {
+    fn a_finished_leftover_comes_again_until_a_terminal_showed_its_warning() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join(".dbento-export-0123456789abcdef");
         std::fs::write(&left, "x").unwrap();
@@ -134,9 +152,11 @@ mod tests {
         std::fs::write(dir.path().join("0123456789abcdef.rec"), text).unwrap();
         let records = TempRecords::new(dir.path());
 
-        tell(&records, &records.sweep(), &mut Closed);
+        tell(&records, &records.sweep(), &mut Closed, true);
         assert_eq!(records.sweep().kept.len(), 1);
-        tell(&records, &records.sweep(), &mut Vec::new());
+        tell(&records, &records.sweep(), &mut Vec::new(), false);
+        assert_eq!(records.sweep().kept.len(), 1);
+        tell(&records, &records.sweep(), &mut Vec::new(), true);
         assert_eq!(records.sweep().kept.len(), 0);
         assert!(left.exists());
     }

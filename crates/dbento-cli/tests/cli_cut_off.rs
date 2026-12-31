@@ -57,7 +57,7 @@ fn an_unusable_state_folder_does_not_stop_an_export_or_get_a_word() {
 }
 
 #[test]
-fn a_finished_leftover_is_told_once_and_stays_whole() {
+fn a_finished_leftover_is_told_each_time_off_a_terminal_and_stays_whole() {
     let ws = sqlite_ws("");
     let state = tempfile::tempdir().unwrap();
     // As a power cut leaves them that undid only the last rename.
@@ -69,20 +69,17 @@ fn a_finished_leftover_is_told_once_and_stays_whole() {
     let record = format!("dbento-temp 1 f\n{}\n", left.to_str().unwrap());
     std::fs::write(dir.join("0123456789abcdef.rec"), record).unwrap();
 
-    let (code, out, err) = query(ws.path(), state.path(), &["-o", "one.csv"]);
-    let told = format!(
-        "warning: a complete export is still under its temporary name: {}. Rename it to keep it, \
-         or delete it.\nwrote one.csv\n",
-        dunce::simplified(&left).display()
-    );
-    assert_eq!((code, out, err), (0, String::new(), told));
-    assert_eq!(records(state.path()), [] as [PathBuf; 0]);
-
-    let (code, out, err) = query(ws.path(), state.path(), &["-o", "two.csv"]);
-    assert_eq!(
-        (code, out.as_str(), err.as_str()),
-        (0, "", "wrote two.csv\n")
-    );
+    // Their stderr is no terminal, so the user may not have seen the first warning.
+    for file in ["one.csv", "two.csv"] {
+        let (code, out, err) = query(ws.path(), state.path(), &["-o", file]);
+        let told = format!(
+            "warning: a complete export is still under its temporary name: {}. Rename it to keep \
+             it, or delete it.\nwrote {file}\n",
+            dunce::simplified(&left).display()
+        );
+        assert_eq!((code, out, err), (0, String::new(), told));
+        assert_eq!(records(state.path()).len(), 1);
+    }
     assert_eq!(std::fs::read_to_string(&left).unwrap(), "x\n1\n");
 }
 
