@@ -24,7 +24,6 @@ use gpui_kit::{
 
 use crate::ai_settings::AiPageContext;
 use crate::confirm;
-use crate::crash;
 use crate::keymap;
 use crate::scroll::ScrollArea as _;
 use crate::settings::{
@@ -1115,8 +1114,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // The hook is told first, before any of the save. That starts at once, in the background, since
-    // a crash inside the save delay would lose the choice.
     fn crash_reports_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.clone();
         Checkbox::new("settings-crash-reports")
@@ -1124,11 +1121,7 @@ impl SettingsView {
             .checked(self.store.read(cx).get().crash_reports)
             .on_click(move |checked: &bool, _, cx| {
                 let on = *checked;
-                crash::set_enabled(on);
-                store.update(cx, |s, cx| {
-                    s.change(cx, |v| v.crash_reports = on);
-                    s.flush(cx);
-                });
+                store.update(cx, |s, cx| s.set_crash_reports(on, cx));
             })
             .into_any_element()
     }

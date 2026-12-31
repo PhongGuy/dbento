@@ -521,6 +521,8 @@ pub fn start(
         saved.value.appearance,
         cx,
     );
+    // Before the window opens, which watches the notice.
+    crate::crash::notice::install(services.paths.crashes.clone(), &store, cx);
     // After the hooks that save, so a crash while they run still leaves its report.
     cx.on_app_quit(|_| {
         crate::crash::hook::quit();

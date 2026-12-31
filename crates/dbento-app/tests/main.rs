@@ -90,6 +90,7 @@ mod crash_endings;
 mod crash_exit;
 mod crash_files;
 mod crash_hook;
+mod crash_notice;
 mod crash_setting;
 #[cfg(target_os = "linux")]
 mod crash_writes;

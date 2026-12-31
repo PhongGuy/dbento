@@ -1,9 +1,10 @@
-//! What Dbento keeps of a crash, for a later start to show, and what it does as one happens.
+//! What Dbento keeps of a crash, how a later start offers it, and what it does as one happens.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod files;
 pub mod hook;
+pub mod notice;
 #[cfg(feature = "crash-test")]
 pub mod on_purpose;
 pub mod writes;

@@ -10,7 +10,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, Window,
 };
 
-use crate::crash::writes::InFlight;
+use crate::crash::{self, writes::InFlight};
 use crate::persist::LOCK_WAIT;
 use crate::quit_save::{Job, report};
 use crate::settings::{self, Settings};
@@ -64,6 +64,14 @@ impl SettingsStore {
             file.changed(&before, &self.settings);
         }
         self.save_later(cx);
+    }
+
+    /// Turns crash reports on or off. The crash hook is told first, before any of the save, which
+    /// starts at once in the background: a crash inside the save delay would lose the choice.
+    pub fn set_crash_reports(&mut self, on: bool, cx: &mut Context<Self>) {
+        crash::set_enabled(on);
+        self.change(cx, |s| s.crash_reports = on);
+        self.flush(cx);
     }
 
     /// Every known field to its default; unknown fields kept; saved like a change, over what

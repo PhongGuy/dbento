@@ -68,7 +68,7 @@ use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
     ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
-use crate::crash::writes::InFlight;
+use crate::crash::{self, writes::InFlight};
 use crate::ddl_handover::{self, HandOver, HandOverRefused};
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
@@ -1022,6 +1022,9 @@ impl Shell {
                 ]
             })
             .unwrap_or_default();
+        if let Some(notice) = crash::notice::global(cx) {
+            cx.observe(&notice, |_, _, cx| cx.notify()).detach();
+        }
         let os_appearance = cx.observe_window_appearance(window, |this, window, cx| {
             theme::apply(this.appearance, window.appearance(), window, cx);
         });
@@ -9114,7 +9117,11 @@ impl Render for Shell {
             )
             .children(self.team().and_then(|t| team_view::held_back_row(t, cx)))
             .children(self.team().and_then(|t| team_view::left_out_rows(t, cx)))
-            .children(update_banner::banner(&cx.entity(), window, cx))
+            // One of the two at a time: an update can wait for the answer about a crash.
+            .children(
+                crash::notice::banner(cx)
+                    .or_else(|| update_banner::banner(&cx.entity(), window, cx)),
+            )
             .child(
                 div().flex_1().min_h_0().flex().children(rail).child(
                     div()
