@@ -161,6 +161,10 @@ pub const COLUMNS_RELOADED: &str =
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
+/// The notice of rows kept, with what is typed over them, in place of the run a commit owed them.
+pub const ROWS_BEFORE_COMMIT: &str =
+    "These rows were loaded before your last commit. Run the table again to see it.";
+
 /// How long after the runner's own word on an overdue Stop the tab does without it.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
@@ -4825,8 +4829,11 @@ impl TabModel {
                         if let Some(relation) = relation {
                             cx.emit(BrowseEvent::Committed { changes, relation });
                         }
-                        // A table that waited for these edits shows now, in place of a re-run.
+                        // A table that waited for these edits shows now, in place of a re-run. One
+                        // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
+                            m.rerun_due = true;
+                            m.drop_questions(|a| matches!(a, Discard::Open(_)));
                             m.flush_browse(cx);
                         } else if m.leaves_browse() {
                             // Its first run must not take what this commit would carry over.
@@ -5035,8 +5042,12 @@ impl TabModel {
                 if edited || unfound || cut && !filtered(&browse) && self.browse.is_some() =>
             {
                 // Set last, since `stay` may drop a query's rows and their notice with them.
-                self.stay(cx);
-                self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
+                let hint = self.stay(cx);
+                let why = format!("{} did not open: {}", rel.name(), refusal.why());
+                self.notice = Some(match hint {
+                    Some(hint) => format!("{}. {hint}", why.trim_end_matches('.')),
+                    None => why,
+                });
             }
             Err(refusal) if filtered(&browse) => {
                 let filter = browse.filter.clone().unwrap_or_default();
@@ -5076,23 +5087,36 @@ impl TabModel {
 
     // Gives up the table on its way for the one browsed, which stays unsaveable if it was
     // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
-    // a disconnect, starts none for that.
-    fn stay(&mut self, cx: &mut Context<Self>) {
+    // a disconnect, starts none for that. Rows that something holds stay as they are, with a
+    // notice of what they lack, which is returned too.
+    fn stay(&mut self, cx: &mut Context<Self>) -> Option<&'static str> {
         self.restore_browse(cx);
         // The load cleared the chip for its own table.
         self.not_editable = self.browse.as_ref().and_then(not_editable_reason);
         self.target_landed = None;
         self.target_browse = Browse::default();
-        self.stale |= std::mem::take(&mut self.announce_fresh);
+        let reloading = std::mem::take(&mut self.announce_fresh);
+        self.stale |= reloading;
         cx.emit(BrowseEvent::Stayed);
-        if std::mem::take(&mut self.rerun_due)
+        let owed = std::mem::take(&mut self.rerun_due);
+        let mut hint = None;
+        if self.holds_rows() {
+            if reloading {
+                hint = Some(COLUMNS_BLOCKED);
+            } else if owed && self.browse.is_some() {
+                hint = Some(ROWS_BEFORE_COMMIT);
+            }
+        } else if owed
             && self.runner.is_some()
-            && !self.holds_rows()
             && let Some(state) = self.browse.clone()
         {
             self.set_browse(state, cx);
         }
+        if let Some(hint) = hint {
+            self.notice = Some(hint.into());
+        }
         cx.notify();
+        hint
     }
 
     /// Marks the browse stale after a column change. With nothing holding its rows the pump loads

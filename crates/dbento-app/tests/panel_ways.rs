@@ -9,7 +9,7 @@ use crate::value_panel::{browsing_v, draft, press, select, type_draft};
 use dbento_app::results_pane::CloseResults;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
-use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
+use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence, ROWS_BEFORE_COMMIT};
 use dbento_core::{ExplainMode, RelationKind, RelationRef, Sort};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::{TestInput, TestWindowExt as _};
@@ -593,33 +593,88 @@ fn a_reload_after_a_column_change_waits_for_the_text(cx: &mut TestAppContext) {
     }
 }
 
-/// A commit whose own run waited for another table gives it up when that table is kept out.
-#[gpui_kit::test]
-fn keeping_another_table_out_after_a_commit_keeps_the_text(cx: &mut TestAppContext) {
-    let o = typed(cx, false);
-    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+// `t`'s second name saved up to its apply prompt, then table `to` asked for: answered before the
+// commit when `landed`, else on its way when the commit starts.
+pub(crate) fn commit_over_a_load(cx: &mut TestAppContext, o: &Opened, to: &str, landed: bool) {
     let m = o.model(cx);
     assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
     assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
     wait_prompt(cx, &m);
-    let run = run_id(cx, &o);
-    m.update(cx, |m, cx| {
-        m.load_target(rel("u"), cx);
-        m.commit(cx);
-    });
-    wait_real(cx, "the question", |cx| question(cx, &o).is_some());
-    wait_idle(cx, &m);
-    if question(cx, &o).is_some() {
-        click_id(cx, o.win, "discard-keep");
+    m.update(cx, |m, cx| m.load_target(rel(to), cx));
+    if landed {
+        // Read from the model, since the apply prompt is on screen beside it.
+        wait_real(cx, "the question over the edit", |cx| {
+            m.read_with(cx, |m, _| {
+                let asked = m.discard_question().filter(|q| q.settled);
+                asked.is_some_and(|q| q.detail.starts_with("Not saved"))
+            })
+        });
     }
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+}
+pub(crate) fn said(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    (o.model(cx)).read_with(cx, |m, _| m.notice().map(str::to_owned))
+}
+// Long enough for a table or a run to land after all.
+pub(crate) fn linger(cx: &mut TestAppContext) {
     for _ in 0..20 {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        (texts(cx, &o), run_id(cx, &o)),
-        (vec!["typed".to_owned()], run)
-    );
+}
+
+/// The commit's own run gave way to a table that is then kept out, so the rows with the text on
+/// them say that they are older than the commit.
+#[gpui_kit::test]
+fn keeping_another_table_out_after_a_commit_keeps_the_text(cx: &mut TestAppContext) {
+    for landed in [true, false] {
+        let o = typed(cx, false);
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        let run = run_id(cx, &o);
+        commit_over_a_load(cx, &o, "u", landed);
+        wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+        linger(cx);
+        // The edit is saved by now, so only the text is at stake.
+        assert_eq!(question(cx, &o), Some(drops("Showing u")), "{landed}");
+        click_id(cx, o.win, "discard-keep");
+        linger(cx);
+        let left = (texts(cx, &o), run_id(cx, &o), question(cx, &o));
+        assert_eq!(left, (vec!["typed".to_owned()], run, None), "{landed}");
+        let says = said(cx, &o);
+        assert_eq!(says.as_deref(), Some(ROWS_BEFORE_COMMIT), "{landed}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_table_that_does_not_open_after_a_commit_says_so_beside_the_hint(cx: &mut TestAppContext) {
+    let o = typed(cx, false);
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", true);
+    // Asked for in place of the table that made the commit's run give way.
+    (o.model(cx)).update(cx, |m, cx| m.load_target(rel("gone"), cx));
+    wait_real(cx, "the answer", |cx| {
+        (o.model(cx)).read_with(cx, |m, _| m.target_pending().is_none())
+    });
+    linger(cx);
+    let left = (texts(cx, &o), run_id(cx, &o), question(cx, &o));
+    assert_eq!(left, (vec!["typed".to_owned()], run, None));
+    let why = "gone did not open: no table or view main.gone";
+    let says = said(cx, &o);
+    assert_eq!(says, Some(format!("{why}. {ROWS_BEFORE_COMMIT}")));
+}
+
+#[gpui_kit::test]
+fn a_table_that_waited_for_a_commit_shows_with_nothing_held(cx: &mut TestAppContext) {
+    for landed in [true, false] {
+        let o = browsing_v(cx, "");
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        commit_over_a_load(cx, &o, "u", landed);
+        o.wait_browse(cx, "SELECT *\nFROM main.u\nORDER BY id ASC");
+        linger(cx);
+        assert_eq!((question(cx, &o), said(cx, &o)), (None, None), "{landed}");
+    }
 }
 
 const LINKS: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, note TEXT); \
