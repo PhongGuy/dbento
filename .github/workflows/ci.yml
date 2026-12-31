@@ -1,12 +1,12 @@
 # The gate on every pull request, and on master when the build caches must be renewed: a pull
 # request can restore only what a master run saved. The Linux job runs what `make check` runs
 # locally, with a locked Cargo.lock, and also cross-checks Windows and checks icons, notices and
-# the release scripts. macOS runs clippy, the core's ProxyCommand, shell command, updater
-# and crash report tests, which need no container; weekly.yml runs the app's crash report tests
-# there. A third job checks each engine feature of the core and its shells on its own, and a fourth
-# drives the app through the headless gpui-pilot scenarios. A fifth builds on Windows and runs the updater and crash report tests
-# there, the only place its Windows code runs. A sixth builds the Windows installer around stub
-# binaries and runs its Add to PATH scenarios against a real user registry.
+# the release scripts. macOS runs clippy, the core's ProxyCommand, shell command, updater and crash
+# report tests, which need no container; weekly.yml runs the app's crash report tests there. A
+# third job checks each engine feature of the core and its shells on its own, and a fourth drives
+# the app through the headless gpui-pilot scenarios. A fifth builds on Windows and runs the updater
+# and crash report tests there, the only place its Windows code runs. A sixth builds the Windows
+# installer around stub binaries and runs its Add to PATH scenarios against a real user registry.
 name: CI
 
 on:
