@@ -605,6 +605,7 @@ impl SettingsView {
             "results-memory" => self.number_choice_control(&RESULTS_MEMORY, window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
+            "crash-reports" => self.crash_reports_control(cx),
             key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
             _ => div().into_any_element(),
         };
@@ -1109,6 +1110,18 @@ impl SettingsView {
             .on_click(move |checked: &bool, _, cx| {
                 let on = *checked;
                 store.update(cx, |s, cx| s.change(cx, |v| v.check_for_updates = on));
+            })
+            .into_any_element()
+    }
+
+    fn crash_reports_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        Checkbox::new("settings-crash-reports")
+            .accessibility_label("Crash reports")
+            .checked(self.store.read(cx).get().crash_reports)
+            .on_click(move |checked: &bool, _, cx| {
+                let on = *checked;
+                store.update(cx, |s, cx| s.set_crash_reports(on, cx));
             })
             .into_any_element()
     }

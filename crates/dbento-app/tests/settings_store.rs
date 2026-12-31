@@ -35,6 +35,7 @@ fn count_failures(cx: &mut TestAppContext, s: &Entity<SettingsStore>) -> Rc<Cell
     cx.update(|cx| {
         cx.subscribe(s, move |_, e: &SettingsEvent, _| match e {
             SettingsEvent::SaveFailed(_) => seen.set(seen.get() + 1),
+            SettingsEvent::CrashReportsNotSaved(_) => {}
         })
         .detach()
     });
@@ -146,6 +147,32 @@ fn a_failed_write_is_reported_once_and_the_change_stays(cx: &mut TestAppContext)
     }
     assert_eq!(failures.get(), 1);
     assert_eq!(s.read_with(cx, |s, _| s.get().ui_font.size), 15);
+}
+
+#[gpui_kit::test]
+fn a_crash_report_choice_that_is_not_saved_is_told_every_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = AppPaths::in_dir(dir.path()).settings;
+    let s = installed(cx, Some(&path));
+    std::fs::create_dir(&path).unwrap();
+    let (failures, choices) = (count_failures(cx, &s), Rc::new(Cell::new(0)));
+    let seen = Rc::clone(&choices);
+    cx.update(|cx| {
+        cx.subscribe(&s, move |_, e: &SettingsEvent, _| {
+            if let SettingsEvent::CrashReportsNotSaved(_) = e {
+                seen.set(seen.get() + 1)
+            }
+        })
+        .detach()
+    });
+    change(cx, &s, |v| v.ui_font.size = 14);
+    wait_save(cx);
+    for (told, on) in [(1, false), (2, true), (3, false)] {
+        s.update(cx, |s, cx| s.set_crash_reports(on, cx));
+        cx.run_until_parked();
+        assert_eq!((failures.get(), choices.get()), (1, told));
+        assert_eq!(s.read_with(cx, |s, _| s.get().crash_reports), on);
+    }
 }
 
 #[gpui_kit::test]

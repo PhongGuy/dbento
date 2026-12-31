@@ -89,7 +89,7 @@ impl Shell {
 
     /// Writes any state change no writer has reached yet, for a window about to close, which may
     /// end the process before a background write lands, or for one about to read the file.
-    /// Whether the file has them all.
+    /// Whether that write went well; `ChangeQueue::kept` tells of one that failed before it.
     pub(super) fn flush_saved(&self) -> bool {
         let state = Arc::clone(&self.state_file);
         let (written, ended) = mpsc::channel();

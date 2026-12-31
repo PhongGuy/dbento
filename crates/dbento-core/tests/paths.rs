@@ -74,3 +74,13 @@ fn the_env_secret_record_sits_beside_the_known_hosts() {
         assert_eq!(p.env_secret_targets.parent(), p.ssh_known_hosts.parent());
     }
 }
+
+#[test]
+fn crash_reports_sit_beside_the_history() {
+    let p = StatePaths::in_dir(Path::new("/x"));
+    assert_eq!(p.crashes, Path::new("/x/crashes"));
+    if let Some(p) = StatePaths::platform() {
+        assert!(p.crashes.ends_with("dbento/crashes"));
+        assert_eq!(p.crashes.parent(), p.history.parent());
+    }
+}
