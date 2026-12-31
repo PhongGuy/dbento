@@ -1,5 +1,6 @@
 # Weekly early warning: clippy on the beta toolchain catches new lints before they reach
 # stable, and a check after `cargo update` catches dependency breakage before dependabot does.
+# The app's crash report tests run on macOS here too. Started by hand on a branch, it only checks.
 name: Weekly
 
 on:
@@ -30,6 +31,8 @@ jobs:
           toolchain: beta
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # rust-cache keeps this tree's folders but strips its files, which breaks a libduckdb-sys rerun.
       - name: Drop the cached DuckDB sources
         run: rm -rf target/duckdb-sources
@@ -51,6 +54,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # rust-cache keeps this tree's folders but strips its files, which breaks a libduckdb-sys rerun.
       - name: Drop the cached DuckDB sources
         run: rm -rf target/duckdb-sources
@@ -62,3 +67,22 @@ jobs:
         run: cargo update
       - name: Check with updated dependencies
         run: cargo check --workspace --all-targets --all-features
+
+  # Panics end the process differently on macOS, and its locks and backtraces are the system's
+  # own. The tests build the whole app, too much for every pull request.
+  macos-crash-reports:
+    runs-on: macos-latest
+    # An estimate until measured: nothing is cached, since a cache used once a week would only
+    # push out those that every pull request restores.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Crash report tests of the app
+        run: >-
+          cargo test --locked -p dbento-app --no-default-features --features dbento-core/keychain
+          --test integration -- crash_files:: crash_hook:: crash_exit:: crash_endings::
