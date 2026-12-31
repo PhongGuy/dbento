@@ -6,14 +6,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, http::Response};
 use url::Url;
 
+use super::work::unique;
 use super::{
     Available, CheckError, DownloadError, Format, Staged, Timeouts, UpdateConfig, allowed,
     evaluate, verify_manifest,
@@ -124,30 +124,25 @@ fn download_to(
         path,
         version: a.version.clone(),
         hold: Some(file),
+        unpacked: None,
     })
 }
 
 /// The staged file name, unique per download so two running copies never share one; installers
 /// recognise an AppImage, app bundle or `.exe` by its suffix, so the suffix stays last.
 fn staged_name(a: &Available) -> String {
-    // Nanosecond clocks are coarser on some platforms, so a process-wide counter breaks ties.
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let suffix = match a.format {
+    format!("dbento-update-{}{}", unique(&a.version), suffix(a.format))
+}
+
+/// What the name of a staged file ends in; the sweep knows each of them.
+pub(super) fn suffix(format: Format) -> &'static str {
+    match format {
         Format::AppImage => ".AppImage",
         Format::App => ".app.tar.gz",
         Format::Nsis => ".exe",
         Format::Binary if cfg!(windows) => ".exe",
         Format::Binary => "",
-    };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "dbento-update-{}-{}-{nanos:x}-{seq}{suffix}",
-        a.version,
-        std::process::id()
-    )
+    }
 }
 
 /// Writes the body into `file`, never past `a.size` bytes, then checks its length and digest.

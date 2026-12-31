@@ -121,7 +121,7 @@ Every pull request runs `.github/workflows/ci.yml`. A push to `master` runs it o
 The jobs:
 
 - **gate:** `make workflows-lint script-test check icons-check windows-check notices-check` with `LOCKED=--locked`, so a stale `Cargo.lock` fails. SQL Server runs here, since the licence is accepted for this job.
-- **macos-clippy:** clippy on macOS, and the core's ProxyCommand and shell command tests, which need no container.
+- **macos-clippy:** clippy on macOS, and the core's ProxyCommand, shell command and updater tests, which need no container.
 - **each-feature:** `make each-feature`.
 - **pilot:** `make pilot-check` against gpui-pilot on software Vulkan, without the session-mode scenarios, which need KDE's KWin and stay in the local gate along with the wheel recordings.
 - **oldest-rust:** `cargo check` on the `rust-version` that `Cargo.toml` promises.

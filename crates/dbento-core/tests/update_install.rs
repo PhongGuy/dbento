@@ -6,8 +6,8 @@
 use crate::update_support::ModeGuard;
 use crate::update_support::{leftovers, offer_as};
 use dbento_core::update::{
-    Format, InstallError, InstallKind, Reason, Relaunch, Staged, download, install, staging_dir,
-    sweep_staged,
+    Format, InstallError, InstallKind, Reason, Relaunch, Staged, check_replaceable, download,
+    install, staging_dir, sweep, unpack,
 };
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -198,6 +198,26 @@ async fn kinds_left_alone_are_refused_and_cleaned_up() {
     }
 }
 
+#[test]
+fn a_relaunch_can_be_told_not_to_start_the_app() {
+    let installer = |args: &[&str]| Relaunch::Installer {
+        program: "/t/setup.exe".into(),
+        args: args.iter().map(OsString::from).collect(),
+    };
+    assert_eq!(
+        installer(&["/P", "/R"]).without_restart(),
+        installer(&["/P"])
+    );
+    let restart = Relaunch::Restart("/a/Dbento.AppImage".into());
+    assert_eq!(restart.without_restart(), Relaunch::Nothing);
+    assert_eq!(Relaunch::Nothing.without_restart(), Relaunch::Nothing);
+}
+
+/// Sweeps the files of an AppImage installed in `dir`.
+fn sweep_files(dir: &Path) {
+    sweep(&InstallKind::AppImage(dir.join("Dbento.AppImage")));
+}
+
 #[cfg(unix)]
 #[test]
 fn stale_staged_files_are_swept_and_nothing_else() {
@@ -208,19 +228,25 @@ fn stale_staged_files_are_swept_and_nothing_else() {
         "dbento-update-98.0.0",
         "dbento-update-98.0.0.AppImage.part",
         "Dbento.AppImage",
+        "dbento-update-notes.txt",
         "notes.txt",
     ] {
-        std::fs::write(dir.path().join(name), b"x").unwrap();
-    }
-    for name in ["dbento-update-98.0.0", "dbento-update-98.0.0.AppImage.part"] {
-        set_mtime(&dir.path().join(name), an_hour(-1));
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        set_mtime(&path, an_hour(-1) - Duration::from_secs(24 * 60 * 60));
     }
     std::os::unix::fs::symlink(&kept, dir.path().join("dbento-update-link")).unwrap();
     std::fs::create_dir(dir.path().join("dbento-update-dir")).unwrap();
-    dbento_core::update::sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert_eq!(
         leftovers(dir.path()),
-        ["Dbento.AppImage", "dbento-update-dir", "notes.txt"]
+        [
+            "Dbento.AppImage",
+            "dbento-update-dir",
+            "dbento-update-link",
+            "dbento-update-notes.txt",
+            "notes.txt"
+        ]
     );
     assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
 }
@@ -266,6 +292,159 @@ async fn a_mac_app_is_installed_from_its_tarball_and_restarted() {
         b"new exe"
     );
     assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
+}
+
+// An installed app in `dir`, and the kind that names it.
+#[cfg(unix)]
+fn mac_app(dir: &Path) -> (PathBuf, InstallKind) {
+    let bundle = dir.join("Dbento.app");
+    std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    std::fs::write(bundle.join("Contents/MacOS/dbento-app"), b"old exe").unwrap();
+    (bundle.clone(), InstallKind::MacApp(bundle))
+}
+
+#[cfg(unix)]
+fn exe(bundle: &Path) -> Vec<u8> {
+    std::fs::read(bundle.join("Contents/MacOS/dbento-app")).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unpacked_app_waits_beside_the_old_one_until_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundle, kind) = mac_app(dir.path());
+    let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+    let st = unpack(&kind, st).await.unwrap();
+    assert_eq!(st.version(), "99.0.0");
+    assert_eq!(exe(&bundle), b"old exe");
+    assert_eq!(exe(st.path()), b"new exe");
+    let names = leftovers(dir.path());
+    assert_eq!(names.len(), 2, "the archive is gone: {names:?}");
+    let work = names.iter().find(|n| *n != "Dbento.app").unwrap();
+    assert!(work.starts_with(".dbento-update-99.0.0-"), "{work}");
+    assert_eq!(mode(&dir.path().join(work)) & 0o777, 0o700);
+    let st = unpack(&kind, st).await.unwrap();
+    assert_eq!(install(&kind, st), Ok(Relaunch::Restart(bundle.clone())));
+    assert_eq!(exe(&bundle), b"new exe");
+    assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_discarded_or_dropped_release_leaves_only_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundle, kind) = mac_app(dir.path());
+    for how in ["packed", "unpacked", "dropped"] {
+        let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+        if how == "packed" {
+            st.discard();
+        } else {
+            let st = unpack(&kind, st).await.unwrap();
+            assert!(st.path().is_dir(), "{how}");
+            if how == "unpacked" {
+                st.discard();
+            }
+        }
+        assert_eq!(leftovers(dir.path()), ["Dbento.app"], "{how}");
+        assert_eq!(exe(&bundle), b"old exe", "{how}");
+    }
+}
+
+// The banner can be closed while the release is being unpacked. The one thread for such work
+// is kept busy, so the unpack cannot end before it is dropped.
+#[cfg(unix)]
+#[test]
+fn an_unpack_that_is_dropped_halfway_cleans_up_after_itself() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(drop_an_unpack_halfway());
+}
+
+#[cfg(unix)]
+async fn drop_an_unpack_halfway() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundle, kind) = mac_app(dir.path());
+    let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let busy = tokio::task::spawn_blocking(move || wait.recv());
+    {
+        let mut unpacking = std::pin::pin!(unpack(&kind, st));
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(unpacking.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(first, "unpacking waits for another thread");
+    }
+    go.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+    for _ in 0..500 {
+        if leftovers(dir.path()) == ["Dbento.app"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(leftovers(dir.path()), ["Dbento.app"], "cleaned up");
+    assert_eq!(exe(&bundle), b"old exe", "the app is not touched");
+}
+
+#[tokio::test]
+async fn only_an_app_bundle_is_unpacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = InstallKind::AppImage(executable(dir.path(), "Dbento.AppImage"));
+    let (_s, st) = staged(dir.path(), "appimage", NEW).await;
+    let path = st.path().to_path_buf();
+    let st = unpack(&kind, st).await.unwrap();
+    assert_eq!(st.path(), path);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), NEW.len() as u64);
+    // The file is still locked, and Windows lets nobody read a locked file.
+    #[cfg(unix)]
+    assert_eq!(std::fs::read(&path).unwrap(), NEW);
+    st.discard();
+    assert_eq!(leftovers(dir.path()), ["Dbento.AppImage"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_that_cannot_be_replaced_is_refused_before_anything_is_unpacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundle, kind) = mac_app(dir.path());
+    assert_eq!(check_replaceable(&kind), Ok(()));
+    let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+    let guard = ModeGuard::set(&bundle, 0o555);
+    if std::fs::write(bundle.join("probe"), b"").is_ok() {
+        return; // running as root, which ignores directory permissions
+    }
+    let refused = InstallError::NotWritable(bundle.clone());
+    assert_eq!(check_replaceable(&kind), Err(refused.clone()));
+    assert_eq!(unpack(&kind, st).await.err(), Some(refused));
+    drop(guard);
+    assert_eq!(leftovers(dir.path()), ["Dbento.app"]);
+    assert_eq!(exe(&bundle), b"old exe");
+
+    let guard = ModeGuard::set(dir.path(), 0o555);
+    let got = check_replaceable(&kind);
+    drop(guard);
+    let parent = dir.path().to_path_buf();
+    assert_eq!(got, Err(InstallError::NotWritable(parent)));
+}
+
+#[test]
+fn a_missing_app_cannot_be_replaced_and_other_kinds_are_not_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("Dbento.app");
+    let got = check_replaceable(&InstallKind::MacApp(gone.clone()));
+    assert!(matches!(got, Err(InstallError::Io { .. })), "{got:?}");
+    for kind in [
+        InstallKind::AppImage(gone.clone()),
+        InstallKind::Standalone(gone),
+        InstallKind::WindowsNsis,
+        InstallKind::NotOwned(Reason::SystemPackage),
+    ] {
+        assert_eq!(check_replaceable(&kind), Ok(()), "{kind:?}");
+    }
 }
 
 /// Set only in the copy that `a_running_cli_replaces_itself` starts.
@@ -346,11 +525,11 @@ fn a_locked_staged_file_survives_the_sweep() {
     }
     let holder = std::fs::File::open(&held).unwrap();
     holder.lock().unwrap();
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(held.exists(), "the sweep removed a file another copy holds");
     assert!(!stale.exists(), "the sweep kept an old unlocked leftover");
     drop(holder);
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         leftovers(dir.path()).is_empty(),
         "{:?}",
@@ -362,12 +541,16 @@ fn a_locked_staged_file_survives_the_sweep() {
 #[test]
 fn a_young_or_future_unlocked_file_survives_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
-    let fresh = dir.path().join("dbento-update-98.0.0-13-5e6f-0.part");
-    let future = dir.path().join("dbento-update-98.0.0-14-7a8b-0.part");
+    let fresh = dir
+        .path()
+        .join("dbento-update-98.0.0-13-5e6f-0.AppImage.part");
+    let future = dir
+        .path()
+        .join("dbento-update-98.0.0-14-7a8b-0.AppImage.part");
     std::fs::write(&fresh, b"x").unwrap();
     std::fs::write(&future, b"x").unwrap();
     set_mtime(&future, an_hour(1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         fresh.exists(),
         "the sweep removed a file inside the grace period"
@@ -377,7 +560,7 @@ fn a_young_or_future_unlocked_file_survives_the_sweep() {
         "the sweep removed a file dated in the future"
     );
     set_mtime(&fresh, an_hour(-1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(!fresh.exists(), "the sweep kept an old unlocked leftover");
 }
 
@@ -387,16 +570,55 @@ async fn a_held_download_survives_the_sweep_until_dropped() {
     let (_s, st) = staged(dir.path(), "appimage", NEW).await;
     let path = st.path().to_path_buf();
     set_mtime(&path, an_hour(-1));
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         path.exists(),
         "the sweep removed a staged release still held"
     );
     drop(st);
-    sweep_staged(dir.path());
+    sweep_files(dir.path());
     assert!(
         leftovers(dir.path()).is_empty(),
         "{:?}",
         leftovers(dir.path())
     );
+}
+
+// `sweep` says whether to come back: yes for a file in use or just made, no otherwise.
+#[test]
+fn a_sweep_says_whether_something_is_left_for_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = InstallKind::AppImage(dir.path().join("Dbento.AppImage"));
+    let file = dir.path().join("dbento-update-98.0.0-11-1a2b-0.AppImage");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(sweep(&kind), "just made");
+    set_mtime(&file, an_hour(1));
+    assert!(!sweep(&kind), "a future date is not waited for");
+    set_mtime(&file, an_hour(-1));
+    let holder = std::fs::File::open(&file).unwrap();
+    holder.lock().unwrap();
+    assert!(sweep(&kind), "in use");
+    assert!(file.exists());
+    holder.unlock().unwrap();
+    assert!(!sweep(&kind));
+    assert!(!file.exists());
+    assert!(!sweep(&InstallKind::NotOwned(Reason::SystemPackage)));
+}
+
+// The unpacked app of a release this process still holds is in use.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_waiting_app_is_not_swept_and_folders_are_only_swept_for_an_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bundle, kind) = mac_app(dir.path());
+    std::fs::write(dir.path().join("Dbento.app/Contents/Info.plist"), b"p").unwrap();
+    let (_s, st) = staged(dir.path(), "app", &bundle_tarball(b"new exe")).await;
+    let st = unpack(&kind, st).await.unwrap();
+    assert!(sweep(&kind));
+    assert_eq!(exe(st.path()), b"new exe");
+    let image = InstallKind::AppImage(dir.path().join("Dbento.AppImage"));
+    assert!(!sweep(&image));
+    assert_eq!(exe(st.path()), b"new exe");
+    st.discard();
+    assert!(!sweep(&kind));
 }
