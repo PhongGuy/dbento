@@ -66,7 +66,7 @@ pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> 
     let ws = server.workspace().await?;
     let found = blocking(move || {
         queries_inside(&ws)?;
-        let queries = ws.saved_queries().map_err(|_| unreadable())?;
+        let queries = ws.saved_queries().map_err(|_| unreadable())?.queries;
         Ok(queries
             .into_iter()
             .map(|q| {

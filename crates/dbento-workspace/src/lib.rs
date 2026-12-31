@@ -21,6 +21,7 @@ mod landing;
 mod libsql_url;
 mod login_field;
 mod mongo_uri;
+mod query_walk;
 mod secret_key;
 mod secret_pin;
 mod spec;
@@ -53,9 +54,9 @@ pub use spec::{ConnectionSpec, ProxySpec, SshSpec};
 pub use temp_records::{KeptTemp, KeptWhy, Swept, TempRecords};
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, Engine, Folder, InitError, MAX_QUERY_FILE_BYTES,
-    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretSource,
-    SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, Workspace, inherited_color,
-    proxy_engine, read_text_file, valid_database_name, write_text_atomic,
+    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQueries, SavedQuery,
+    SecretSource, SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, UnreadFolder, Workspace,
+    inherited_color, proxy_engine, read_text_file, valid_database_name, write_text_atomic,
 };
 #[doc(hidden)]
 pub use workspace::{

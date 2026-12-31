@@ -3194,7 +3194,7 @@ impl Shell {
             return;
         };
         let queries = match ws.saved_queries() {
-            Ok(queries) => queries,
+            Ok(saved) => saved.queries,
             Err(e) => return show_error("Cannot open", e.to_string(), window, cx),
         };
         let init = PaletteInit {
@@ -8058,7 +8058,7 @@ impl Shell {
         self.left_out.extend(left);
         // The folder is listed only when some tab edits a saved query.
         let queries = if plan.iter().any(|t| t.file.is_some()) {
-            ws.saved_queries().unwrap_or_default()
+            ws.saved_queries().unwrap_or_default().queries
         } else {
             Vec::new()
         };

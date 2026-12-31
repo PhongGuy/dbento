@@ -263,6 +263,7 @@ fn a_saved_query_in_a_child_folder_opens_on_the_child(cx: &mut TestAppContext) {
     let q = ws
         .saved_queries()
         .unwrap()
+        .queries
         .into_iter()
         .find(|q| q.path() == Path::new("queries/srv/app/q.sql"))
         .unwrap();

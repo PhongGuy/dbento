@@ -134,7 +134,7 @@ impl Panel {
 #[test]
 fn queries_group_under_the_connection_their_folder_names() {
     let (_dir, ws) = folder(&FILES);
-    let all = ws.saved_queries().unwrap();
+    let all = ws.saved_queries().unwrap().queries;
     let told = |filter: &str| -> Vec<String> {
         lines(&ws, &all, filter)
             .into_iter()

@@ -31,7 +31,10 @@ fn a_written_query_reads_back_and_binds_to_its_folder() {
         fs::read_to_string(dir.path().join("queries/lite/top.sql")).unwrap(),
         "SELECT 1;\n"
     );
-    assert_eq!(ws.saved_queries().unwrap(), std::slice::from_ref(&q));
+    assert_eq!(
+        ws.saved_queries().unwrap().queries,
+        std::slice::from_ref(&q)
+    );
     assert_eq!(ws.read_query(&q).unwrap(), "SELECT 1;\n");
     ws.write_query(Path::new("queries/lite/top.sql"), "SELECT 2")
         .unwrap();
@@ -135,7 +138,7 @@ fn reading_reports_bad_text_and_missing_files() {
     let (dir, ws) = workspace();
     fs::create_dir_all(dir.path().join("queries")).unwrap();
     fs::write(dir.path().join("queries/bad.sql"), b"SELECT '\xff'").unwrap();
-    let bad = ws.saved_queries().unwrap().remove(0);
+    let bad = ws.saved_queries().unwrap().queries.remove(0);
     assert!(matches!(
         ws.read_query(&bad),
         Err(QueryFileError::NotUtf8 { .. })
@@ -158,7 +161,7 @@ fn a_symlinked_queries_folder_works_and_stays_contained() {
     let elsewhere = tempfile::tempdir().unwrap();
     fs::write(shared.path().join("x.sql"), "SELECT 1").unwrap();
     std::os::unix::fs::symlink(shared.path(), dir.path().join("queries")).unwrap();
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert_eq!(listed.len(), 1);
     assert_eq!(ws.read_query(&listed[0]).unwrap(), "SELECT 1");
     let q = ws
@@ -192,7 +195,7 @@ fn a_query_file_linking_out_of_queries_is_not_listed_read_or_written() {
     let link = dir.path().join("queries/leak.sql");
     std::os::unix::fs::symlink(&secret, &link).unwrap();
     assert_eq!(
-        ws.saved_queries().unwrap(),
+        ws.saved_queries().unwrap().queries,
         [],
         "an escaping link is not offered"
     );
@@ -237,7 +240,7 @@ fn a_query_file_linking_inside_queries_is_listed_and_read() {
     fs::create_dir_all(dir.path().join("queries/lite")).unwrap();
     fs::write(dir.path().join("queries/lite/real.sql"), "SELECT 1").unwrap();
     std::os::unix::fs::symlink("lite/real.sql", dir.path().join("queries/alias.sql")).unwrap();
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert_eq!(listed.len(), 2);
     let alias = listed
         .iter()
@@ -315,7 +318,7 @@ fn a_query_that_is_not_a_regular_file_is_refused_without_reading_it() {
     // A link to a device leaves queries/: never listed, and refused on read.
     fs::remove_dir(&file).unwrap();
     std::os::unix::fs::symlink("/dev/zero", &file).unwrap();
-    assert_eq!(ws.saved_queries().unwrap(), []);
+    assert_eq!(ws.saved_queries().unwrap().queries, []);
     assert!(matches!(
         ws.read_query(&q),
         Err(QueryFileError::OutsideQueries { .. })
@@ -329,7 +332,7 @@ fn an_oversized_query_is_refused_without_reading_it_all() {
     let file = fs::File::create(dir.path().join("queries/huge.sql")).unwrap();
     file.set_len(dbento_workspace::MAX_QUERY_FILE_BYTES + 1)
         .unwrap();
-    let q = ws.saved_queries().unwrap().remove(0);
+    let q = ws.saved_queries().unwrap().queries.remove(0);
     assert!(matches!(ws.read_query(&q), Err(QueryFileError::Io { .. })));
 }
 
@@ -362,7 +365,7 @@ fn query_exists_sees_the_target_itself_through_inner_links() {
     assert!(ws.query_exists(Path::new("queries/real/top.sql")).unwrap());
     assert!(!ws.query_exists(Path::new("queries/real/new.sql")).unwrap());
     // The listing does not walk the linked folder, but the target exists all the same.
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert!(
         listed
             .iter()

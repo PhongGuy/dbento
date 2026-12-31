@@ -196,8 +196,8 @@ impl QueriesPanel {
                     return panel.refresh(cx);
                 }
                 match read {
-                    Ok(queries) => {
-                        panel.queries = Some(queries);
+                    Ok(saved) => {
+                        panel.queries = Some(saved.queries);
                         panel.error = None;
                     }
                     Err(e) => panel.error = Some(e.to_string().into()),

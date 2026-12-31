@@ -1008,6 +1008,7 @@ pub fn saved_query(
         .read_with(cx, |sh, _| sh.workspace().cloned().unwrap());
     ws.saved_queries()
         .unwrap()
+        .queries
         .into_iter()
         .find(|q| q.path() == Path::new(rel))
         .unwrap()

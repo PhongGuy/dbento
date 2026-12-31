@@ -24,7 +24,7 @@ fn saved_queries_match_the_sql_extension_in_any_case() {
     fs::write(dir.path().join("queries/b.sql"), "select 2").unwrap();
     fs::write(dir.path().join("queries/c.txt"), "no").unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
-    assert_eq!(ws.saved_queries().unwrap().len(), 2);
+    assert_eq!(ws.saved_queries().unwrap().queries.len(), 2);
 }
 
 #[test]
