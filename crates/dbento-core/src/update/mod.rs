@@ -5,10 +5,18 @@ mod apply;
 mod bundle;
 mod error;
 mod fetch;
+#[cfg(unix)]
+mod folder;
 mod install;
 mod manifest;
 mod notes;
 mod sign;
+mod staged;
+#[cfg(unix)]
+mod swap;
+#[cfg(unix)]
+mod sweep;
+mod work;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -17,7 +25,7 @@ use std::time::Duration;
 
 use url::{Host, Url};
 
-pub use apply::{install, staging_dir, sweep_staged};
+pub use apply::{check_replaceable, install, staging_dir, sweep, unpack};
 pub use error::{CheckError, DownloadError, InstallError, NotesError};
 pub use fetch::{check, download};
 pub use install::{InstallKind, RELEASE_BUILD, Reason, install_kind};
@@ -215,7 +223,8 @@ impl Available {
 }
 
 /// A downloaded artifact whose size and SHA-256 matched the manifest, waiting to be installed.
-/// The file stays exclusively locked until the value is dropped or handed to `install`.
+/// The file stays exclusively locked until the value is dropped or handed to `install`. Once
+/// [`unpack`]ed it is a folder instead, which goes when the value is dropped.
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Staged {
@@ -223,10 +232,12 @@ pub struct Staged {
     version: String,
     // The open handle whose exclusive lock marks the file as in use; dropping it releases it.
     hold: Option<std::fs::File>,
+    // The app and its work folder once unpacked; `path` is then the app in it.
+    unpacked: Option<bundle::Unpacked>,
 }
 
 impl Staged {
-    /// The staged file.
+    /// The staged file, or the unpacked app.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -234,6 +245,16 @@ impl Staged {
     /// The release version it holds.
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// Removes the release instead of installing it, best effort.
+    pub fn discard(self) {
+        // An unpacked release goes with its work folder when `self` is dropped.
+        if self.unpacked.is_none() {
+            // Release the lock first, so no platform refuses to delete a file it still holds.
+            drop(self.hold);
+            let _ = std::fs::remove_file(self.path);
+        }
     }
 }
 
@@ -252,6 +273,23 @@ pub enum Relaunch {
     },
     /// Nothing to start (a replaced CLI binary).
     Nothing,
+}
+
+/// The NSIS installer's argument to start the app once it is done.
+const INSTALLER_RESTARTS: &str = "/R";
+
+impl Relaunch {
+    /// The same hand-over without the updated app starting afterwards.
+    #[must_use]
+    pub fn without_restart(self) -> Relaunch {
+        match self {
+            Relaunch::Restart(_) | Relaunch::Nothing => Relaunch::Nothing,
+            Relaunch::Installer { program, mut args } => {
+                args.retain(|arg| arg != INSTALLER_RESTARTS);
+                Relaunch::Installer { program, args }
+            }
+        }
+    }
 }
 
 /// The release notes page for `version`.

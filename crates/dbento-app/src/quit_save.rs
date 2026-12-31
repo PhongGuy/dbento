@@ -1,5 +1,6 @@
 //! What a quit writes before the process ends, however the quit was asked for: typed SQL as
-//! drafts, the history still queued, and the window's layout and state. Nothing is asked.
+//! drafts, the history still queued, the window's layout and state, the AI limits and the
+//! settings. Nothing is asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -9,7 +10,9 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, App, Global, Subscription, WeakEntity};
 
+use crate::ai_settings;
 use crate::exit;
+use crate::settings_store;
 use crate::shell::Shell;
 
 /// One write a quit still owes, run off the main thread.
@@ -63,6 +66,10 @@ fn save(cx: &mut App) {
                 .unwrap_or_default(),
         });
     }
+    // After what was typed, since they may wait for another process. A lost limit is worse than
+    // a lost look, so the settings come last.
+    jobs.extend(ai_settings::quit_jobs(cx));
+    jobs.extend(settings_store::quit_job(cx));
     if !run_bounded(jobs, KEEP_LIMIT) {
         report("the last changes were not all written before the app quit");
     }

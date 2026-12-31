@@ -143,9 +143,19 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "a saved copy, over a path checked for a database",
     ),
     ("dbento-core/src/team/team_file.rs", 2, STATE),
-    ("dbento-core/src/update/apply.rs", 1, UPDATE),
-    ("dbento-core/src/update/bundle.rs", 1, UPDATE),
+    ("dbento-core/src/update/bundle.rs", 2, UPDATE),
     ("dbento-core/src/update/fetch.rs", 1, UPDATE),
+    ("dbento-core/src/update/staged.rs", 1, UPDATE),
+    (
+        "dbento-core/src/update/sweep.rs",
+        1,
+        "the folder the app is in",
+    ),
+    (
+        "dbento-core/src/update/work.rs",
+        1,
+        "the folder the app is in",
+    ),
     (
         "dbento-core/src/write.rs",
         3,

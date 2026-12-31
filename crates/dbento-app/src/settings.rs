@@ -10,7 +10,7 @@ use gpui_kit::{App, Global, Pixels, SharedString, px};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::crash;
-use crate::persist::load_json;
+use crate::persist::{LOCK_WAIT, load_shared_json};
 use crate::theme::Appearance;
 
 /// The sizes the UI font may take, in pixels.
@@ -303,11 +303,11 @@ pub struct SettingsLoad {
 }
 
 /// Reads `path`. Missing: defaults with `appearance = seed`. Parsed: clamped, seed ignored.
-/// Unparseable: moved to `settings.json.bad`, defaults (seed ignored). Unreadable: defaults,
-/// not writable.
+/// Unparseable: moved to `settings.json.bad`, defaults (seed ignored). Unreadable, or unparseable
+/// while another window writes it: defaults, not writable.
 pub fn load(path: &Path, seed: Appearance) -> SettingsLoad {
     let missing = matches!(path.try_exists(), Ok(false));
-    let loaded = load_json::<Settings>(path);
+    let loaded = load_shared_json::<Settings>(path, LOCK_WAIT);
     let mut settings = loaded.value.clamped();
     if missing {
         settings.appearance = seed;

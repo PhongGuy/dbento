@@ -129,6 +129,9 @@ test_ci_macos_runs_locked_clippy() {
     || fail "macOS clippy line"
   grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'" "$CI" \
     || fail "macOS core tests line"
+  # Only this runner swaps a bundle on APFS.
+  grep -qxF '        run: cargo test --locked -p dbento-core --no-default-features --features update --lib --test integration -- update:: update_install::' \
+    <<<"$(job_runs "$CI" macos-clippy)" || fail "macOS updater tests line"
 }
 
 # Each engine feature builds on its own, so a cfg gap under reduced features fails CI; the
@@ -198,7 +201,7 @@ test_ci_windows_runs_on_every_push_and_pr() {
     || fail "the windows job does not build the CLI and app with the release's features ($features)"
   local m
   for m in update:: update_check:: update_config:: update_download:: update_install:: update_install_kind:: \
-    update_manifest:: update_signature:: parse_stack:: reached::; do
+    update_manifest:: update_signature:: parse_stack:: reached:: ai_policy::; do
     grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --features keychain,update --lib --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the core $m tests"
   done

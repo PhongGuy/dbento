@@ -25,6 +25,9 @@ impl Shell {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.end_for_quit(cx));
         }
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.ai_queue_typed(cx));
+        }
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
         order.sort_by_key(|&ix| self.active != Some(ix));
         let mut jobs: Vec<Job> = Vec::new();
@@ -103,6 +106,15 @@ impl Shell {
             (tab.entity_id(), t.title(), t.sql(cx))
         };
         self.tabs.iter().map(text).collect()
+    }
+
+    /// Whether a close of the window has begun: it asks something, or waits for a commit or the
+    /// sessions. A question about open transactions counts whatever asked it.
+    pub(crate) fn close_under_way(&self) -> bool {
+        self.closing
+            || self.commit_waiting
+            || self.txn_asking
+            || self.asking.as_ref().is_some_and(|q| q.window_close)
     }
 
     /// Begins the wait for the sessions, remembering the text that was written or agreed to be

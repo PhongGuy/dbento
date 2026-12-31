@@ -1,8 +1,8 @@
 # The gate on every pull request, and on master when the build caches must be renewed: a pull
 # request can restore only what a master run saved. The Linux job runs what `make check`
 # runs locally, with a locked Cargo.lock, and also cross-checks Windows and checks icons,
-# notices and the release scripts. macOS runs clippy and the core's ProxyCommand and shell
-# command tests, which need no container. A third job checks each engine feature of the core
+# notices and the release scripts. macOS runs clippy and the core's ProxyCommand, shell
+# command and updater tests, which need no container. A third job checks each engine feature of the core
 # and its shells on its own, and a fourth drives the app through the headless gpui-pilot
 # scenarios. A fifth builds on Windows and runs the updater tests there, the only place its
 # Windows code runs. A sixth builds the Windows installer around stub binaries and runs its
@@ -102,6 +102,11 @@ jobs:
       # Thread stacks and the C parser's depth differ per platform, and so do file identities, so those tests run here too.
       - name: ProxyCommand, shell command, parse stack and file identity tests
         run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'
+      # The app bundle is swapped in one step, which only a real APFS disk can show for macOS.
+      - name: Updater tests
+        run: >-
+          cargo test --locked -p dbento-core --no-default-features --features update
+          --lib --test integration -- update:: update_install::
 
   each-feature:
     runs-on: ubuntu-26.04
@@ -256,7 +261,7 @@ jobs:
           cargo test --locked -p dbento-core --no-default-features --features keychain,update
           --lib --test integration --
           update:: update_check:: update_config:: update_download::
-          update_install:: update_install_kind:: update_manifest:: update_signature:: ssh_openssh_real:: ssh::agent_target:: outside:: job:: parse_stack:: reached::
+          update_install:: update_install_kind:: update_manifest:: update_signature:: ssh_openssh_real:: ssh::agent_target:: outside:: job:: parse_stack:: reached:: ai_policy::
       # The CLI and app test builds take the test kit's DuckDB, so libduckdb compiles here under cl.exe.
       - name: CLI update tests
         run: >-

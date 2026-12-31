@@ -217,6 +217,10 @@ impl Launcher for DraftsAtLaunch {
         self.note();
         Ok(())
     }
+    fn start_again(&self) -> std::io::Result<()> {
+        self.note();
+        Ok(())
+    }
 }
 
 #[gpui_kit::test]
@@ -246,6 +250,16 @@ fn the_drafts_are_on_disk_before_an_armed_release_starts(cx: &mut TestAppContext
     };
     set(cx, &o, "SELECT 45");
     r.updates.update(cx, |u, cx| u.arm(cx));
+    // Only a quit whose window was closed starts the release.
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_unasked(w, cx))
+    })
+    .unwrap();
+    drop(shell);
+    wait_real(cx, "the window to close", |cx| {
+        cx.update(|cx| cx.windows().is_empty())
+    });
     cx.quit();
     assert_eq!(*launcher.seen.borrow(), [["SELECT 45".to_owned()]]);
 }
