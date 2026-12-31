@@ -3,6 +3,7 @@
 use crate::support::{self, TREE, present, started};
 use dbento_app::app::AppPaths;
 use dbento_app::explorer::folder_id;
+use dbento_app::rail::card::HOVER_DELAY;
 use dbento_core::FolderPath;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -39,19 +40,36 @@ fn two_corrupt_startup_files_share_one_readable_toast(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn opening_a_dialog_hides_the_showing_tooltip(cx: &mut TestAppContext) {
-    let s = started(cx, TREE);
-    cx.update_window(s.win, |_, w, cx| w.hover("rail-settings", cx))
-        .unwrap();
+    let o = support::opened(cx, "", "", 0);
+    support::hover(cx, o.win, "query-save");
     cx.executor().advance_clock(Duration::from_secs(2));
     assert!(
-        present(cx, s.win, "tooltip"),
-        "the hovered rail shows its tooltip"
+        present(cx, o.win, "tooltip"),
+        "the hovered button shows its tooltip"
+    );
+    cx.update_window(o.win, |_, w, cx| {
+        w.open_dialog(cx, |d, _, _| d.title("Modal"))
+    })
+    .unwrap();
+    assert!(!present(cx, o.win, "tooltip"), "the dialog hides it");
+}
+
+#[gpui_kit::test]
+fn opening_a_dialog_hides_the_showing_card(cx: &mut TestAppContext) {
+    let s = started(cx, TREE);
+    support::hover(cx, s.win, "rail-settings");
+    cx.executor().advance_clock(HOVER_DELAY);
+    assert!(
+        present(cx, s.win, "rail-card"),
+        "the hovered side bar shows its card"
     );
     cx.update_window(s.win, |_, w, cx| {
         w.open_dialog(cx, |d, _, _| d.title("Modal"))
     })
     .unwrap();
-    assert!(!present(cx, s.win, "tooltip"), "the dialog hides it");
+    assert!(!present(cx, s.win, "rail-card"), "the dialog hides it");
+    cx.executor().advance_clock(HOVER_DELAY * 10);
+    assert!(!present(cx, s.win, "rail-card"), "and keeps it away");
 }
 
 #[gpui_kit::test]

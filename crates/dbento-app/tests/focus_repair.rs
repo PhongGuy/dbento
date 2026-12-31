@@ -576,3 +576,15 @@ fn a_question_answered_over_a_dialog_leaves_the_keys_to_that_dialog(cx: &mut Tes
     cx.simulate_input(o.win, "x");
     assert_eq!(sql(cx, &o), before, "nothing typed behind the dialog");
 }
+
+#[gpui_kit::test]
+fn closing_the_workspace_with_the_focus_in_the_side_bar_keeps_the_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let rail = o.shell.read_with(cx, |s, _| s.rail().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        rail.focus_handle(cx).focus(w, cx);
+        o.shell.update(cx, |s, cx| s.close_workspace(w, cx));
+    })
+    .unwrap();
+    folder_prompt_answers(cx, o.win, None);
+}

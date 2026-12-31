@@ -273,6 +273,10 @@ pub enum PaletteCommand {
     TeamSignOut,
     /// Shows or hides history.
     ToggleHistory,
+    /// Shows the saved queries panel with the caret in its filter, or hides it.
+    ToggleSavedQueries,
+    /// Shows or hides the approvals panel.
+    ToggleApprovals,
     /// Shows or hides the row inspector.
     ToggleRowInspector,
     /// Shows or hides the value panel.
@@ -293,7 +297,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 31] = [
+    pub const ALL: [PaletteCommand; 33] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -317,6 +321,8 @@ impl PaletteCommand {
         Self::JoinTeamWorkspace,
         Self::TeamSignOut,
         Self::ToggleHistory,
+        Self::ToggleSavedQueries,
+        Self::ToggleApprovals,
         Self::ToggleRowInspector,
         Self::ToggleValuePanel,
         Self::CycleAppearance,
@@ -358,6 +364,8 @@ impl PaletteCommand {
             Self::JoinTeamWorkspace => "Join team workspace\u{2026}",
             Self::TeamSignOut => "Sign out of team server",
             Self::ToggleHistory => "Toggle history",
+            Self::ToggleSavedQueries => "Toggle saved queries",
+            Self::ToggleApprovals => "Toggle approvals",
             Self::ToggleRowInspector => "Toggle row inspector",
             Self::ToggleValuePanel => crate::keymap::VALUE_PANEL_LABEL,
             Self::CycleAppearance => "Toggle appearance",
@@ -370,8 +378,8 @@ impl PaletteCommand {
     }
 
     /// The keymap action it stands for; None for `KeyboardShortcuts`, the three that
-    /// close results, `NewIndex`, `DiscardLeftTabs`, the team commands and the two shell
-    /// command ones.
+    /// close results, `NewIndex`, `DiscardLeftTabs`, `ToggleApprovals`, the team commands and
+    /// the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -390,6 +398,7 @@ impl PaletteCommand {
             Self::OpenWorkspace => Box::new(keymap::OpenWorkspace),
             Self::CloseWorkspace => Box::new(keymap::CloseWorkspace),
             Self::ToggleHistory => Box::new(keymap::ToggleHistory),
+            Self::ToggleSavedQueries => Box::new(keymap::ToggleSavedQueries),
             Self::ToggleRowInspector => Box::new(keymap::ToggleRowInspector),
             Self::ToggleValuePanel => Box::new(keymap::ToggleValuePanel),
             Self::CycleAppearance => Box::new(CycleAppearance),
@@ -401,6 +410,7 @@ impl PaletteCommand {
             | Self::CloseOtherResults
             | Self::NewIndex
             | Self::DiscardLeftTabs
+            | Self::ToggleApprovals
             | Self::JoinTeamWorkspace
             | Self::TeamSignOut
             | Self::InstallShellCommand

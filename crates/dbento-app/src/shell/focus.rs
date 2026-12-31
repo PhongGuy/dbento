@@ -19,6 +19,11 @@ pub(super) struct FocusRepair {
     started: bool,
     // Runs while nothing has the focus.
     wait: Option<Task<()>>,
+    // The last focus drawn was inside the saved queries panel.
+    in_queries: bool,
+    // The last one drawn outside it, which gets the focus back when the panel goes. Weak, so a
+    // view that is dropped still loses its focus.
+    outside: Option<WeakFocusHandle>,
 }
 
 impl Shell {
@@ -27,6 +32,8 @@ impl Shell {
     pub(super) fn land_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_repair.landing = true;
         self.focus_repair.covered = self.focus_repair.started && window.has_active_dialog(cx);
+        self.focus_repair.in_queries = false;
+        self.focus_repair.outside = None;
         if !self.focus_repair.covered {
             window.focus(&self.focus, cx);
         }
@@ -73,6 +80,11 @@ impl Shell {
                 self.focus_repair.covered = false;
                 self.focus_repair.landing = false;
                 self.focus_repair.wait = None;
+                let panel = self.queries_panel.as_ref().map(|p| p.focus_handle(cx));
+                self.focus_repair.in_queries = panel.is_some_and(|p| p.contains(&focus, window));
+                if !self.focus_repair.in_queries {
+                    self.focus_repair.outside = Some(focus.downgrade());
+                }
             }
             Some(_) => self.send_focus_home(window, cx),
             None if self.focus_repair.wait.is_none() => {
@@ -90,12 +102,28 @@ impl Shell {
         }
     }
 
-    // After a workspace change to the shown tab's editor, as at a start. Any other loss goes to
-    // the shell, so keys meant for the view that went away never type into the SQL.
+    // Out of the saved queries panel, back to what had the focus before it, else to the shown
+    // tab's editor, which also has it after a workspace change. Any other loss goes to the
+    // shell, so keys meant for the view that went away never type into the SQL.
     fn send_focus_home(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = (self.tab().filter(|_| self.focus_repair.landing))
+        let repair = &self.focus_repair;
+        // Something inside the panel went, not the panel: the focus stays in it.
+        if repair.in_queries
+            && let Some(panel) = self.queries_panel.as_ref().map(|p| p.read(cx))
+            && panel.focus_handle(cx).is_rendered(window)
+        {
+            let filter = panel.filter_state().focus_handle(cx);
+            return window.focus(&filter, cx);
+        }
+        let before = (repair.outside.as_ref().filter(|_| repair.in_queries))
+            .and_then(WeakFocusHandle::upgrade)
+            .filter(|before| before.is_rendered(window));
+        let editor = (self.tab().filter(|_| repair.landing || repair.in_queries))
             .map(|tab| tab.read(cx).editor().focus_handle(cx))
             .filter(|editor| editor.is_rendered(window));
-        window.focus(editor.as_ref().unwrap_or(&self.focus), cx);
+        window.focus(
+            before.as_ref().or(editor.as_ref()).unwrap_or(&self.focus),
+            cx,
+        );
     }
 }
