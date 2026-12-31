@@ -32,7 +32,7 @@ pub use apply::{check_replaceable, install, staging_dir, sweep, unpack};
 pub use error::{CheckError, DownloadError, InstallError, NotesError};
 pub use fetch::{check, download};
 pub use install::{InstallKind, RELEASE_BUILD, Reason, install_kind};
-pub use manifest::evaluate;
+pub use manifest::{evaluate, is_newer};
 pub use notes::{
     Between, Group, Issue, Item, NotesKind, ReleaseEntry, ReleaseNotes, plain_text, release_notes,
 };
