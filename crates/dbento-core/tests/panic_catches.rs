@@ -138,7 +138,11 @@ fn the_app_gives_the_ui_kit_no_markdown_to_parse() {
 
 #[test]
 fn stopping_proxies_has_no_caller_in_the_app() {
-    let callers: Vec<String> = product_code(&CRATES)
+    let code = product_code(&CRATES);
+    // Under another name it would have no caller here either.
+    let made = |(_, text): &(String, String)| text.contains("fn stopping_proxies<");
+    assert!(code.iter().any(made), "stopping_proxies is gone");
+    let callers: Vec<String> = code
         .into_iter()
         .filter(|(_, text)| text.contains("stopping_proxies("))
         .map(|(path, _)| path)

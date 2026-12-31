@@ -9,6 +9,8 @@ use dbento_core::crash::{Report, read};
 
 const CHILD: &str = "DBENTO_TEST_CRASH_CHILD";
 const DIR: &str = "DBENTO_TEST_CRASH_DIR";
+/// What [`child`] leaves in the folder, as libtest also succeeds when no test has the name.
+const RAN: &str = "child-ran";
 
 /// The folders of one child, removed on drop.
 pub struct Folders(tempfile::TempDir);
@@ -44,6 +46,7 @@ impl Folders {
     }
     /// Starts child test `file::name` with nothing of the user's in reach.
     pub fn spawn(&self, file: &str, name: &str) -> Running {
+        let _ = std::fs::remove_file(self.path().join(RAN));
         let exe = std::env::current_exe().unwrap();
         let mut command = Command::new(exe);
         let home = self.path().join("canary-home");
@@ -76,7 +79,7 @@ impl Folders {
             .unwrap();
         Running(child)
     }
-    /// Runs it to its end, which must come within 30 s.
+    /// Runs it to its end, which must come within 30 s. Fails when no child test ran.
     pub fn run(&self, file: &str, name: &str) -> Ended {
         self.spawn(file, name).end(self.path())
     }
@@ -93,7 +96,8 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// Waits for its end without reading its stderr, as a stuck terminal would.
+    /// Waits for its end without reading its stderr, as a stuck terminal would. Fails when no
+    /// child test ran in `dir`.
     pub fn end(mut self, dir: &Path) -> Ended {
         let status = {
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -113,6 +117,7 @@ impl Running {
         if let Some(mut err) = self.0.stderr.take() {
             let _ = err.read_to_string(&mut out);
         }
+        assert!(dir.join(RAN).exists(), "no such child test: {out}");
         Ended {
             status,
             out,
@@ -148,6 +153,7 @@ pub fn child(name: &str) -> Option<(PathBuf, AppPaths)> {
     #[cfg(unix)]
     leave_no_core();
     let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+    std::fs::write(dir.join(RAN), "").unwrap();
     let paths = paths(&dir);
     Some((dir, paths))
 }
