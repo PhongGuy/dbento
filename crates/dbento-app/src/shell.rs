@@ -5530,14 +5530,18 @@ impl Shell {
                         continue;
                     }
                     if asks {
-                        let Ok(reply) =
-                            this.update_in(cx, |_, w, cx| ask(move_ask(&rename, slots), w, cx))
+                        let Ok(Some(reply)) = this.update_in(cx, |s, w, cx| {
+                            s.ask_move(generation, &rename, slots, w, cx)
+                        }) else {
+                            return;
+                        };
+                        let answer = reply.recv().await.ok();
+                        let Ok(Some(moves)) =
+                            this.update(cx, |s, _| s.move_answered(generation, &rename, answer))
                         else {
                             return;
                         };
-                        if reply.recv().await != Ok(1) {
-                            let rename = rename.clone();
-                            let _ = this.update(cx, |s, _| s.decline_move(rename));
+                        if !moves {
                             continue;
                         }
                     }

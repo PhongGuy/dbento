@@ -9,11 +9,13 @@ use dbento_app::rename_secret::{
     left_behind_text, move_ask, probe, probe_all, rename_keys, stays_line, still_renamed,
     waits_ask, withheld_keys,
 };
+use dbento_app::shell::Shell;
 use dbento_core::{
     Edit, MemoryStore, RenameMatch, Secret, SecretError, SecretKey, SecretRename, SecretStore,
     SshHome, Workspace, closed_renames, secret_renames,
 };
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, Window};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -2491,7 +2493,12 @@ fn a_second_rename_while_the_question_is_open_moves_to_the_last_name(cx: &mut Te
             .is_some_and(|d| d.starts_with("a was renamed to c in"))
     });
     let detail = waiting(cx, a.win);
-    assert!(!detail.contains("does not look under"), "{detail}");
+    assert!(
+        detail.contains(
+            " opens. A password saved under b since then stays there: enter it again for c.\n"
+        ) && !detail.contains("does not look under"),
+        "{detail}"
+    );
     a.remembers(cx, "a");
     store.set_get(None);
     click_id(cx, a.win, "rename-waits-retry");
@@ -2704,6 +2711,11 @@ the keychain is unavailable: no keychain"
 "),
         "{late}"
     );
+    let on = detail(&[("a", "c"), ("d", "f")], &[("b", "c"), ("e", "f")]);
+    assert!(
+        on.contains(" opens. A password saved under b (now c) and e (now f) since then stays there: enter it again for the new name.\n"),
+        "{on}"
+    );
     let names: Vec<String> = (0..12).map(|i| format!("c{i:02}")).collect();
     let many: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "z")).collect();
     let many = detail(&many, &[]);
@@ -2812,4 +2824,147 @@ fn a_rename_taken_back_while_asked_ends_the_check(cx: &mut TestAppContext) {
     assert_eq!(store.reads(), read, "it does not go on checking");
     assert!(!present(cx, a.win, "confirm-dialog"), "nothing is left");
     assert!(a.holds(&a.password("a")), "a kept its password");
+}
+
+#[gpui_kit::test]
+fn a_question_goes_with_its_workspace_and_comes_back_with_it(cx: &mut TestAppContext) {
+    let a = app(cx, &pg("a", "x", "x", ""), memory(), no_env());
+    a.save(&a.password("a"));
+    a.outside(cx, &pg("a2", "x", "y", ""));
+    asked(cx, &a, "a");
+    let _other = a.away(cx);
+    assert!(
+        !present(cx, a.win, "confirm-dialog"),
+        "the other workspace shows no question of this one"
+    );
+    a.open(cx, &a.dir);
+    asked(cx, &a, "a");
+    click_id(cx, a.win, "rename-secret-move");
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("a2")));
+    a.settled_on(cx, "a2");
+    assert!(!present(cx, a.win, "confirm-dialog"), "asked once");
+}
+
+/// Answers `id` for one folder in the moment the window goes to a second one, whose connections
+/// are the same and whose own rename waits. The answer must change neither of them.
+fn answered_while_leaving(cx: &mut TestAppContext, id: &'static str) {
+    let (store, shared) = shared(Broken::default());
+    let a = app(cx, &pg("a", "x", "x", ""), shared, no_env());
+    a.save(&a.password("a"));
+    let two = support::fixture("", "");
+    let dir = two.ws.dir().to_path_buf();
+    let write = |body: &str| {
+        std::fs::write(dir.join("dbento.toml"), format!("{LITE}{body}")).unwrap();
+    };
+    write(&pg("a", "x", "x", ""));
+    let theirs = SecretKey::password(&dir, "a", &support::pin_of(&dir, "a"));
+    a.save(&theirs);
+    a.open(cx, &dir);
+    a.open(cx, &a.dir);
+    let waits = id.starts_with("rename-waits");
+    if waits {
+        store.set_get(Some(unavailable()));
+    }
+    a.outside(cx, &pg("a2", "x", "y", ""));
+    wait_real(cx, "the question", |cx| present(cx, a.win, id));
+    write(&pg("a2", "x", "y", ""));
+    store.set_get(Some(unavailable()));
+    let (shell, to) = (a.shell.clone(), dir.clone());
+    cx.update_window(a.win, |_, w, cx| {
+        w.click(id, cx);
+        shell.update(cx, |s, cx| s.open_workspace(to, w, cx));
+    })
+    .unwrap();
+    waiting(cx, a.win);
+    store.set_get(None);
+    click_id(cx, a.win, "rename-waits-retry");
+    asked(cx, &a, "a");
+    assert!(
+        a.holds(&theirs) && a.holds(&a.password("a")),
+        "{id}: nothing moved in either"
+    );
+    click_id(cx, a.win, "rename-secret-move");
+    wait_real(cx, "the second folder's move", |_| !a.holds(&theirs));
+    a.open(cx, &a.dir);
+    asked(cx, &a, "a");
+}
+
+#[gpui_kit::test]
+fn keep_is_no_answer_for_another_workspace(cx: &mut TestAppContext) {
+    answered_while_leaving(cx, "rename-secret-keep");
+}
+
+#[gpui_kit::test]
+fn move_is_no_answer_for_another_workspace(cx: &mut TestAppContext) {
+    answered_while_leaving(cx, "rename-secret-move");
+}
+
+#[gpui_kit::test]
+fn not_now_is_no_answer_for_another_workspace(cx: &mut TestAppContext) {
+    answered_while_leaving(cx, "rename-waits-later");
+}
+
+#[gpui_kit::test]
+fn try_again_is_no_answer_for_another_workspace(cx: &mut TestAppContext) {
+    answered_while_leaving(cx, "rename-waits-retry");
+}
+
+#[gpui_kit::test]
+fn leave_it_there_is_no_answer_for_another_workspace(cx: &mut TestAppContext) {
+    answered_while_leaving(cx, "rename-waits-leave");
+}
+
+/// Runs `first`, then closes the window in the same moment, with text typed late that can't be
+/// written, and answers Keep open.
+fn kept_open(
+    cx: &mut TestAppContext,
+    a: &App,
+    first: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>),
+) {
+    let drafts = AppPaths::in_dir(a._files.path()).drafts;
+    let shell = a.shell.clone();
+    cx.update_window(a.win, |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            first(s, w, cx);
+            assert!(!s.request_close(w, cx), "the open tab holds the window");
+            let tab = s.tab().unwrap().clone();
+            tab.update(cx, |t, cx| t.set_sql("SELECT 'late'", w, cx));
+        });
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&drafts);
+    std::fs::write(&drafts, "").unwrap();
+    wait_real(cx, "Keep open", |cx| present(cx, a.win, "discard-keep"));
+    click_id(cx, a.win, "discard-keep");
+}
+
+#[gpui_kit::test]
+fn a_check_that_ends_while_the_window_closes_runs_again_after_keep_open(cx: &mut TestAppContext) {
+    let (store, shared) = shared(Broken::default());
+    let a = app(cx, &pg("a", "x", "x", ""), shared, no_env());
+    a.save(&a.password("a"));
+    support::open_connection_row(cx, a.win, "lite");
+    store.set_get(Some(unavailable()));
+    a.write(&pg("b", "x", "x", ""));
+    kept_open(cx, &a, |s, w, cx| s.workspace_files_changed(w, cx));
+    waiting(cx, a.win);
+    store.set_get(None);
+    click_id(cx, a.win, "rename-waits-retry");
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("b")));
+}
+
+#[gpui_kit::test]
+fn try_again_while_the_window_closes_is_done_after_keep_open(cx: &mut TestAppContext) {
+    let (store, shared) = shared(Broken::default());
+    let a = app(cx, &pg("a", "x", "x", ""), shared, no_env());
+    a.save(&a.password("a"));
+    support::open_connection_row(cx, a.win, "lite");
+    store.set_get(Some(unavailable()));
+    a.outside(cx, &pg("b", "x", "x", ""));
+    waiting(cx, a.win);
+    store.set_get(None);
+    cx.update_window(a.win, |_, w, cx| w.click("rename-waits-retry", cx))
+        .unwrap();
+    kept_open(cx, &a, |_, _, _| ());
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("b")));
 }

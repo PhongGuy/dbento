@@ -831,7 +831,8 @@ pub fn move_ask(r: &SecretRename, held: Held) -> Ask {
 }
 
 /// The question for `renames` that wait for a keychain which failed with `why`: Not now (0, default
-/// and cancel), Try again (1) or Leave it there (2). `late` are renames Try again can't look for.
+/// and cancel), Try again (1) or Leave it there (2). `late` are renames Try again can't look for,
+/// those that go on from a waiting one to its new name among them.
 pub fn waits_ask(renames: &[SecretRename], late: &[SecretRename], why: &SecretError) -> Ask {
     // An old name with several candidates is one of the look-alikes, which could be any of them.
     let mut told: Vec<(&str, &str)> = Vec::new();
@@ -858,12 +859,28 @@ pub fn waits_ask(renames: &[SecretRename], late: &[SecretRename], why: &SecretEr
          workspace opens.",
         some_names(&changes)
     );
+    let (chained, late): (Vec<_>, Vec<_>) =
+        (late.iter()).partition(|r| renames.iter().any(|w| w.to == r.to));
+    let now = |list: &[&SecretRename]| {
+        let named = list.iter().map(|r| format!("{} (now {})", r.from, r.to));
+        some_names(&named.collect::<Vec<_>>())
+    };
+    match chained.as_slice() {
+        [] => {}
+        [r] => detail.push_str(&format!(
+            " A password saved under {} since then stays there: enter it again for {}.",
+            r.from, r.to
+        )),
+        several => detail.push_str(&format!(
+            " A password saved under {} since then stays there: enter it again for the new name.",
+            now(several)
+        )),
+    }
     if !late.is_empty() {
-        let late = late.iter().map(|r| format!("{} (now {})", r.from, r.to));
         detail.push_str(&format!(
             " Try again does not look under {}: enter anything saved there again in Edit \
              connection.",
-            some_names(&late.collect::<Vec<_>>())
+            now(&late)
         ));
     }
     detail.push_str(&format!("\n{why}"));

@@ -6,7 +6,7 @@ use dbento_core::SecretRename;
 use super::*;
 use crate::confirm::ask_closable;
 use crate::open_work::DialogSlot;
-use crate::rename_secret::{Waits, waits_ask};
+use crate::rename_secret::{Held, Waits, waits_ask};
 
 /// The connection list renames are still told from; the session keeps it in place of the
 /// installed one.
@@ -23,7 +23,7 @@ pub(super) struct Unsettled {
     // Why a check could not reach the keychain. While set, only the user starts another one, so
     // an unlock prompt they declined does not come back by itself.
     waits: Option<SecretError>,
-    // The question about it.
+    // The question about it, or the running check's about a move.
     question: Option<DialogSlot>,
 }
 
@@ -77,11 +77,58 @@ impl Shell {
         Some(kept.declined.clone())
     }
 
-    /// Remembers that the secrets of `rename` stay, for as long as its list is kept.
-    pub(super) fn decline_move(&mut self, rename: SecretRename) {
-        if let Some(kept) = &mut self.unsettled {
-            kept.declined.push(rename);
+    /// Asks the question of the check that began in `generation` about moving `slots`; None once
+    /// another workspace is open, which must not hear of it.
+    pub(super) fn ask_move(
+        &mut self,
+        generation: u64,
+        rename: &SecretRename,
+        slots: Held,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<async_channel::Receiver<usize>> {
+        if generation != self.watch_generation {
+            return None;
         }
+        let asked = ask_closable(move_ask(rename, slots), window, cx);
+        if let Some(kept) = &mut self.unsettled {
+            kept.question = Some(asked.dialog);
+        }
+        Some(asked.answer)
+    }
+
+    /// Whether `rename` is to be moved, by the `answer` to [`ask_move`](Self::ask_move). A no is
+    /// remembered for as long as the list is kept. None when it answers for a workspace that is
+    /// gone: the list in its session asks again.
+    pub(super) fn move_answered(
+        &mut self,
+        generation: u64,
+        rename: &SecretRename,
+        answer: Option<usize>,
+    ) -> Option<bool> {
+        if generation != self.watch_generation {
+            return None;
+        }
+        let moves = answer == Some(1);
+        if let Some(kept) = &mut self.unsettled {
+            kept.question = None;
+            if !moves {
+                kept.declined.push(rename.clone());
+            }
+        }
+        Some(moves)
+    }
+
+    /// Starts the check that a closing window put off, now that it stays open.
+    pub(super) fn check_put_off(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kept) = &mut self.unsettled else {
+            return;
+        };
+        if kept.running || kept.waits.is_some() || kept.later.is_empty() {
+            return;
+        }
+        let old = kept.later.remove(0);
+        self.carry_renamed_secrets(old, window, cx);
     }
 
     /// Settles the check from `old` that began in `generation`. What waits is asked about; what
@@ -105,8 +152,10 @@ impl Shell {
             return;
         };
         kept.running = false;
-        // The next start checks from the kept list, so a closing window begins nothing.
+        // The next start checks from the kept list, so a closing window begins nothing; one that
+        // stays open after all does it over.
         if self.closing {
+            kept.later.insert(0, old);
             return;
         }
         let mut later = std::mem::take(&mut kept.later);
@@ -157,7 +206,7 @@ impl Shell {
         }
     }
 
-    /// Closes the question about waiting passwords, whose workspace is going away.
+    /// Closes the question that is up, whose workspace is going away.
     pub(super) fn close_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let question = self.unsettled.as_mut().and_then(|u| u.question.take());
         if let Some(question) = question {
@@ -207,9 +256,7 @@ impl Shell {
                 };
                 waiting.retain(|r| !kept.declined.contains(r));
                 if !waiting.is_empty() {
-                    // One that goes on from a waiting rename is told with that one.
-                    let known =
-                        |r: &SecretRename| waiting.iter().any(|k| k.from == r.from || k.to == r.to);
+                    let known = |r: &SecretRename| waiting.iter().any(|k| k.from == r.from);
                     let late: Vec<_> = fresh.into_iter().filter(|r| !known(r)).collect();
                     return s.ask_waiting(&waiting, &late, w, cx);
                 }
@@ -268,10 +315,11 @@ impl Shell {
         };
         kept.question = None;
         match answer {
-            1 if !self.closing => {
+            1 => {
                 kept.waits = None;
-                if let Some(list) = kept.list.clone() {
-                    self.carry_renamed_secrets(OldList::Stored(list), window, cx);
+                kept.later.extend(kept.list.clone().map(OldList::Stored));
+                if !self.closing {
+                    self.check_put_off(window, cx);
                 }
             }
             2 => self.forget_list(cx),
