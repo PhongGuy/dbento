@@ -106,7 +106,7 @@ impl std::fmt::Display for AiEditError {
         match self {
             Self::Edit(EditPolicyError::Changed) => f.write_str(
                 "Another Dbento window changed the AI settings, so this was not saved. \
-                 The page now shows the current values.",
+                 The AI settings page shows the current values.",
             ),
             Self::Edit(e) => write!(
                 f,

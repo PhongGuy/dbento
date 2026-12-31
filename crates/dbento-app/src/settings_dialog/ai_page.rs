@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use super::SettingsView;
 use crate::ai_settings::{self, AiEditError, AiPageContext, EditQueue, QueuedEdit, Stamped};
+use crate::quit_save::report;
 use crate::settings_index::SettingEntry;
 use crate::theme;
 use crate::ui::{self, Icons, Notice, NoticeKind};
@@ -321,8 +322,8 @@ impl SettingsView {
 
     /// Makes `edit` to the workspace's entry in the file on disk, on the background executor and
     /// after this page's earlier edits. A failure shows inline and as a toast, the toast also
-    /// when the dialog has closed meanwhile, then re-reads what the file holds. A ceiling's
-    /// field takes the saved value even while it has focus.
+    /// when the dialog has closed meanwhile and on stderr once the window has, then re-reads what
+    /// the file holds. A ceiling's field takes the saved value even while it has focus.
     pub(super) fn ai_edit(
         &mut self,
         edit: PolicyEdit,
@@ -348,9 +349,13 @@ impl SettingsView {
             };
             let failed = got.result.as_ref().err().map(ToString::to_string);
             let shown = this.update_in(cx, |v, window, cx| v.ai_edited(ran, got, window, cx));
-            // With the dialog closed there is no page to show it, but the window is still there.
-            if let (Err(_), Some(text)) = (shown, failed) {
-                let _ = cx.update(|window, cx| warn(text, window, cx));
+            // With the dialog closed the window can still show it, and stderr once that is gone.
+            if let (Err(_), Some(text)) = (shown, failed)
+                && cx
+                    .update(|window, cx| warn(text.clone(), window, cx))
+                    .is_err()
+            {
+                report(&text);
             }
         })
         .detach();
@@ -490,10 +495,9 @@ impl SettingsView {
         }
     }
 
-    // Each ceiling field shows the saved value, except a focused one, which may be typed in, and
-    // one with newer typing, as far as its `Refill` says. One with an edit still on its way waits for that
-    // result. An unreadable file has no saved values, so every field empties. `set_value` emits
-    // no change, so this cannot loop.
+    // Each ceiling field shows the saved value as far as its `Refill` lets it, or none from an
+    // unreadable file. One with an edit on its way waits for that result. `set_value` emits no
+    // change, so this cannot loop.
     fn ai_show_ceilings(&mut self, window: &mut Window, cx: &mut App) {
         let entry = match &self.ai.state {
             PolicyState::Ready(entry) => Some(entry),

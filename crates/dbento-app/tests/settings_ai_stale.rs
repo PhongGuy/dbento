@@ -71,7 +71,11 @@ fn a_ceiling_typed_over_a_stale_one_is_refused_once(cx: &mut TestAppContext) {
     commit(cx, &s, &view, Limit::MaxRows, "2000");
     assert_eq!(text(&s), before);
     assert!(error(cx, &s).starts_with(CHANGED));
-    assert!(label_of(cx, s.win, "notice").is_some_and(|l| l.starts_with(CHANGED)));
+    assert_eq!(
+        error(cx, &s),
+        format!("{CHANGED}, so this was not saved. The AI settings page shows the current values.")
+    );
+    assert_eq!(label_of(cx, s.win, "notice"), Some(error(cx, &s)));
     assert_eq!(
         field(cx, &view, Limit::MaxRows),
         "1000",
