@@ -90,3 +90,41 @@ fn a_recorded_file_is_as_open_as_one_that_is_not() {
         assert_eq!(with(Some(&place.records)), with(None), "private: {private}");
     }
 }
+
+#[test]
+fn a_panic_takes_the_file_and_its_record_along() {
+    let place = place();
+    let begun = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _landing = place.begin(Over::Nothing).unwrap();
+        assert_eq!((place.count("user"), place.count("state")), (1, 1));
+        // Unlike panic!, this prints nothing.
+        std::panic::resume_unwind(Box::new(()));
+    }));
+    assert!(begun.is_err(), "no panic");
+    assert_eq!((place.count("user"), place.count("state")), (0, 0));
+}
+
+// The empty folder is the mount point that is left when a disk is unplugged.
+#[cfg(unix)]
+#[test]
+fn a_disk_pulled_halfway_is_swept_once_it_is_back() {
+    for land in [false, true] {
+        let place = place();
+        let (user, away) = (place.dir.path().join("user"), place.dir.path().join("away"));
+        let landing = place.begin(Over::Nothing).unwrap();
+        landing.file().write_all(b"rows").unwrap();
+        fs::rename(&user, &away).unwrap();
+        fs::create_dir(&user).unwrap();
+        if land {
+            landing.land().unwrap_err();
+        } else {
+            drop(landing);
+        }
+        assert_eq!(place.records.sweep().removed, 0);
+        assert_eq!(place.count("away"), 1);
+        fs::remove_dir(&user).unwrap();
+        fs::rename(&away, &user).unwrap();
+        assert_eq!(place.records.sweep().removed, 1, "land: {land}");
+        assert_eq!((place.count("user"), place.count("state")), (0, 0));
+    }
+}

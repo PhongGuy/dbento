@@ -660,6 +660,9 @@ fn a_record_a_sweep_looks_at_is_left_for_another_name() {
         assert_eq!(record.is_some(), made, "after {busy}");
         assert_eq!(tries.get(), 8);
         assert_eq!(names(&place.state).len(), usize::from(made));
+        if let Some(record) = record {
+            record.release();
+        }
     }
 }
 
@@ -687,12 +690,40 @@ fn a_record_that_went_before_its_lock_is_made_again() {
 // Letting go of a record.
 
 #[test]
-fn a_record_goes_once_its_file_is_gone() {
+fn a_record_goes_when_its_file_is_deleted_or_moved() {
     let place = place();
-    let (_, record) = record_of(&place);
+    let make = || {
+        let made = place.records.make_in(&builder(), &place.user, open_new);
+        made.unwrap()
+    };
+    let temp = make();
     assert_eq!(names(&place.state).len(), 1);
-    drop(record);
+    drop(temp);
     assert_eq!(names(&place.state), [""; 0]);
+    let (to, busy) = (place.user.join("a.csv"), place.user.join("busy"));
+    make().persist(&to, false).unwrap();
+    assert_eq!(names(&place.state), [""; 0]);
+    fs::create_dir(&busy).unwrap();
+    make().persist(&busy, true).unwrap_err();
+    assert_eq!(names(&place.state), [""; 0], "the file was deleted");
+    assert_eq!(names(&place.user), ["a.csv", "busy"]);
+}
+
+// An unplugged disk looks just like this, and the file is back when it is.
+#[test]
+fn a_file_that_is_not_found_keeps_its_record() {
+    let place = place();
+    for (n, land) in [(1, false), (2, true)] {
+        let made = place.records.make_in(&builder(), &place.user, open_new);
+        let temp = made.unwrap();
+        fs::remove_file(temp.path()).unwrap();
+        if land {
+            temp.persist(&place.user.join("a.csv"), true).unwrap_err();
+        } else {
+            drop(temp);
+        }
+        assert_eq!(names(&place.state).len(), n, "land: {land}");
+    }
 }
 
 #[test]

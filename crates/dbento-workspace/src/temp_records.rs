@@ -139,7 +139,7 @@ impl TempRecords {
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
         dir.create(&self.dir).ok()?;
 
-        let record = self.claim(&temp, lock)?;
+        let record = self.claim(lock)?;
         // The record has to outlive a power cut that the temporary file outlives.
         let written = (&record.file)
             .write_all(&text)
@@ -153,7 +153,7 @@ impl TempRecords {
     }
 
     /// A new, empty record that this process holds locked.
-    fn claim(&self, temp: &Path, lock: Lock<'_>) -> Option<Record> {
+    fn claim(&self, lock: Lock<'_>) -> Option<Record> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("").suffix(SUFFIX).rand_bytes(RANDOM);
         builder.disable_cleanup(true);
@@ -170,7 +170,6 @@ impl TempRecords {
             let record = Record {
                 file,
                 path: path.to_path_buf(),
-                temp: temp.to_owned(),
             };
             match lock(&record.file) {
                 Ok(()) if is_at(&record.file, &record.path) => return Some(record),
@@ -185,7 +184,9 @@ impl TempRecords {
     }
 }
 
-/// A landing's temporary file and its record. Dropped, it removes the file.
+/// A landing's temporary file and its record. Dropped, it removes the file. The record goes only
+/// when the file was moved or deleted here: one that is merely not found may be on a disk that is
+/// unplugged, so its record is left for a sweep.
 #[derive(Debug)]
 pub(crate) struct Temp {
     file: File,
@@ -223,29 +224,44 @@ impl Temp {
         } else {
             path.persist_noclobber(to)
         };
-        moved.map_err(|e| {
-            self.path = Some(e.path);
-            e.error
-        })
+        match moved {
+            Ok(()) => {
+                if let Some(record) = self.record.take() {
+                    record.release();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.path = Some(e.path);
+                Err(e.error)
+            }
+        }
     }
 }
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        drop(self.path.take());
+        let deleted = self.path.take().is_some_and(|path| path.close().is_ok());
+        if deleted && let Some(record) = self.record.take() {
+            record.release();
+        }
     }
 }
 
-/// The record of one temporary file, locked while this value lives. Dropped, it is removed if the
-/// temporary file is gone and left for a sweep if not.
+/// The record of one temporary file, locked while this value lives and left for a sweep when it is
+/// dropped.
 #[derive(Debug)]
 pub(crate) struct Record {
     file: File,
     path: PathBuf,
-    temp: PathBuf,
 }
 
 impl Record {
+    /// Removes the record, as its file is known to be gone.
+    fn release(self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
     /// Gives the record up because its path is not known to be Dbento's file.
     fn discard(self) {
         // Emptied first, so it names nothing even if it cannot be removed.
@@ -256,10 +272,6 @@ impl Record {
 
 impl Drop for Record {
     fn drop(&mut self) {
-        let gone = fs::symlink_metadata(&self.temp);
-        if gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            let _ = fs::remove_file(&self.path);
-        }
         // By hand, since a program being started at this moment has a copy of the handle until
         // it runs, and a record that is left would look in use.
         let _ = self.file.unlock();
