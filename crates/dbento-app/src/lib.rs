@@ -111,6 +111,7 @@ pub mod target_pick;
 pub mod team;
 pub mod team_dialog;
 pub mod team_view;
+pub mod temp_files;
 pub mod theme;
 pub mod tokio_bridge;
 pub mod txn;

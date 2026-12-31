@@ -1,16 +1,21 @@
-//! The temporary files of exports and downloads: each is noted while it is there.
-use std::path::Path;
+//! The temporary files of exports and downloads: each is noted while it is there, and a start
+//! removes the ones a cut-off run left, with a notice for those that stay.
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::support::{
-    self, Opened, click_id, fixture, here, next_event, opened, present, spec, until_event,
-    wait_real,
+    self, Opened, click_id, fixture, here, label_of, next_event, opened, present, services, spec,
+    until_event, wait_real,
 };
 use dbento_app::app::AppPaths;
 use dbento_app::runner::{Command, Event, spawn_on};
 use dbento_app::ssh::SshContext;
+use dbento_app::temp_files::sweep;
 use dbento_core::export::{ExportFormat, ExportOptions};
-use dbento_core::{ParamValues, StatePaths};
+use dbento_core::{ParamValues, StatePaths, TempRecords};
 use gpui_kit::{AppContext as _, TestAppContext};
+
+const NOTICE: &str = "temp-files-notice";
 
 /// Asserts that a temporary file was noted under `state` and that no note is left: the folder of
 /// the records is made for the first one and stays.
@@ -110,4 +115,141 @@ fn a_download_notes_its_temporary_file(cx: &mut TestAppContext) {
     });
     assert!(out.exists());
     noted_and_done(state.path());
+}
+
+/// What a run that was cut off left: a temporary file in a folder of the user's, and its record.
+struct Leftover {
+    file: PathBuf,
+    record: PathBuf,
+}
+
+/// Leaves one in `dir`, noted under `state`. `mark` is the record's: `w` while it is written, `f`
+/// once it is complete. `name` is one character, which sets the two names.
+fn leave(state: &Path, dir: &Path, name: &str, mark: char) -> Leftover {
+    let random = name.repeat(16);
+    let file = dir.join(format!(".dbento-export-{random}"));
+    std::fs::write(&file, "id\n1\n").unwrap();
+    let file = file.canonicalize().unwrap();
+    let records = AppPaths::in_dir(state).temp_records;
+    std::fs::create_dir_all(&records).unwrap();
+    let record = records.join(format!("{random}.rec"));
+    let text = format!("dbento-temp 1 {mark}\n{}\n", file.to_str().unwrap());
+    std::fs::write(&record, text).unwrap();
+    Leftover { file, record }
+}
+
+/// The path as a notice shows it.
+fn shown(file: &Path) -> String {
+    dunce::simplified(file).display().to_string()
+}
+
+fn finished_text(file: &Path) -> String {
+    format!(
+        "A complete export is still under its temporary name: {}. Rename it to keep it, or \
+         delete it.",
+        shown(file)
+    )
+}
+
+#[gpui_kit::test]
+fn a_start_removes_what_a_cut_off_run_left_and_says_nothing(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let left = leave(state.path(), user.path(), "a", 'w');
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    wait_real(cx, "the sweep", |_| !left.record.exists());
+    assert!(!left.file.exists());
+    assert!(!present(cx, win, NOTICE));
+    assert!(!present(cx, win, "notice"));
+}
+
+#[gpui_kit::test]
+fn a_complete_export_that_was_left_is_kept_and_told_once(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let left = leave(state.path(), user.path(), "a", 'f');
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
+    let says = label_of(cx, win, NOTICE);
+    assert_eq!(says, Some(finished_text(&left.file)));
+    wait_real(cx, "the record to go", |_| !left.record.exists());
+    // The path is told only here, so the notice waits for the user.
+    cx.executor().advance_clock(Duration::from_secs(60));
+    assert!(present(cx, win, NOTICE), "still up");
+
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    assert!(!present(cx, win, NOTICE), "told already");
+    assert!(left.file.exists());
+}
+
+#[gpui_kit::test]
+fn a_leftover_the_notice_only_counts_is_named_at_the_next_start(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let [a, b] = ["a", "b"].map(|name| leave(state.path(), user.path(), name, 'f'));
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
+    let more = "\n1 more temporary file was left. Dbento names the next one when it starts again.";
+    let says = label_of(cx, win, NOTICE);
+    assert_eq!(says, Some(finished_text(&a.file) + more));
+    wait_real(cx, "the named one to be told", |_| !a.record.exists());
+    assert!(b.record.exists(), "nobody has heard its path");
+
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    wait_real(cx, "the next notice", |cx| present(cx, win, NOTICE));
+    assert_eq!(label_of(cx, win, NOTICE), Some(finished_text(&b.file)));
+}
+
+// One that cannot be removed comes up at every start, so it must not hide one told only once.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_leftover_that_cannot_be_removed_says_why_after_the_others(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let closed = user.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let stuck = leave(state.path(), &closed, "a", 'w');
+    let complete = leave(state.path(), user.path(), "b", 'f');
+    let mode =
+        |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    let probe = std::fs::write(closed.join("probe"), "");
+    let notices = [(); 2].map(|()| {
+        let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+        wait_real(cx, "the notice", |cx| present(cx, win, NOTICE));
+        let says = label_of(cx, win, NOTICE).unwrap();
+        wait_real(cx, "the complete one to be told", |_| {
+            !complete.record.exists()
+        });
+        says
+    });
+    mode(0o755);
+    assert!(probe.is_err(), "run this as a user, not root");
+    let [first, second] = notices;
+    assert!(first.starts_with(&finished_text(&complete.file)), "{first}");
+    let why = std::io::Error::from_raw_os_error(libc::EACCES);
+    let says = "left by a run that was cut off";
+    assert_eq!(
+        second,
+        format!("Could not remove {}, {says}: {why}", shown(&stuck.file))
+    );
+    assert!(stuck.record.exists(), "the next start tries again");
+}
+
+#[gpui_kit::test]
+fn a_leftover_whose_notice_was_never_drawn_is_not_told(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    let removed = leave(state.path(), user.path(), "a", 'w');
+    let complete = leave(state.path(), user.path(), "b", 'f');
+    let records = TempRecords::new(AppPaths::in_dir(state.path()).temp_records);
+    cx.update(|cx| sweep(records, win, cx));
+    assert!(removed.file.exists(), "the caller does not wait");
+    cx.update_window(win, |_, window, _| window.remove_window())
+        .unwrap();
+    wait_real(cx, "the sweep", |_| !removed.file.exists());
+    cx.run_until_parked();
+    assert!(complete.record.exists(), "a later start tells it");
 }

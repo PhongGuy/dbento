@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dbento_core::paths::StatePaths;
-use dbento_core::{MASK_VERSION, SecretStore};
+use dbento_core::{MASK_VERSION, SecretStore, TempRecords};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, Task, TitlebarOptions, WindowBounds,
@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::identity::{self, APP_ID};
 use crate::launch::Target;
 use crate::persist::{LOCK_WAIT, load_shared_json};
-use crate::settings_store;
 use crate::shell::Shell;
 use crate::theme::Appearance;
 use crate::ui::{self, Notice, NoticeKind};
+use crate::{settings_store, temp_files};
 
 /// Looks up an environment variable; tests pass a closure instead of the process environment.
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -532,6 +532,7 @@ pub fn start(
     let appearance = store.read(cx).get().appearance;
     let keymap_warning = crate::keymap::install_user(Some(services.paths.keymap.clone()), cx);
     let history_open = saved.value.history_open;
+    let temp_records = TempRecords::new(&services.paths.temp_records);
     let mut options = window_options_for(saved.value.window.as_ref());
     // An origin on a monitor that is gone would leave the window off-screen, so it then opens
     // centred at its saved size.
@@ -585,6 +586,7 @@ pub fn start(
                     )
                 })?;
             }
+            temp_files::sweep(temp_records, opened.0, cx);
             Ok(())
         })?;
         Ok(opened)
