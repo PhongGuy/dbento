@@ -4669,7 +4669,9 @@ impl Shell {
         // keychain or a quit cuts short.
         self.unsettled = None;
         let kept = previous.filter(|p| Some(p) != self.seen.as_ref());
-        self.keep_list(kept.clone());
+        if kept.is_some() {
+            self.keep_list(kept.clone());
+        }
         self.workspace = Some(ws);
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.error = None;
@@ -5475,9 +5477,10 @@ impl Shell {
         let Some(new) = self.workspace.clone() else {
             return;
         };
-        let Some(generation) = self.begin_check() else {
-            return self.tell_new_renames(old, window, cx);
+        let Some(declined) = self.begin_check(&old, window, cx) else {
+            return;
         };
+        let generation = self.watch_generation;
         let home = self.services.ssh.home().cloned();
         let store = Arc::clone(&self.services.store);
         let env = Arc::clone(&self.services.env);
@@ -5488,7 +5491,8 @@ impl Shell {
             let (checked, mut crowded, nothing) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Listed { pairs, crowded } = from.renames(&listed, home.as_ref());
+                    let Listed { mut pairs, crowded } = from.renames(&listed, home.as_ref());
+                    pairs.retain(|(rename, _)| !declined.contains(rename));
                     let nothing = pairs.is_empty() && crowded.is_empty();
                     (probe_all(&*probing, pairs), crowded, nothing)
                 })
@@ -5503,6 +5507,7 @@ impl Shell {
                 let _ = cx.update(|w, cx| show_error("Passwords not moved", detail, w, cx));
             }
             let mut lines = Vec::new();
+            let mut skipped = false;
             let mut waits = checked.waits;
             let mut moves = checked.moves.into_iter();
             'moves: while let Some(Probed { rename, keys, held }) = moves.next() {
@@ -5530,6 +5535,8 @@ impl Shell {
                             return;
                         };
                         if reply.recv().await != Ok(1) {
+                            let rename = rename.clone();
+                            let _ = this.update(cx, |s, _| s.decline_move(rename));
                             continue;
                         }
                     }
@@ -5545,6 +5552,7 @@ impl Shell {
                         return;
                     };
                     if !still {
+                        skipped = true;
                         continue;
                     }
                     let (store, keys) = (Arc::clone(&store), keys.clone());
@@ -5568,7 +5576,9 @@ impl Shell {
                 }
             }
             let ended = Ended {
+                new,
                 nothing,
+                skipped,
                 waits,
                 lines,
             };

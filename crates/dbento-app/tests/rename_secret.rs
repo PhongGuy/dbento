@@ -2490,6 +2490,8 @@ fn a_second_rename_while_the_question_is_open_moves_to_the_last_name(cx: &mut Te
         label_of(cx, a.win, "confirm-detail")
             .is_some_and(|d| d.starts_with("a was renamed to c in"))
     });
+    let detail = waiting(cx, a.win);
+    assert!(!detail.contains("does not look under"), "{detail}");
     a.remembers(cx, "a");
     store.set_get(None);
     click_id(cx, a.win, "rename-waits-retry");
@@ -2709,4 +2711,105 @@ the keychain is unavailable: no keychain"
         many.contains("c09 to z and 2 more in dbento.toml") && !many.contains("c10"),
         "{many}"
     );
+}
+
+/// `a` saved for user x and `b` for user v, renamed with `a` moved to another database as well,
+/// which asks.
+fn asking_behind(cx: &mut TestAppContext, store: Arc<dyn SecretStore>) -> App {
+    let before = format!("{}{}", pg("a", "x", "x", ""), pg("b", "v", "x", ""));
+    let a = app(cx, &before, store, no_env());
+    a.save(&a.password("a"));
+    a.save(&a.password("b"));
+    a.outside(cx, &a2_and(&pg("y", "v", "x", "")));
+    asked(cx, &a, "a");
+    a
+}
+
+fn a2_and(rest: &str) -> String {
+    format!("{}{rest}", pg("a2", "x", "y", ""))
+}
+
+#[gpui_kit::test]
+fn a_name_changed_again_while_move_is_asked_is_asked_about_anew(cx: &mut TestAppContext) {
+    let a = app(cx, &pg("a", "x", "x", ""), memory(), no_env());
+    a.save(&a.password("a"));
+    a.outside(cx, &pg("b", "x", "y", ""));
+    asked(cx, &a, "a");
+    a.outside(cx, &pg("c", "x", "y", ""));
+    a.remembers(cx, "a");
+    click_id(cx, a.win, "rename-secret-move");
+    wait_real(cx, "the question about c", |cx| {
+        label_of(cx, a.win, "confirm-detail").is_some_and(|d| d.starts_with("a was renamed to c "))
+    });
+    assert!(!a.holds(&a.password("c")), "nothing moves unasked");
+    click_id(cx, a.win, "rename-secret-move");
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("c")));
+    assert!(!a.holds(&a.password("a")));
+    a.settled_on(cx, "c");
+    assert!(
+        !present(cx, a.win, "confirm-dialog"),
+        "two questions, not more"
+    );
+}
+
+#[gpui_kit::test]
+fn an_exact_rename_renamed_on_behind_a_question_still_moves(cx: &mut TestAppContext) {
+    let a = asking_behind(cx, memory());
+    a.outside(cx, &a2_and(&pg("z", "v", "x", "")));
+    click_id(cx, a.win, "rename-secret-keep");
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("z")));
+    assert!(!a.holds(&a.password("b")) && !a.holds(&a.password("b").renamed("y")));
+    a.settled_on(cx, "z");
+    assert!(
+        !present(cx, a.win, "confirm-dialog"),
+        "Keep is not asked about again"
+    );
+    assert!(a.holds(&a.password("a")), "a was kept");
+}
+
+#[gpui_kit::test]
+fn a_connection_added_and_renamed_behind_a_question_moves_too(cx: &mut TestAppContext) {
+    let a = app(cx, &pg("a", "x", "x", ""), memory(), no_env());
+    a.save(&a.password("a"));
+    a.outside(cx, &a2_and(&pg("new", "v", "x", "")));
+    asked(cx, &a, "a");
+    a.save(&a.password("new"));
+    a.outside(cx, &a2_and(&pg("newer", "v", "x", "")));
+    click_id(cx, a.win, "rename-secret-keep");
+    wait_real(cx, "the moved password", |_| a.holds(&a.password("newer")));
+    a.settled_on(cx, "newer");
+}
+
+#[gpui_kit::test]
+fn one_check_runs_at_a_time(cx: &mut TestAppContext) {
+    let (store, shared) = shared(Broken::default());
+    let a = asking_behind(cx, shared);
+    store.set_get(Some(unavailable()));
+    let read = store.reads();
+    a.outside(cx, &a2_and(&pg("z", "v", "x", "")));
+    cx.run_until_parked();
+    assert_eq!(store.reads(), read, "no second check beside the first");
+    click_id(cx, a.win, "rename-secret-keep");
+    let detail = waiting(cx, a.win);
+    assert!(detail.starts_with("b was renamed to z in"), "{detail}");
+    assert_eq!(store.reads(), read + 1, "one unlock prompt");
+    cx.run_until_parked();
+    assert_eq!(store.reads(), read + 1, "and no check after it");
+}
+
+#[gpui_kit::test]
+fn a_rename_taken_back_while_asked_ends_the_check(cx: &mut TestAppContext) {
+    let (store, shared) = shared(Broken::default());
+    let a = app(cx, &pg("a", "x", "x", ""), shared, no_env());
+    a.save(&a.password("a"));
+    a.outside(cx, &pg("b", "x", "y", ""));
+    asked(cx, &a, "a");
+    a.outside(cx, &pg("a", "x", "x", ""));
+    click_id(cx, a.win, "rename-secret-move");
+    cx.run_until_parked();
+    let read = store.reads();
+    cx.run_until_parked();
+    assert_eq!(store.reads(), read, "it does not go on checking");
+    assert!(!present(cx, a.win, "confirm-dialog"), "nothing is left");
+    assert!(a.holds(&a.password("a")), "a kept its password");
 }
