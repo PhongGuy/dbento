@@ -2629,17 +2629,17 @@ impl Shell {
             // A pending browse tab runs when its target lands; one whose target failed asks
             // for it again; any other reused tab re-runs.
             if let Some(tab) = self.tab().cloned() {
-                tab.update(cx, |t, cx| {
-                    let m = t.model().read(cx);
-                    let (browsing, waiting) = (m.browse().is_some(), m.browses());
-                    if !table || browsing {
-                        t.run_all(cx);
-                    } else if !waiting {
-                        t.model()
-                            .clone()
-                            .update(cx, |m, cx| m.load_target(rel.clone(), cx));
-                    }
-                });
+                let model = tab.read(cx).model().clone();
+                let m = model.read(cx);
+                let (browsing, waiting) = (m.browse().is_some(), m.browses());
+                if !table || browsing {
+                    tab.update(cx, |t, cx| t.run_all(cx));
+                } else if !waiting {
+                    // An untouched field closes here, so it holds nothing if the table cannot be
+                    // described and its SQL runs instead.
+                    replace::settle(&tab, window, cx);
+                    model.update(cx, |m, cx| m.load_target(rel.clone(), cx));
+                }
             }
             return;
         }

@@ -4,13 +4,18 @@ use crate::open_editors::{
     DROPPED, T_SQL, clicked, field, inspected, inspector_form, staged, type_in_field,
     type_in_inspector,
 };
-use crate::support::{Opened, click_id, label_of, launched, present, wait_real};
+use crate::panel_ways::{commit_over_a_load, commit_staged_over, linger, said};
+use crate::support::{
+    Opened, click_id, exec, label_of, launched, present, value_of, wait_idle, wait_prompt,
+    wait_real, wait_unlocked,
+};
 use dbento_app::record_form::RecordForm;
 use dbento_app::results_pane::{ResultView, ResultsPane};
+use dbento_app::runner::Event;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
-use dbento_app::tab_model::Fence;
-use dbento_core::{RelationKind, RelationRef, Sort};
+use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence, ROWS_BEFORE_COMMIT};
+use dbento_core::{CellRef, EditValue, RelationKind, RelationRef, Sort};
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, TestAppContext, Window};
@@ -631,4 +636,467 @@ fn closing_the_tab_asks_about_a_cell_that_can_be_staged_no_more(cx: &mut TestApp
     assert!(says.contains("the open field \"name\""), "{says}");
     click_id(cx, o.win, "discard-keep");
     assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"), "Keep");
+}
+
+fn correct(cx: &mut TestAppContext, o: &Opened, text: &str) {
+    let editor = inspector_form(cx, o).read_with(cx, |f, _| f.editor().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        editor.update(cx, |e, cx| e.set_value(text.to_owned(), w, cx));
+    })
+    .unwrap();
+}
+fn stage_all(cx: &mut TestAppContext, o: &Opened) {
+    let pane = pane(cx, o);
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.stage_open_editors(w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+fn columns(cx: &mut TestAppContext, o: &Opened) -> Option<usize> {
+    (o.model(cx)).read_with(cx, |m, _| {
+        let first = m.results().first().filter(|_| !m.running());
+        first.map(|r| r.store.columns().len())
+    })
+}
+
+// Only a browse's single result takes edits, so no run beside another one drops an open field.
+#[gpui_kit::test]
+fn no_field_opens_over_one_of_two_results(cx: &mut TestAppContext) {
+    for browsing in [false, true] {
+        let o = clicked(cx, "");
+        click_id(cx, o.win, "inspector-toggle");
+        let (m, run) = (o.model(cx), run_id(cx, &o));
+        let two = format!("{T_SQL};\n{T_SQL}");
+        m.update(cx, |m, cx| {
+            // Editing the SQL ends the browse; a run from the model leaves it.
+            assert!(browsing || m.request_clear_browse(cx));
+            m.request_run(two, cx)
+        });
+        wait_run(cx, &o, run);
+        let at = m.read_with(cx, |m, _| (m.results().len(), m.browse().is_some()));
+        assert_eq!(at, (2, browsing));
+        let (pane, inspector) = (pane(cx, &o), inspector_form(cx, &o));
+        let record = pane.read_with(cx, |p, _| p.record_form().clone());
+        for shown in 0..2 {
+            click_id(cx, o.win, ("statement-result", shown));
+            let opened = cx.update_window(o.win, |_, w, cx| {
+                let cell = pane.update(cx, |p, cx| p.begin_edit(0, 2, w, cx));
+                let forms = [&record, &inspector].map(|form| {
+                    form.update(cx, |f, cx| {
+                        f.show(shown, 0, w, cx);
+                        f.begin_edit(1, w, cx)
+                    })
+                });
+                (cell, forms)
+            });
+            let what = format!("browsing: {browsing}, result {shown}");
+            assert_eq!(opened.unwrap(), (false, [false, false]), "{what}");
+        }
+    }
+}
+
+// Keep leaves the text and the rows it was typed on, and Discard says nothing of what it dropped.
+#[gpui_kit::test]
+fn a_table_shown_over_edited_sql_asks_about_the_cell(cx: &mut TestAppContext) {
+    for name in ["t", "u"] {
+        let o = stuck_cell(cx, Some("typed"));
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        // The table's own text without its ORDER BY line still counts as `t` to the explorer.
+        act(cx, &o, |s, w, cx| {
+            let tab = s.tab().unwrap().clone();
+            tab.update(cx, |t, cx| t.set_sql("SELECT *\nFROM main.t", w, cx));
+        });
+        let run = run_id(cx, &o);
+        for id in ["discard-keep", "discard-edits"] {
+            if name == "t" {
+                o.open_relation(cx, "t", RelationKind::Table);
+            } else {
+                let u = RelationRef::new("main", "u");
+                (o.model(cx)).update(cx, |m, cx| m.load_target(u, cx));
+            }
+            wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+            let verb = format!("Showing {name}");
+            asks(cx, &o, FIELD, &drops_in(&verb, "name"), id);
+            click_id(cx, o.win, id);
+            if id == "discard-keep" {
+                linger(cx);
+                let left = (cell_text(cx, &o), run_id(cx, &o), question(cx, &o));
+                assert_eq!(left, (Some("typed".to_owned()), run, None), "{name}");
+                assert_eq!(columns(cx, &o), Some(3), "{name}: the old rows");
+                assert_eq!(notice(cx, &o), None, "{name}: Keep");
+            }
+        }
+        o.wait_browse(cx, &format!("SELECT *\nFROM main.{name}\nORDER BY id ASC"));
+        linger(cx);
+        let left = (cell_text(cx, &o), question(cx, &o), notice(cx, &o));
+        assert_eq!(left, (None, None, None), "{name}: Discard");
+    }
+}
+
+#[gpui_kit::test]
+fn a_table_that_does_not_open_leaves_a_cell_of_edited_sql(cx: &mut TestAppContext) {
+    let o = stuck_cell(cx, Some("typed"));
+    let run = run_id(cx, &o);
+    let gone = RelationRef::new("main", "gone");
+    (o.model(cx)).update(cx, |m, cx| m.load_target(gone, cx));
+    wait_real(cx, "the answer", |cx| {
+        (o.model(cx)).read_with(cx, |m, _| m.target_pending().is_none())
+    });
+    linger(cx);
+    let left = (cell_text(cx, &o), run_id(cx, &o), question(cx, &o));
+    assert_eq!(left, (Some("typed".to_owned()), run, None));
+    let says = "gone did not open: no table or view main.gone";
+    assert_eq!(said(cx, &o).as_deref(), Some(says));
+    // The rows belong to no browse now, so the text is refused rather than staged.
+    stage_all(cx, &o);
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
+    assert_eq!(staged(cx, &o), 0);
+}
+
+// `t` with a save refused over its row, and its columns changed since.
+fn drifted(cx: &mut TestAppContext) -> Opened {
+    let o = clicked(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "q", cx)), "stages");
+    exec(&o.fx, "UPDATE t SET name = name || 'x'");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_idle(cx, &m);
+    wait_unlocked(cx, &o.fx);
+    exec(&o.fx, "ALTER TABLE t ADD COLUMN extra TEXT");
+    o
+}
+fn found_changed(cx: &mut TestAppContext, o: &Opened) {
+    wait_real(cx, "the changed columns", |cx| {
+        said(cx, o).as_deref() == Some(COLUMNS_BLOCKED)
+    });
+}
+// `drifted` with the reload that follows waiting for the returned lock.
+fn reloading(cx: &mut TestAppContext) -> (Opened, rusqlite::Connection) {
+    let o = drifted(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.reload_conflicts(cx)), "reloads");
+    found_changed(cx, &o);
+    let lock = rusqlite::Connection::open(o.fx.dir.path().join("data/app.db")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    m.update(cx, |m, cx| {
+        m.undo(cx);
+        m.flush_stale(cx);
+        assert!(m.target_pending().is_some(), "the table is being read");
+    });
+    (o, lock)
+}
+
+#[gpui_kit::test]
+fn a_reload_after_a_column_change_waits_for_an_open_field(cx: &mut TestAppContext) {
+    let o = drifted(cx);
+    type_in_inspector(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.reload_conflicts(cx)), "reloads");
+    found_changed(cx, &o);
+    // With the edit taken back, only the field is over the rows.
+    m.update(cx, |m, cx| {
+        m.undo(cx);
+        assert!(m.edits().is_empty());
+        m.flush_stale(cx);
+    });
+    linger(cx);
+    assert_eq!((inspected(cx, &o), columns(cx, &o)), (zz(), Some(3)));
+    assert!(!m.read_with(cx, |m, _| m.save_ready()), "saving is off");
+    click_id(cx, o.win, "run-all");
+    asks(cx, &o, FIELD, &drops("Running"), "run");
+    click_id(cx, o.win, "discard-edits");
+    wait_real(cx, "the fresh load", |cx| columns(cx, &o) == Some(4));
+    assert_eq!((inspected(cx, &o), question(cx, &o)), (None, None));
+}
+
+#[gpui_kit::test]
+fn a_field_opened_during_the_reload_is_asked_about(cx: &mut TestAppContext) {
+    for keep in [true, false] {
+        let (o, lock) = reloading(cx);
+        // So that the notice below can only come from Keep.
+        says_another(cx, &o);
+        type_in_inspector(cx, &o);
+        drop(lock);
+        wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+        asks(cx, &o, FIELD, &drops("Showing t"), "landing");
+        if !keep {
+            click_id(cx, o.win, "discard-edits");
+            wait_real(cx, "the fresh load", |cx| columns(cx, &o) == Some(4));
+            assert_eq!(inspected(cx, &o), None);
+            continue;
+        }
+        click_id(cx, o.win, "discard-keep");
+        linger(cx);
+        assert_eq!((inspected(cx, &o), columns(cx, &o)), (zz(), Some(3)));
+        assert_eq!(said(cx, &o).as_deref(), Some(COLUMNS_BLOCKED));
+        // Corrected, it is staged on rows that take no save.
+        correct(cx, &o, "\\x0a");
+        stage_all(cx, &o);
+        assert_eq!(staged(cx, &o), 1);
+        let saves = (o.model(cx)).update(cx, |m, cx| m.save(cx));
+        assert!(!saves, "the old columns take no edit");
+    }
+}
+
+#[gpui_kit::test]
+fn an_untouched_field_does_not_hold_the_reload_back(cx: &mut TestAppContext) {
+    let (o, lock) = reloading(cx);
+    open_cell(cx, &o, None);
+    drop(lock);
+    wait_real(cx, "the fresh load", |cx| columns(cx, &o) == Some(4));
+    assert_eq!((question(cx, &o), notice(cx, &o)), (None, None));
+}
+
+// Rows added before it move the row in the database, not in the grid.
+#[gpui_kit::test]
+fn a_kept_field_is_saved_to_its_own_row(cx: &mut TestAppContext) {
+    let o = launched(cx, LINKS, "");
+    o.open_relation(cx, "a", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.a\nORDER BY id ASC");
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_inspector(cx, &o);
+    let m = o.model(cx);
+    let b = RelationRef::new("main", "b");
+    m.update(cx, |m, cx| m.load_target(b, cx));
+    wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+    click_id(cx, o.win, "discard-keep");
+    exec(&o.fx, "INSERT INTO a VALUES (0, 'w', x'02')");
+    correct(cx, &o, "\\x0a");
+    stage_all(cx, &o);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, &m);
+    let run = run_id(cx, &o);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_run(cx, &o, run);
+    let hex = |id| value_of(&o.fx, "a", "hex(pic)", id);
+    assert_eq!((hex(0), hex(1)), ("02".to_owned(), "0A".to_owned()));
+}
+
+// The load the commit gave way to is kept out, and the text stays on rows older than the commit.
+#[gpui_kit::test]
+fn a_table_kept_out_after_a_commit_leaves_the_field(cx: &mut TestAppContext) {
+    for landed in [true, false] {
+        let o = clicked(cx, "");
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        type_in_inspector(cx, &o);
+        let run = run_id(cx, &o);
+        commit_over_a_load(cx, &o, "u", landed);
+        wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+        linger(cx);
+        let what = format!("landed: {landed}");
+        asks(cx, &o, FIELD, &drops("Showing u"), &what);
+        click_id(cx, o.win, "discard-keep");
+        linger(cx);
+        assert_eq!((inspected(cx, &o), run_id(cx, &o)), (zz(), run), "{what}");
+        assert_eq!(said(cx, &o).as_deref(), Some(ROWS_BEFORE_COMMIT), "{what}");
+        assert_eq!(value_of(&o.fx, "t", "name", 2), "q", "{what}");
+        // The commit may have moved the keys, so only rows loaded since take a save.
+        correct(cx, &o, "\\x0a");
+        stage_all(cx, &o);
+        refuses_the_save(cx, &o, &what);
+        assert_eq!(value_of(&o.fx, "t", "hex(pic)", 1), "01", "{what}");
+        run_discarding(cx, &o);
+        save_bytes(cx, &o);
+        assert_eq!(value_of(&o.fx, "t", "hex(pic)", 1), "0A", "{what}");
+        assert_eq!(value_of(&o.fx, "t", "name", 2), "q", "{what}");
+        let m = o.model(cx);
+        let name = m.read_with(cx, |m, _| match m.results()[0].store.cell(1, 1) {
+            Some(CellRef::Text(name)) => Some(name.to_owned()),
+            _ => None,
+        });
+        assert_eq!(name.as_deref(), Some("q"), "{what}: the run shows both");
+    }
+}
+
+// With nothing over the rows, a table that does not open leaves the commit's run to go on.
+#[gpui_kit::test]
+fn a_table_that_does_not_open_after_a_commit_shows_the_committed_value(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "gone", false);
+    wait_run(cx, &o, run);
+    let m = o.model(cx);
+    let name = m.read_with(cx, |m, _| match m.results()[0].store.cell(1, 1) {
+        Some(CellRef::Text(name)) => Some(name.to_owned()),
+        _ => None,
+    });
+    assert_eq!(name.as_deref(), Some("q"));
+}
+
+fn says_another(cx: &mut TestAppContext, o: &Opened) {
+    o.model(cx).update(cx, |m, _| {
+        let (run_id, note) = (m.run_id(), "another notice".to_owned());
+        m.apply(Event::Unasked { run_id, note });
+    });
+    assert_eq!(said(cx, o).as_deref(), Some("another notice"), "set");
+}
+fn refuses_the_save(cx: &mut TestAppContext, o: &Opened, what: &str) {
+    assert_eq!(staged(cx, o), 1, "{what}");
+    let m = o.model(cx);
+    // So that the notice below can only come from the save.
+    says_another(cx, o);
+    assert!(!m.update(cx, |m, cx| m.save(cx)), "{what}: refused");
+    cx.run_until_parked();
+    assert_eq!(said(cx, o).as_deref(), Some(ROWS_BEFORE_COMMIT), "{what}");
+    assert_eq!(staged(cx, o), 1, "{what}: still staged");
+}
+// Runs the table again, dropping the one staged edit.
+fn run_discarding(cx: &mut TestAppContext, o: &Opened) {
+    let run = run_id(cx, o);
+    click_id(cx, o.win, "run-all");
+    let title = "Discard 1 pending change?";
+    asks(cx, o, title, "Not saved to the database yet.", "run");
+    click_id(cx, o.win, "discard-edits");
+    wait_run(cx, o, run);
+}
+// Saves new bytes in the first row's `pic`, up to the run that follows the commit.
+fn save_bytes(cx: &mut TestAppContext, o: &Opened) {
+    let (m, run) = (o.model(cx), run_id(cx, o));
+    let bytes = EditValue::Bytes(vec![0x0a]);
+    let at = GridRow::Loaded(0);
+    assert!(
+        m.update(cx, |m, cx| m.set_value(at, 2, bytes, cx)),
+        "stages"
+    );
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_run(cx, o, run);
+}
+// `setup`'s table `t` in a window that takes keys, with a second table to load over it.
+fn over_u(cx: &mut TestAppContext, setup: &str, sql: &str) -> Opened {
+    let setup = format!("{setup} CREATE TABLE u(id INTEGER PRIMARY KEY);");
+    let o = launched(cx, &setup, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, sql);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_inspector(cx, &o);
+    o
+}
+fn keep_u_out(cx: &mut TestAppContext, o: &Opened) {
+    wait_real(cx, "the question", |cx| question(cx, o).is_some());
+    linger(cx);
+    asks(cx, o, FIELD, &drops("Showing u"), "after the commit");
+    click_id(cx, o.win, "discard-keep");
+    linger(cx);
+    assert_eq!(inspected(cx, o), zz(), "Keep");
+}
+
+// The second row takes over the first one's key, and their values are alike, so nothing in the
+// database would refuse the first row's text on it.
+#[gpui_kit::test]
+fn text_kept_over_moved_keys_is_not_saved_to_another_row(cx: &mut TestAppContext) {
+    const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB); \
+                         INSERT INTO t VALUES (1, 'first', x'01'), (2, 'second', x'01');";
+    let o = over_u(cx, SETUP, T_SQL);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.stage_cell(0, 0, "3", cx) && m.stage_cell(1, 0, "1", cx));
+    });
+    commit_staged_over(cx, &o, "u", true);
+    keep_u_out(cx, &o);
+    let name = |id| value_of(&o.fx, "t", "name", id);
+    assert_eq!((name(1), name(3)), ("second".into(), "first".into()));
+    correct(cx, &o, "\\x0a");
+    stage_all(cx, &o);
+    refuses_the_save(cx, &o, "moved");
+    let pic = |id| value_of(&o.fx, "t", "hex(pic)", id);
+    assert_eq!((pic(1), pic(3)), ("01".to_owned(), "01".to_owned()));
+    run_discarding(cx, &o);
+    save_bytes(cx, &o);
+    assert_eq!((pic(1), pic(3)), ("0A".to_owned(), "01".to_owned()));
+}
+
+// SQLite gives a row added after the last one is deleted the same rowid.
+#[gpui_kit::test]
+fn a_rowid_used_again_by_the_commit_takes_no_save(cx: &mut TestAppContext) {
+    const SETUP: &str = "CREATE TABLE t(name TEXT, pic BLOB); \
+        INSERT INTO t VALUES ('first', x'01'), ('last', x'01'); \
+        CREATE TRIGGER again AFTER DELETE ON t BEGIN \
+        INSERT INTO t VALUES ('new', x'01'); END;";
+    let o = over_u(
+        cx,
+        SETUP,
+        "SELECT rowid, *\nFROM main.t\nORDER BY rowid ASC",
+    );
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.delete_at(GridRow::Loaded(1), cx)));
+    commit_staged_over(cx, &o, "u", true);
+    keep_u_out(cx, &o);
+    let new = "SELECT count(*) FROM t WHERE rowid = 2 AND name = 'new' AND pic = x'01'";
+    assert_eq!(o.fx.count(new), 1, "the rowid of the deleted row");
+    let (last, bytes) = (GridRow::Loaded(1), EditValue::Bytes(vec![0x0a]));
+    assert!(m.update(cx, |m, cx| m.set_value(last, 2, bytes, cx)));
+    refuses_the_save(cx, &o, "rowid");
+    assert_eq!(o.fx.count(new), 1, "untouched");
+}
+
+// With no table to describe its SQL runs as it stands, unless that would drop what was typed.
+#[gpui_kit::test]
+fn an_untouched_cell_lets_the_sql_of_a_table_run(cx: &mut TestAppContext) {
+    for text in [None, Some("typed")] {
+        let o = stuck_cell(cx, text);
+        let sql = "SELECT *\nFROM main.t";
+        act(cx, &o, |s, w, cx| {
+            let tab = s.tab().unwrap().clone();
+            tab.update(cx, |t, cx| t.set_sql(sql, w, cx));
+        });
+        exec(&o.fx, "DROP TABLE t");
+        let run = run_id(cx, &o);
+        o.open_relation(cx, "t", RelationKind::Table);
+        wait_real(cx, "the answer", |cx| {
+            (o.model(cx)).read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+        });
+        linger(cx);
+        let left = (cell_text(cx, &o), question(cx, &o), run_id(cx, &o));
+        let kept = text.map(str::to_owned);
+        let ran = u64::from(text.is_none());
+        assert_eq!(left, (kept, None, run + ran), "{text:?}");
+        let ends = (o.model(cx)).read_with(cx, |m, _| m.results()[0].sql.clone());
+        let says = said(cx, &o).unwrap_or_default();
+        assert_eq!(ends == sql, text.is_none(), "{text:?}: {ends}");
+        assert_eq!(says.contains("did not open"), text.is_some(), "{says}");
+    }
+}
+
+// The sort drops the table on its way and runs in its place, so the commit's run is not owed too.
+#[gpui_kit::test]
+fn a_sort_in_place_of_a_load_after_a_commit_runs_once(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", false);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.target_pending().is_some(), "u is still on its way");
+        assert!(m.set_sort(Some(Sort::new("name", false)), cx), "sorts");
+    });
+    o.wait_browse(cx, "SELECT *\nFROM main.t\nORDER BY name ASC, id ASC");
+    linger(cx);
+    assert_eq!(run_id(cx, &o), run + 1, "one run");
+    assert!(m.read_with(cx, |m, _| m.save_ready()), "its rows are new");
+}
+
+#[gpui_kit::test]
+fn a_filter_given_up_after_a_commit_leaves_saving_off(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", false);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        assert!(m.target_pending().is_some(), "u is still on its way");
+        assert!(m.apply_filter("id = ?", cx), "filters");
+    });
+    wait_real(cx, "the prompt for values", |cx| {
+        m.read_with(cx, |m, _| m.params_ask().is_some())
+    });
+    m.update(cx, |m, cx| m.answer_params(None, cx));
+    linger(cx);
+    assert_eq!(run_id(cx, &o), run, "the old rows");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+    refuses_the_save(cx, &o, "given up");
 }

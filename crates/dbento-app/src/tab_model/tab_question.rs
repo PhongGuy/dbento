@@ -62,10 +62,10 @@ impl TabModel {
         &self.panel_drafts
     }
 
-    /// Whether staged edits or value panel drafts hold the rows shown: whatever would replace them
-    /// unasked waits.
+    /// Whether staged edits, open cell or field editors, or value panel drafts hold the rows shown:
+    /// whatever would replace them unasked waits.
     pub(super) fn holds_rows(&self) -> bool {
-        !self.edits.is_empty() || !self.panel_drafts.is_empty()
+        !self.edits.is_empty() || !self.editors.is_empty() || !self.panel_drafts.is_empty()
     }
 
     // New rows replace the ones the noted drafts sit on. Those agreed to are noted no more.

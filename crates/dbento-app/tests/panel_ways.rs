@@ -3,16 +3,23 @@
 use crate::browse_continue_view::expired_big;
 use crate::open_field_asks::{notice, open_cell, pane, question};
 use crate::support::{
-    Opened, click_id, exec, label_of, launched, present, wait_idle, wait_prompt, wait_real,
+    Opened, click_id, db, exec, label_of, launched, present, wait_idle, wait_prompt, wait_real,
 };
 use crate::value_panel::{browsing_v, draft, press, select, type_draft};
 use dbento_app::results_pane::CloseResults;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
-use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
+use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence, ROWS_BEFORE_COMMIT};
+use dbento_app::value_view::TOO_DEEP_TO_FORMAT;
 use dbento_core::{ExplainMode, RelationKind, RelationRef, Sort};
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
+use gpui_kit::component::input::EditorState;
+use gpui_kit::test::{TestInput, TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Bounds, Context, ElementInputHandler, Entity, EntityId, TestAppContext, Window,
+};
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 const TITLE: &str = "Discard an unapplied value panel draft?";
@@ -71,6 +78,40 @@ fn typed(cx: &mut TestAppContext, parked: bool) -> Opened {
 fn type_note(cx: &mut TestAppContext, o: &Opened, text: &str) {
     select(cx, o, 0, NOTE);
     type_draft(cx, o, text);
+}
+// The first row's `note` with the input method's `text` after it, not committed yet.
+fn composing(cx: &mut TestAppContext, text: &str) -> (Opened, Entity<EditorState>) {
+    let o = browsing_v(cx, "");
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    select(cx, &o, 0, NOTE);
+    let e = draft(cx, &o).expect("a draft editor");
+    cx.update_window(o.win, |_, w, cx| e.update(cx, |e, cx| e.focus(w, cx)))
+        .unwrap();
+    let end = "plain".len();
+    compose(cx, &o, &e, Some(end..end), text);
+    assert!(e.read_with(cx, |e, _| e.is_composing()), "composing");
+    (o, e)
+}
+fn compose(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    e: &Entity<EditorState>,
+    at: Option<Range<usize>>,
+    text: &str,
+) {
+    cx.update_window(o.win, |_, w, cx| {
+        let handler = ElementInputHandler::new(Bounds::default(), e.clone());
+        TestInput::new(handler, w).compose_text(at, text, None, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+// Runs from the model, so no click takes the focus and ends the composition first.
+fn request_run(cx: &mut TestAppContext, o: &Opened) -> bool {
+    let ran = (o.model(cx)).update(cx, |m, cx| m.request_run("SELECT 'zz' AS n".into(), cx));
+    cx.run_until_parked();
+    ran
 }
 fn key(cx: &mut TestAppContext, o: &Opened, keys: &str) {
     let editor = (o.shell).read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
@@ -371,6 +412,67 @@ fn one_question_names_the_edits_and_the_draft(cx: &mut TestAppContext) {
     assert_eq!(o.model(cx).read_with(cx, |m, _| m.edits().len()), 1);
 }
 
+#[gpui_kit::test]
+fn a_run_while_composing_asks_about_the_text(cx: &mut TestAppContext) {
+    let (o, _) = composing(cx, "ni");
+    let run = run_id(cx, &o);
+    assert!(!request_run(cx, &o), "it asks before it runs");
+    assert_eq!(question(cx, &o), Some(drops("Running")));
+    click_id(cx, o.win, "discard-keep");
+    cx.run_until_parked();
+    let left = (texts(cx, &o), run_id(cx, &o));
+    assert_eq!(left, (vec!["plainni".to_owned()], run));
+}
+
+#[gpui_kit::test]
+fn a_cancelled_composition_asks_nothing(cx: &mut TestAppContext) {
+    let (o, e) = composing(cx, "ni");
+    assert_eq!(texts(cx, &o), ["plainni"], "a text while composing");
+    compose(cx, &o, &e, None, "");
+    assert_eq!(e.read_with(cx, |e, _| e.value().to_string()), "plain");
+    assert!(texts(cx, &o).is_empty(), "nothing is left of it");
+    assert!(request_run(cx, &o), "it runs");
+    assert_eq!(question(cx, &o), None);
+}
+
+/// The blinking cursor notifies the editor too, which is no change to the text.
+#[gpui_kit::test]
+fn a_refused_format_stays_while_composing(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    select(cx, &o, 0, 4);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    type_draft(cx, &o, &deep);
+    let e = draft(cx, &o).expect("a draft editor");
+    compose(cx, &o, &e, Some(deep.len()..deep.len()), " ");
+    press(cx, &o, "value-panel-format");
+    assert!(e.read_with(cx, |e, _| e.is_composing()), "still composing");
+    let says = |cx: &mut TestAppContext| label_of(cx, o.win, "value-panel-error");
+    assert_eq!(says(cx).as_deref(), Some(TOO_DEEP_TO_FORMAT));
+    let blinks = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&blinks);
+    let _seen = cx.update(|cx| cx.observe(&e, move |_, _| seen.set(seen.get() + 1)));
+    for _ in 0..6 {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+    }
+    assert!(blinks.get() > 0, "the cursor blinked");
+    assert_eq!(says(cx).as_deref(), Some(TOO_DEEP_TO_FORMAT), "blinked");
+    compose(cx, &o, &e, None, "  ");
+    assert_eq!(says(cx), None, "a changed text is checked again");
+}
+
+#[gpui_kit::test]
+fn closing_the_panel_while_composing_keeps_the_text(cx: &mut TestAppContext) {
+    let (o, _) = composing(cx, "ni");
+    toggle(cx, &o);
+    assert_eq!(texts(cx, &o), ["plainni"], "closed");
+    toggle(cx, &o);
+    let shown = draft(cx, &o).map(|e| e.read_with(cx, |e, _| e.value().to_string()));
+    assert_eq!(shown.as_deref(), Some("plainni"), "open again");
+}
+
 /// The next page adds rows below, so the changed row and its text stay and can be applied.
 #[gpui_kit::test]
 fn a_next_page_keeps_the_text(cx: &mut TestAppContext) {
@@ -522,33 +624,118 @@ fn a_reload_after_a_column_change_waits_for_the_text(cx: &mut TestAppContext) {
     }
 }
 
-/// A commit whose own run waited for another table gives it up when that table is kept out.
-#[gpui_kit::test]
-fn keeping_another_table_out_after_a_commit_keeps_the_text(cx: &mut TestAppContext) {
-    let o = typed(cx, false);
-    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+// The second row's column 1 saved over a load of table `to`, as `commit_staged_over` does.
+pub(crate) fn commit_over_a_load(cx: &mut TestAppContext, o: &Opened, to: &str, landed: bool) {
     let m = o.model(cx);
     assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
+    commit_staged_over(cx, o, to, landed);
+}
+// Commits what is staged with table `to` asked for: answered before the commit when `landed`,
+// else still being described when the commit is done.
+pub(crate) fn commit_staged_over(cx: &mut TestAppContext, o: &Opened, to: &str, landed: bool) {
+    let m = o.model(cx);
     assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
     wait_prompt(cx, &m);
-    let run = run_id(cx, &o);
-    m.update(cx, |m, cx| {
-        m.load_target(rel("u"), cx);
-        m.commit(cx);
-    });
-    wait_real(cx, "the question", |cx| question(cx, &o).is_some());
-    wait_idle(cx, &m);
-    if question(cx, &o).is_some() {
-        click_id(cx, o.win, "discard-keep");
+    if landed {
+        m.update(cx, |m, cx| m.load_target(rel(to), cx));
+        // Read from the model, since the apply prompt is on screen beside it.
+        wait_real(cx, "the question over the edit", |cx| {
+            m.read_with(cx, |m, _| {
+                let asked = m.discard_question().filter(|q| q.settled);
+                asked.is_some_and(|q| q.detail.starts_with("Not saved"))
+            })
+        });
+        m.update(cx, |m, cx| m.commit(cx));
+        wait_idle(cx, &m);
+        return;
     }
+    let file = rusqlite::Connection::open(db(&o.fx)).unwrap();
+    // Changes by itself once another connection has committed.
+    let version = || -> i64 {
+        let read = |r: &rusqlite::Row<'_>| r.get(0);
+        file.query_row("PRAGMA data_version", [], read).unwrap()
+    };
+    let before = version();
+    m.update(cx, |m, cx| m.commit(cx));
+    // The tab hears of the commit only when it is parked below, after the lock holds back the
+    // description it asks for here.
+    for _ in 0..500 {
+        if version() != before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(version(), before, "the commit reaches the file");
+    file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    m.update(cx, |m, cx| m.load_target(rel(to), cx));
+    wait_idle(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert!(m.target_pending().is_some(), "the table is being read");
+        assert!(!m.save_ready(), "its rows are older than the commit");
+    });
+}
+pub(crate) fn said(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    (o.model(cx)).read_with(cx, |m, _| m.notice().map(str::to_owned))
+}
+// Long enough for a table or a run to land after all.
+pub(crate) fn linger(cx: &mut TestAppContext) {
     for _ in 0..20 {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        (texts(cx, &o), run_id(cx, &o)),
-        (vec!["typed".to_owned()], run)
-    );
+}
+
+/// The commit's own run gave way to a table that is then kept out, so the rows with the text on
+/// them say that they are older than the commit.
+#[gpui_kit::test]
+fn keeping_another_table_out_after_a_commit_keeps_the_text(cx: &mut TestAppContext) {
+    for landed in [true, false] {
+        let o = typed(cx, false);
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        let run = run_id(cx, &o);
+        commit_over_a_load(cx, &o, "u", landed);
+        wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+        linger(cx);
+        // The edit is saved by now, so only the text is at stake.
+        assert_eq!(question(cx, &o), Some(drops("Showing u")), "{landed}");
+        click_id(cx, o.win, "discard-keep");
+        linger(cx);
+        let left = (texts(cx, &o), run_id(cx, &o), question(cx, &o));
+        assert_eq!(left, (vec!["typed".to_owned()], run, None), "{landed}");
+        let says = said(cx, &o);
+        assert_eq!(says.as_deref(), Some(ROWS_BEFORE_COMMIT), "{landed}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_table_that_does_not_open_after_a_commit_says_so_beside_the_hint(cx: &mut TestAppContext) {
+    let o = typed(cx, false);
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let run = run_id(cx, &o);
+    commit_over_a_load(cx, &o, "u", true);
+    // Asked for in place of the table that made the commit's run give way.
+    (o.model(cx)).update(cx, |m, cx| m.load_target(rel("gone"), cx));
+    wait_real(cx, "the answer", |cx| {
+        (o.model(cx)).read_with(cx, |m, _| m.target_pending().is_none())
+    });
+    linger(cx);
+    let left = (texts(cx, &o), run_id(cx, &o), question(cx, &o));
+    assert_eq!(left, (vec!["typed".to_owned()], run, None));
+    let why = "gone did not open: no table or view main.gone";
+    let says = said(cx, &o);
+    assert_eq!(says, Some(format!("{why}. {ROWS_BEFORE_COMMIT}")));
+}
+
+#[gpui_kit::test]
+fn a_table_that_waited_for_a_commit_shows_with_nothing_held(cx: &mut TestAppContext) {
+    for landed in [true, false] {
+        let o = browsing_v(cx, "");
+        exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+        commit_over_a_load(cx, &o, "u", landed);
+        o.wait_browse(cx, "SELECT *\nFROM main.u\nORDER BY id ASC");
+        linger(cx);
+        assert_eq!((question(cx, &o), said(cx, &o)), (None, None), "{landed}");
+    }
 }
 
 const LINKS: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, note TEXT); \

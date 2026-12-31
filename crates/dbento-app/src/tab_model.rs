@@ -156,9 +156,14 @@ impl NotLanded {
 pub const COLUMNS_RELOADED: &str =
     "The table's columns changed since it loaded, so it was loaded again.";
 
-/// The notice of a column change found with edits staged; saving stays off until a fresh load.
+/// The notice of a column change found while something held the rows; saving stays off until a
+/// fresh load.
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
+
+/// The notice of rows kept, with what is typed over them, in place of the run a commit owed them.
+pub const ROWS_BEFORE_COMMIT: &str = "These rows were loaded before your last commit. Saving is \
+    off so no edit lands on the wrong row; copy what you typed, then run the table again.";
 
 /// How long after the runner's own word on an overdue Stop the tab does without it.
 const STOP_GRACE: Duration = Duration::from_secs(1);
@@ -943,8 +948,9 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
-    /// A commit skipped its re-run for a table on its way, so a browse that stays is due one.
-    rerun_due: bool,
+    /// The rows shown were loaded before this tab's last commit, or may have been. Saving is off
+    /// until a run replaces them.
+    behind_commit: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
     /// A commit's re-run is waiting to start, and its grid stays where it is.
@@ -1211,7 +1217,7 @@ impl TabModel {
             panel_drafts: Vec::new(),
             append: None,
             kept_next: Vec::new(),
-            rerun_due: false,
+            behind_commit: false,
             count_next: None,
             keep_next: false,
             count_carry: None,
@@ -1432,6 +1438,7 @@ impl TabModel {
         self.dropped = None;
         self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
         self.stale = false;
+        self.behind_commit = false;
         self.edits.clear();
         self.edit_history.clear();
         self.banner = None;
@@ -3401,7 +3408,6 @@ impl TabModel {
             }
             None => {}
         }
-        self.rerun_due = false;
         self.refusal = None;
         cx.emit(BrowseEvent::Run(sql));
         cx.notify();
@@ -3523,9 +3529,10 @@ impl TabModel {
         if on_its_way.is_some_and(|rel| rel != next.target().relation()) {
             self.target_pending = None;
             self.target_queued = false;
-            // The change runs the browse itself.
-            self.rerun_due = false;
+            // The change runs the browse itself, so staying must not.
+            let behind = std::mem::take(&mut self.behind_commit);
             self.stay(cx);
+            self.behind_commit = behind;
         } else if on_its_way.is_some() {
             let held_back = self.loads_filtered();
             self.target_browse = next.browse().clone();
@@ -3851,12 +3858,8 @@ impl TabModel {
     /// that statement did not end Failed or Skipped, and its loaded rows are not sorted, nor is a
     /// filter over them in force or on its way. Read-only and identity do not matter.
     pub fn browse_result(&self) -> bool {
-        let Some(state) = &self.browse else {
-            return false;
-        };
-        let last_run = self.run_text.as_ref().map(|(_, text)| text.trim());
         self.results.len() == 1
-            && last_run == Some(state.sql().trim())
+            && self.ran_browse()
             // One opened again after its close has no rows left to edit or continue.
             && !self.results[0].closed
             && !self.results[0].store.released()
@@ -3864,6 +3867,12 @@ impl TabModel {
             // Edits name rows by position, which a sort or filter over the loaded rows changes.
             && self.results[0].store.local_sort().is_none()
             && !self.first_holds_filter()
+    }
+
+    // Whether the last run, which may go on, is the browse's own.
+    fn ran_browse(&self) -> bool {
+        let last_run = self.run_text.as_ref().map(|(_, text)| text.trim());
+        (self.browse.as_ref()).is_some_and(|state| last_run == Some(state.sql().trim()))
     }
 
     /// The staged edits of the browse result.
@@ -4258,12 +4267,14 @@ impl TabModel {
     }
 
     /// Editable, no save in flight, no question pending, and nothing executing: a running tab
-    /// qualifies only while its stream is parked (paused or at its cap). Staged edits aside.
+    /// qualifies only while its stream is parked (paused or at its cap). Never on rows older than
+    /// the tab's last commit, whose keys it may have moved. Staged edits aside.
     pub fn save_ready(&self) -> bool {
         // The field, not `running()`: a parked stream still holds its read lock, so `save`
         // stops it first.
         self.editable()
             && !self.stale
+            && !self.behind_commit
             && self.save == SaveState::Idle
             && self.confirm.is_none()
             && (!self.running || self.paused.is_some() || self.parked_at_cap().is_some())
@@ -4273,6 +4284,12 @@ impl TabModel {
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
     /// is stopped and a running count cancelled first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        // The notice may be gone by the time the user tries.
+        if self.behind_commit && !self.edits.is_empty() {
+            self.notice = Some(ROWS_BEFORE_COMMIT.into());
+            cx.notify();
+            return false;
+        }
         if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
             return false;
         }
@@ -4335,7 +4352,8 @@ impl TabModel {
         self.prompt.as_ref()
     }
 
-    /// Commits the open transaction; on success clears the edits and runs the browse again.
+    /// Commits the open transaction; on success clears the edits and runs the browse again, unless
+    /// the user started a run meanwhile.
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         // The prompt stays, so Roll back still ends the transaction.
         if self.fence.is_some() {
@@ -4824,15 +4842,22 @@ impl TabModel {
                         if let Some(relation) = relation {
                             cx.emit(BrowseEvent::Committed { changes, relation });
                         }
-                        // A table that waited for these edits shows now, in place of a re-run.
+                        // Also for a run started meanwhile, which may have read the rows before
+                        // the commit: nothing tells.
+                        m.behind_commit = true;
+                        // A table that waited for these edits shows now, in place of a re-run. One
+                        // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
+                            m.drop_questions(|a| matches!(a, Discard::Open(_)));
                             m.flush_browse(cx);
                         } else if m.leaves_browse() {
-                            // Its first run must not take what this commit would carry over.
-                            m.rerun_due = true;
-                        } else if m.run_id == m.finish_run
-                            && let Some(state) = m.browse.clone()
-                        {
+                            // The first run of a table on its way must not take what this commit
+                            // would carry over.
+                        } else if m.run_id != m.finish_run {
+                            if m.ran_browse() {
+                                m.notice = Some(ROWS_BEFORE_COMMIT.into());
+                            }
+                        } else if let Some(state) = m.browse.clone() {
                             m.kept_next = kept;
                             m.keep_next = true;
                             m.count_next = m.results.first().and_then(|r| match r.count {
@@ -4969,8 +4994,8 @@ impl TabModel {
         staged
     }
 
-    /// Browses a landed target with the pending filters, asking `Discard::Open` first over staged
-    /// edits, which keep their table. On failure a tab with filters holds them unrun with the
+    /// Browses a landed target with the pending filters, asking `Discard::Open` first while
+    /// anything holds the rows shown. On failure a tab with filters holds them unrun with the
     /// reason, and one without emits `BrowseEvent::Unavailable`. The pump calls it after events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
         self.land_browse(cx);
@@ -4999,11 +5024,7 @@ impl TabModel {
                     })
             }),
         };
-        // An open field holds its table as staged edits do. A reload of the same table is the
-        // app's own, so only the edits and the value panel drafts, which outlive the browse, hold
-        // that back.
-        let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
-        let edited = (self.browse.is_some() && typed) || self.holds_rows();
+        let edited = self.holds_rows();
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
         let unfound = self.stays_if_unfound
             && self.browse.is_some()
@@ -5012,7 +5033,7 @@ impl TabModel {
                 Err(NotLanded::Failed(_) | NotLanded::Cut(LOAD_FENCED))
             );
         match state {
-            // The rows and edits shown are the browse's, so the table waits for the answer.
+            // What holds the rows would go with them, so the table waits for the answer.
             Ok(state) if edited => {
                 self.drop_questions_before(&state);
                 self.target_browse = browse;
@@ -5031,14 +5052,19 @@ impl TabModel {
                 self.target_browse = browse;
                 self.target_landed = Some((rel, landed));
             }
-            // Staged edits keep their table as it was, and so do a hop whose table was not found
-            // and an unfiltered load the user stopped, whose rows shown are still the browse's.
+            // Whatever holds the rows keeps their table as it was, and so do a hop whose table was
+            // not found and an unfiltered load the user stopped, whose rows shown are still the
+            // browse's.
             Err(refusal)
                 if edited || unfound || cut && !filtered(&browse) && self.browse.is_some() =>
             {
                 // Set last, since `stay` may drop a query's rows and their notice with them.
-                self.stay(cx);
-                self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
+                let hint = self.stay(cx);
+                let why = format!("{} did not open: {}", rel.name(), refusal.why());
+                self.notice = Some(match hint {
+                    Some(hint) => format!("{}. {hint}", why.trim_end_matches('.')),
+                    None => why,
+                });
             }
             Err(refusal) if filtered(&browse) => {
                 let filter = browse.filter.clone().unwrap_or_default();
@@ -5078,28 +5104,40 @@ impl TabModel {
 
     // Gives up the table on its way for the one browsed, which stays unsaveable if it was
     // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
-    // a disconnect, starts none for that.
-    fn stay(&mut self, cx: &mut Context<Self>) {
+    // a disconnect, starts none for that. Rows that something holds stay as they are, with a
+    // notice of what they lack, which is returned too.
+    fn stay(&mut self, cx: &mut Context<Self>) -> Option<&'static str> {
         self.restore_browse(cx);
         // The load cleared the chip for its own table.
         self.not_editable = self.browse.as_ref().and_then(not_editable_reason);
         self.target_landed = None;
         self.target_browse = Browse::default();
-        self.stale |= std::mem::take(&mut self.announce_fresh);
+        let reloading = std::mem::take(&mut self.announce_fresh);
+        self.stale |= reloading;
         cx.emit(BrowseEvent::Stayed);
-        if std::mem::take(&mut self.rerun_due)
+        let mut hint = None;
+        if self.holds_rows() {
+            if reloading {
+                hint = Some(COLUMNS_BLOCKED);
+            } else if self.behind_commit && self.browse.is_some() {
+                hint = Some(ROWS_BEFORE_COMMIT);
+            }
+        } else if self.behind_commit
             && self.runner.is_some()
-            && !self.holds_rows()
             && let Some(state) = self.browse.clone()
         {
             self.set_browse(state, cx);
         }
+        if let Some(hint) = hint {
+            self.notice = Some(hint.into());
+        }
         cx.notify();
+        hint
     }
 
     /// Marks the browse stale after a column change. With nothing holding its rows the pump loads
-    /// it fresh; staged edits and value panel drafts stay, visible but unsaveable, until the user
-    /// runs it again.
+    /// it fresh; staged edits, open editors and value panel drafts stay, visible but unsaveable,
+    /// until the user runs it again.
     fn columns_changed(&mut self) {
         self.stale = true;
         self.reload_stopped = false;
