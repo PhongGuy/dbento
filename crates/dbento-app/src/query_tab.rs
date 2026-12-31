@@ -59,6 +59,7 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::quit_save::report;
+use crate::record_form::{ROWS_CHANGED, say_dropped};
 use crate::results_pane::{
     CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged,
     clock_hm, format_rows, skip_notice,
@@ -70,7 +71,7 @@ use crate::sidebar::{Sidebar, color_name};
 use crate::snippet_store::SnippetStore;
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{
-    CountState, CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
+    CountState, CountTool, Discard, DraftsLost, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
 };
 use crate::txn::{TxnReport, indicator_text, mode_tip};
 use crate::value_panel::ValuePanel;
@@ -855,6 +856,7 @@ pub struct QueryTab {
     _editor_changes: Subscription,
     _browse: Subscription,
     _open_table: Subscription,
+    _drafts_lost: Subscription,
     _catalog: Option<Subscription>,
     _results_events: [Subscription; 5],
     _expand_snippet: Subscription,
@@ -973,6 +975,16 @@ impl QueryTab {
                 BrowseEvent::Cleared | BrowseEvent::Refused(_) => {}
             },
         );
+        // Nobody was asked about these, as before a commit's own run.
+        let drafts_lost = cx.subscribe_in(&model, window, |this, _, e: &DraftsLost, window, cx| {
+            let id = cx.entity_id();
+            if let Some(panel) = this.value_panel.as_ref().and_then(WeakEntity::upgrade) {
+                panel.update(cx, |p, _| p.lose_parked(id));
+            }
+            for column in &e.0 {
+                say_dropped(column, ROWS_CHANGED, window, cx);
+            }
+        });
         let open_table = cx.subscribe(&results, |_, _, e: &OpenTable, cx| {
             cx.emit(QueryTabEvent::OpenTable(e.0.clone()));
         });
@@ -1057,6 +1069,7 @@ impl QueryTab {
             _editor_changes: editor_changes,
             _browse: browse,
             _open_table: open_table,
+            _drafts_lost: drafts_lost,
             _catalog: catalog,
             _results_events: results_events,
             _expand_snippet: expand_snippet,
@@ -2046,11 +2059,11 @@ impl QueryTab {
     }
 
     /// Drops this tab's value panel drafts without a notice: the user agreed to lose them.
-    pub(crate) fn drop_drafts(&mut self, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, _| m.note_drafts(0));
+    pub(crate) fn forget_panel_drafts(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.note_drafts(Vec::new()));
         let id = cx.entity_id();
         if let Some(panel) = self.value_panel.as_ref().and_then(WeakEntity::upgrade) {
-            panel.update(cx, |p, cx| p.drop_drafts(id, cx));
+            panel.update(cx, |p, cx| p.forget_drafts(id, cx));
         }
     }
 
@@ -2143,7 +2156,7 @@ impl QueryTab {
             (self.results).update(cx, |p, cx| p.discard_editors(window, cx));
         }
         if discard && drafts && answered.is_some() {
-            self.drop_drafts(cx);
+            self.forget_panel_drafts(cx);
         }
         match answered {
             Some(Discard::Edit) if !discard => {

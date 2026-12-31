@@ -37,12 +37,10 @@ use crate::{theme, ui};
 
 /// What the value panel asks of the shell.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValuePanelEvent {
     /// The panel's X was pressed.
     Close,
-    /// New rows nobody was asked about took the changed text of this column, as shown.
-    Dropped(String),
 }
 
 /// The cell's shown value: its staged value on the browse result, else the loaded one; None for DEFAULT.
@@ -190,6 +188,8 @@ struct Draft {
     opening: String,
     editor: Entity<EditorState>,
     dirty: bool,
+    // Its rows went while it was parked: it only waits to say so in the panel.
+    lost: bool,
     check: DraftCheck,
     hidden: bool,
     _changes: Subscription,
@@ -307,7 +307,8 @@ impl ValuePanel {
     /// tab, plus a parked one.
     pub fn drafts_for(&self, tab: EntityId) -> usize {
         let live = self.tab.as_ref().map(Entity::entity_id) == Some(tab) && self.pinned().is_some();
-        usize::from(live) + self.parked.iter().filter(|(t, _)| *t == tab).count()
+        let parked = self.parked.iter().filter(|(t, d)| *t == tab && !d.lost);
+        usize::from(live) + parked.count()
     }
 
     /// The editor and text of each draft `drafts_for` counts, which tell a changed or replaced
@@ -315,7 +316,7 @@ impl ValuePanel {
     pub fn draft_texts(&self, tab: EntityId, cx: &App) -> Vec<(EntityId, SharedString)> {
         let followed = self.tab.as_ref().map(Entity::entity_id) == Some(tab);
         let live = self.draft.iter().filter(|d| followed && d.dirty);
-        let parked = self.parked.iter().filter(|(t, _)| *t == tab);
+        let parked = self.parked.iter().filter(|(t, d)| *t == tab && !d.lost);
         live.chain(parked.map(|(_, d)| d))
             .map(|d| (d.editor.entity_id(), d.editor.read(cx).value()))
             .collect()
@@ -323,7 +324,8 @@ impl ValuePanel {
 
     /// Unapplied drafts held for every tab, live and parked.
     pub fn drafts_total(&self) -> usize {
-        usize::from(self.pinned().is_some()) + self.parked.len()
+        let parked = self.parked.iter().filter(|(_, d)| !d.lost);
+        usize::from(self.pinned().is_some()) + parked.count()
     }
 
     /// Forgets the draft parked for query tab `tab`, once that tab is gone.
@@ -333,11 +335,10 @@ impl ValuePanel {
 
     /// Forgets the drafts of query tab `tab` that the user agreed to lose, live or parked. The tab
     /// may be mid-update, so the panel looks at it again only later.
-    pub(crate) fn drop_drafts(&mut self, tab: EntityId, cx: &mut Context<Self>) {
+    pub(crate) fn forget_drafts(&mut self, tab: EntityId, cx: &mut Context<Self>) {
         self.drop_tab(tab);
         if self.tab.as_ref().map(Entity::entity_id) == Some(tab) {
-            self.draft = None;
-            self.key = None;
+            self.forget(cx);
         }
         let panel = cx.weak_entity();
         cx.defer(move |cx| {
@@ -345,8 +346,14 @@ impl ValuePanel {
         });
     }
 
-    // Tells the followed tab's model how many drafts sit on its rows, for the question it asks
-    // before new rows replace them.
+    /// Notes that the rows under query tab `tab`'s parked draft went, which the user was told.
+    pub(crate) fn lose_parked(&mut self, tab: EntityId) {
+        let gone = self.parked.iter_mut().filter(|(t, _)| *t == tab);
+        gone.for_each(|(_, d)| d.lost = true);
+    }
+
+    // Tells the followed tab's model which drafts sit on its rows, for the question it asks before
+    // new rows replace them.
     fn count_drafts(&self, cx: &mut Context<Self>) {
         let (Some(tab), Some(model)) = (&self.tab, self.followed_model(cx)) else {
             return;
@@ -354,7 +361,8 @@ impl ValuePanel {
         let (id, run) = (tab.entity_id(), rows_run(model.read(cx)));
         let live = self.draft.iter().filter(|d| d.dirty);
         let parked = (self.parked.iter()).filter_map(|(t, d)| (*t == id).then_some(d));
-        let drafts = live.chain(parked).filter(|d| d.run == run).count();
+        let names = live.chain(parked).filter(|d| d.run == run);
+        let drafts: Vec<_> = names.map(|d| d.name.clone()).collect();
         if model.read(cx).panel_drafts() != drafts {
             model.update(cx, |m, _| m.note_drafts(drafts));
         }
@@ -972,11 +980,9 @@ impl ValuePanel {
         // A changed draft holds the panel on its cell until a new run replaces the result.
         if let Some(d) = &self.draft
             && d.dirty
+            && self.followed_model(cx).map(|m| rows_run(m.read(cx))) == Some(d.run)
         {
-            if self.followed_model(cx).map(|m| rows_run(m.read(cx))) == Some(d.run) {
-                return self.notify_if_outside_changed(cx);
-            }
-            cx.emit(ValuePanelEvent::Dropped(d.name.clone()));
+            return self.notify_if_outside_changed(cx);
         }
         let unparked = self.unpark(cx);
         // A restored draft's cell stands in for the cursor's, so later notifies hold on it.
@@ -1144,6 +1150,7 @@ impl ValuePanel {
             opening,
             editor,
             dirty: false,
+            lost: false,
             check: DraftCheck::Fine,
             _changes: changes,
         });

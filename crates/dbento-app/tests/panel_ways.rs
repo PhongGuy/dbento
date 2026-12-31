@@ -2,12 +2,14 @@
 //! change or leave.
 use crate::browse_continue_view::expired_big;
 use crate::open_field_asks::{notice, open_cell, pane, question};
-use crate::support::{Opened, click_id, exec, label_of, launched, wait_prompt, wait_real};
+use crate::support::{
+    Opened, click_id, exec, label_of, launched, present, wait_idle, wait_prompt, wait_real,
+};
 use crate::value_panel::{browsing_v, draft, press, select, type_draft};
 use dbento_app::results_pane::CloseResults;
 use dbento_app::shell::Shell;
 use dbento_app::staged::GridRow;
-use dbento_app::tab_model::Fence;
+use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
 use dbento_core::{ExplainMode, RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
@@ -398,23 +400,155 @@ fn a_next_page_keeps_the_text(cx: &mut TestAppContext) {
     }
 }
 
-/// The commit's own run was never the user's to refuse, so it says what it drops.
+/// The commit's own run was never the user's to refuse, so it says what it drops, wherever the text
+/// is kept by then.
 #[gpui_kit::test]
 fn the_run_after_a_save_says_that_it_drops_the_text(cx: &mut TestAppContext) {
+    for place in ["open", "closed", "another tab"] {
+        let o = typed(cx, place == "closed");
+        let (m, tab) = (o.model(cx), active(cx, &o));
+        assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
+        let run = run_id(cx, &o);
+        assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+        wait_prompt(cx, &m);
+        if place == "another tab" {
+            act(cx, &o, |s, w, cx| s.new_tab(w, cx));
+            m.update(cx, |m, cx| m.commit(cx));
+        } else {
+            click_id(cx, o.win, "apply-commit");
+        }
+        wait_real(cx, "the run", |cx| {
+            m.read_with(cx, |m, _| m.run_id() != run && !m.running())
+        });
+        assert_eq!(notice(cx, &o).as_deref(), Some(GONE), "{place}");
+        let left = (question(cx, &o), texts_of(cx, &o, tab));
+        assert_eq!(left, (None, vec![]), "{place}");
+        act(cx, &o, |s, w, cx| s.activate(0, w, cx));
+        click_id(cx, o.win, "run-all");
+        assert_eq!(
+            question(cx, &o),
+            None,
+            "{place}: nothing is left to ask about"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_panel_whose_draft_was_discarded_shows_no_value_without_a_cell(cx: &mut TestAppContext) {
     let o = typed(cx, false);
-    let m = o.model(cx);
-    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
     let run = run_id(cx, &o);
-    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
-    wait_prompt(cx, &m);
-    click_id(cx, o.win, "apply-commit");
+    click_id(cx, o.win, "run-all");
+    click_id(cx, o.win, "discard-edits");
+    let m = o.model(cx);
     wait_real(cx, "the run", |cx| {
         m.read_with(cx, |m, _| m.run_id() != run && !m.running())
     });
-    assert_eq!((question(cx, &o), texts(cx, &o)), (None, vec![]));
-    assert_eq!(notice(cx, &o).as_deref(), Some(GONE));
-    click_id(cx, o.win, "run-all");
-    assert_eq!(question(cx, &o), None, "nothing is left to ask about");
+    let cell = pane(cx, &o).read_with(cx, |p, cx| p.cursor_cell(cx));
+    let shown = label_of(cx, o.win, "value-panel-count");
+    assert_eq!((cell, shown), (None, None));
+    assert!(present(cx, o.win, "value-panel-empty"), "it says so");
+}
+
+// The table's own text without its ORDER BY line still counts as this table to the explorer.
+#[gpui_kit::test]
+fn a_table_opened_again_over_edited_sql_asks_about_the_draft(cx: &mut TestAppContext) {
+    for parked in [false, true] {
+        let o = typed(cx, parked);
+        leave_browse(cx, &o);
+        act(cx, &o, |s, w, cx| {
+            let tab = s.tab().unwrap().clone();
+            tab.update(cx, |t, cx| t.set_sql("SELECT *\nFROM main.v", w, cx));
+        });
+        let run = run_id(cx, &o);
+        for keep in [true, false] {
+            o.open_relation(cx, "v", RelationKind::Table);
+            wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+            assert_eq!(question(cx, &o), Some(drops("Showing v")), "{parked}");
+            assert_eq!(texts(cx, &o), ["typed"], "{parked}");
+            click_id(
+                cx,
+                o.win,
+                if keep {
+                    "discard-keep"
+                } else {
+                    "discard-edits"
+                },
+            );
+            if keep {
+                let left = (texts(cx, &o), run_id(cx, &o));
+                assert_eq!(left, (vec!["typed".to_owned()], run), "{parked}");
+            }
+        }
+        o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
+        let left = (texts(cx, &o), question(cx, &o), notice(cx, &o));
+        assert_eq!(left, (vec![], None, None), "{parked}");
+    }
+}
+
+/// The reload after a column change waits for a changed text as it does for staged edits.
+#[gpui_kit::test]
+fn a_reload_after_a_column_change_waits_for_the_text(cx: &mut TestAppContext) {
+    for parked in [false, true] {
+        let o = expired_big(cx, None);
+        toggle(cx, &o);
+        select(cx, &o, 0, 1);
+        type_draft(cx, &o, "typed");
+        if parked {
+            toggle(cx, &o);
+        }
+        exec(&o.fx, "ALTER TABLE big ADD COLUMN extra TEXT");
+        let m = o.model(cx);
+        assert!(m.update(cx, |m, cx| m.load_on_scroll(0, cx)), "it loads");
+        wait_real(cx, "the page to end", |cx| {
+            m.read_with(cx, |m, _| !m.running() && m.notice().is_some())
+        });
+        let says = m.read_with(cx, |m, _| m.notice().map(str::to_owned));
+        assert_eq!(says.as_deref(), Some(COLUMNS_BLOCKED), "{parked}");
+        assert_eq!(texts(cx, &o), ["typed"], "{parked}");
+        click_id(cx, o.win, "run-all");
+        assert_eq!(question(cx, &o), Some(drops("Running")), "{parked}");
+        click_id(cx, o.win, "discard-edits");
+        wait_real(cx, "the fresh load", |cx| {
+            m.read_with(cx, |m, _| {
+                let first = m.results().first();
+                !m.running() && first.is_some_and(|r| r.store.columns().len() == 4)
+            })
+        });
+        assert_eq!(
+            (texts(cx, &o), question(cx, &o)),
+            (vec![], None),
+            "{parked}"
+        );
+    }
+}
+
+/// A commit whose own run waited for another table gives it up when that table is kept out.
+#[gpui_kit::test]
+fn keeping_another_table_out_after_a_commit_keeps_the_text(cx: &mut TestAppContext) {
+    let o = typed(cx, false);
+    exec(&o.fx, "CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "q", cx)), "stages");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, &m);
+    let run = run_id(cx, &o);
+    m.update(cx, |m, cx| {
+        m.load_target(rel("u"), cx);
+        m.commit(cx);
+    });
+    wait_real(cx, "the question", |cx| question(cx, &o).is_some());
+    wait_idle(cx, &m);
+    if question(cx, &o).is_some() {
+        click_id(cx, o.win, "discard-keep");
+    }
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        (texts(cx, &o), run_id(cx, &o)),
+        (vec!["typed".to_owned()], run)
+    );
 }
 
 const LINKS: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, note TEXT); \

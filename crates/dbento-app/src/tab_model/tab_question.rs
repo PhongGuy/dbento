@@ -4,7 +4,7 @@
 
 use gpui_kit::{Context, EntityId};
 
-use super::{Discard, TabModel};
+use super::{Discard, DraftsLost, TabModel};
 use crate::staged::{
     discard_drafts_title, discard_fields_title, discard_title, draft_detail, field_detail,
 };
@@ -51,20 +51,34 @@ impl TabModel {
         }
     }
 
-    /// Notes how many texts changed in the value panel and not applied sit on this tab's rows.
-    pub fn note_drafts(&mut self, drafts: usize) {
+    /// Notes the texts changed in the value panel and not applied that sit on this tab's rows, by
+    /// their columns' names as shown.
+    pub fn note_drafts(&mut self, drafts: Vec<String>) {
         self.panel_drafts = drafts;
     }
 
-    /// The value panel drafts on this tab's rows.
-    pub(crate) fn panel_drafts(&self) -> usize {
-        self.panel_drafts
+    /// The columns of the value panel drafts on this tab's rows.
+    pub(crate) fn panel_drafts(&self) -> &[String] {
+        &self.panel_drafts
+    }
+
+    /// Whether staged edits or value panel drafts hold the rows shown: whatever would replace them
+    /// unasked waits.
+    pub(super) fn holds_rows(&self) -> bool {
+        !self.edits.is_empty() || !self.panel_drafts.is_empty()
+    }
+
+    // New rows replace the ones the noted drafts sit on. Those agreed to are noted no more.
+    pub(super) fn lose_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.panel_drafts.is_empty() {
+            cx.emit(DraftsLost(std::mem::take(&mut self.panel_drafts)));
+        }
     }
 
     // How many value panel drafts `action` would drop.
     fn drafts_under(&self, action: &Discard) -> usize {
         if replaces_result(action) {
-            self.panel_drafts
+            self.panel_drafts.len()
         } else {
             0
         }
@@ -76,7 +90,7 @@ impl TabModel {
             self.editors.clear();
         }
         if replaces_result(action) {
-            self.panel_drafts = 0;
+            self.panel_drafts.clear();
         }
     }
 

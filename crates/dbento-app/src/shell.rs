@@ -105,7 +105,6 @@ use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
 use crate::recent_tabs::Recent;
-use crate::record_form::{ROWS_CHANGED, say_dropped};
 use crate::rename_secret::{
     Listed, OldList, Probed, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
     not_moved_text, probe_all, stays_line, still_renamed,
@@ -1076,20 +1075,13 @@ impl Shell {
             panel
         });
         // The X goes the rail's way, so it is saved alike.
-        let value_panel_events = cx.subscribe_in(
-            &value_panel,
-            window,
-            |this, _, event, window, cx| match event {
-                ValuePanelEvent::Close => {
-                    if this.dock == Dock::Value {
-                        this.toggle_value_panel(cx);
-                    }
+        let value_panel_events = cx.subscribe(&value_panel, |this, _, event, cx| match event {
+            ValuePanelEvent::Close => {
+                if this.dock == Dock::Value {
+                    this.toggle_value_panel(cx);
                 }
-                ValuePanelEvent::Dropped(column) => {
-                    say_dropped(column, ROWS_CHANGED, window, cx);
-                }
-            },
-        );
+            }
+        });
         // A walk ends on releasing Ctrl, and on any keystroke other than its own steps.
         let walk_keys = cx.observe_keystrokes(|this: &mut Shell, e, _, _| {
             let step = e.action.as_ref().is_some_and(|a| {

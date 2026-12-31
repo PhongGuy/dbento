@@ -48,7 +48,7 @@ impl Shell {
             return HopRoom::Staged;
         }
         let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
-        let drafts = model.read(cx).panel_drafts();
+        let drafts = model.read(cx).panel_drafts().len();
         let verb = showing(rel);
         let parts = [draft_detail(&verb, drafts), field_detail(&verb, &names)];
         let detail = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -67,7 +67,7 @@ impl Shell {
         self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
             let pane = tab.read(cx).results_pane().clone();
             pane.update(cx, |p, cx| p.discard_editors(w, cx));
-            tab.update(cx, |t, cx| t.drop_drafts(cx));
+            tab.update(cx, |t, cx| t.forget_panel_drafts(cx));
             again(s, w, cx);
         });
         HopRoom::Asked
