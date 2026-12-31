@@ -202,7 +202,7 @@ mod on_unix {
     use std::io::Write as _;
     use std::time::Duration;
 
-    use super::{ABORTED, aborted, leaves, left};
+    use super::{ABORTED, HOOK_WAIT, aborted, leaves, left};
     use crate::crash_hook::installed;
     use crate::exit_stop::{
         KillOnDrop, child_dir, finish, gone_within, pid_file, pid_within, prepared, spawn_child_of,
@@ -239,9 +239,12 @@ mod on_unix {
         let ended = f.run("crash_exit::on_unix", "child_with_a_full_stderr");
         aborted(&ended.status, "stderr was full");
         ended.within(ABORTED);
+        let took = ended.after_crash.unwrap();
+        assert!(took >= HOOK_WAIT, "it was not stuck: {took:?}");
         assert!(!left(f.path()), "the hook never came to its end");
         let text = f.report("").text();
         assert!(text.contains("tests/crash_exit.rs:"), "{text}");
+        assert!(text.contains("\nStack:\n  not available"), "{text}");
     }
 
     const DRAFT: &str = "abc-1";

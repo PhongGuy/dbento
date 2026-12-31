@@ -9,8 +9,9 @@ use dbento_app::{crash, exit};
 /// Longer than the hook may run, with room for a slow machine to start and reap the process.
 pub(crate) const ENDS: Duration = Duration::from_millis(3500);
 
-/// As `ENDS`, for a child that aborts: macOS lets its crash reporter look at the process first.
-pub(crate) const ABORTED: Duration = if cfg!(target_os = "macos") {
+/// As `ENDS`, for a child that aborts: macOS lets its crash reporter look at the process first, and
+/// Windows its Error Reporting, which gets every abort of std's.
+pub(crate) const ABORTED: Duration = if cfg!(any(target_os = "macos", windows)) {
     Duration::from_secs(10)
 } else {
     ENDS

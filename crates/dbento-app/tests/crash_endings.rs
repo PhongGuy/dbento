@@ -1,6 +1,4 @@
 //! The other ways a run ends: which of them leave a crash report, and that none of them hangs.
-#[cfg(unix)]
-use std::io::Write as _;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -8,8 +6,6 @@ use crate::crash_hook::ENDS;
 use crate::crash_hook::{ABORTED, installed};
 use crate::support::crash_child::{Folders, child, crashing, everything, first_panic, until};
 use dbento_app::crash;
-#[cfg(unix)]
-use dbento_app::crash::hook::HOOK_WAIT;
 use dbento_app::crash::writes::InFlight;
 
 /// A panic a task survives, on a thread with a telling name.
@@ -163,7 +159,8 @@ fn child_that_quits_while_a_crash_waits() {
         let mut names = files.map(|f| f.unwrap().path());
         names.any(|p| p.extension().is_some_and(|e| e == "json"))
     });
-    crash::hook::quit();
+    // A slow helper may still be naming the stack, so one quit's own wait can be too short.
+    until("the helper to handle the quit", crash::hook::quit);
     std::fs::write(dir.join("quit"), "").unwrap();
 }
 
@@ -203,37 +200,6 @@ fn an_abort_or_a_kill_is_not_called_a_crash() {
     running.0.kill().unwrap();
     running.end(f.path());
     assert!(f.crash_files("json").is_empty());
-}
-
-/// Fills stderr, whose reader never reads, and crashes with a thread stuck in it.
-#[cfg(unix)]
-#[test]
-fn child_with_a_stuck_stderr() {
-    let Some((dir, paths)) = child("child_with_a_stuck_stderr") else {
-        return;
-    };
-    installed(&paths);
-    std::thread::spawn(|| {
-        loop {
-            let _ = std::io::stderr().write_all(&[b'x'; 4096]);
-        }
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    crashing(&dir);
-    panic!("canary-payload");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_stuck_stderr_costs_the_stack_and_never_hangs() {
-    let f = Folders::new();
-    let ended = f.run("crash_endings", "child_with_a_stuck_stderr");
-    ended.within(ABORTED);
-    let took = ended.after_crash.unwrap();
-    assert!(took >= HOOK_WAIT, "it was not stuck: {took:?}");
-    let text = f.report(&ended.out).text();
-    assert!(text.contains("crash_endings.rs:"), "{text}");
-    assert!(text.contains("\nStack:\n  not available"), "{text}");
 }
 
 #[cfg(unix)]

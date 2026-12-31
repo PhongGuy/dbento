@@ -100,12 +100,13 @@ pub(crate) fn install(paths: Option<&AppPaths>) {
 
 /// Removes this run's report and lock, waiting briefly; nothing without an installed hook. The
 /// report of a background thread stays, as the app can quit while that thread has yet to abort.
-pub fn quit() {
-    let Some(helper) = HELPER.get() else { return };
+/// Says whether the helper got to it within the wait.
+pub fn quit() -> bool {
+    let Some(helper) = HELPER.get() else {
+        return false;
+    };
     let (reply, done) = sync_channel(1);
-    if helper.try_send(Message::Quit(reply)).is_ok() {
-        let _ = done.recv_timeout(QUIT_WAIT);
-    }
+    helper.try_send(Message::Quit(reply)).is_ok() && done.recv_timeout(QUIT_WAIT).is_ok()
 }
 
 fn on_panic(info: &PanicHookInfo<'_>, previous: &dyn Fn(&PanicHookInfo<'_>)) {
