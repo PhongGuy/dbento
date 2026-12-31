@@ -92,6 +92,7 @@ pub use env_targets::{
     EnvTarget, EnvTargets, EnvUse, FileEnvTargets, MemoryEnvTargets, TargetDigest, env_target_fix,
     pin_env_target, pinned_env_uses, refused_env_uses,
 };
+pub mod crash;
 pub mod paths;
 pub use paths::StatePaths;
 
