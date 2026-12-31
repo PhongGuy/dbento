@@ -27,11 +27,18 @@ test_path_test_exists() {
 }
 
 # The update scenario must run the installer the way the in-app updater does, so its switches
-# are read from hand_off_installer and must match the scenario's, in order.
+# are read from hand_off_installer and must match the scenario's, in order. A switch named by a
+# constant is looked up in the update module.
 test_update_scenario_uses_the_updaters_switches() {
-  local apply=$ROOT/crates/dbento-core/src/update/apply.rs want got
-  want=$(sed -n '/fn hand_off_installer/,/^}/{/let args = vec!\[/p}' "$apply" | { grep -oE 'OsString::from\("[^"]*"\)' || true; } \
-    | sed -E 's/OsString::from\("([^"]*)"\)/\1/' | tr '\n' ' ')
+  local update=$ROOT/crates/dbento-core/src/update arg value want='' got
+  while read -r arg; do
+    value=$arg
+    [[ $arg == '"'* ]] || value=$(sed -n "s/^const $arg: &str = \(\"[^\"]*\"\);\$/\1/p" "$update/mod.rs")
+    [[ -n $value ]] || { fail "the switch $arg of hand_off_installer has no value in update/mod.rs"; return 0; }
+    value=${value#\"}
+    want+="${value%\"} "
+  done < <(sed -n '/fn hand_off_installer/,/^}/{/let args = vec!\[/p}' "$update/apply.rs" \
+    | { grep -oE 'OsString::from\([^)]*\)' || true; } | sed -E 's/OsString::from\((.*)\)/\1/')
   [[ -n $want ]] || { fail "no installer switches found in hand_off_installer"; return 0; }
   [[ -f $TEST ]] || return 0
   got=$(sed -n 's/^\$UpdaterArgs = @(\(.*\))$/\1/p' "$TEST" | { grep -oE "'[^']*'" || true; } | tr -d "'" | tr '\n' ' ')

@@ -119,6 +119,21 @@ fn download_and_restart_shows_progress(cx: &mut TestAppContext) {
     );
 }
 
+// Checking and unpacking come after the last byte.
+#[gpui_kit::test]
+fn a_finished_download_says_that_it_is_being_prepared(cx: &mut TestAppContext) {
+    let whole: Stager = Rc::new(|cx: &mut App, _v: String, mut progress: Progress| {
+        progress(10, 10);
+        cx.background_spawn(futures_util::future::pending::<Result<Prepared, String>>())
+    });
+    let o = open(cx, Some(whole));
+    click_id(cx, o.win, "update-install");
+    assert_eq!(
+        label_of(cx, o.win, "update-progress").as_deref(),
+        Some("Preparing the update")
+    );
+}
+
 #[gpui_kit::test]
 fn an_armed_release_says_when_it_installs_and_can_be_cancelled(cx: &mut TestAppContext) {
     let o = open(cx, Some(ready()));
