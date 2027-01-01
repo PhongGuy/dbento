@@ -1093,6 +1093,34 @@ fn a_describe_that_did_not_finish_is_tried_by_the_next_run(cx: &mut TestAppConte
     }
 }
 
+/// A save names the connection it was started on, whatever the file says by the time it lands.
+#[gpui_kit::test]
+fn a_save_warns_of_production_as_it_was_when_it_started(cx: &mut TestAppContext) {
+    for (before, after) in [("color = \"red\"", ""), ("", "color = \"red\"")] {
+        let fx = fixture(T, before);
+        let other = fixture("", after);
+        let m = ready(cx, &fx, "t");
+        stage(cx, &m);
+        let ws = Arc::clone(&other.ws);
+        m.update(cx, |m, cx| {
+            assert!(m.save(cx));
+            drop(m.reconnect(ws, cx));
+        });
+        wait_prompt(cx, &m);
+        let prompt = m.read_with(cx, |m, _| m.apply_prompt().cloned()).unwrap();
+        let red = !before.is_empty();
+        assert_eq!(prompt.production, red);
+        assert_eq!(
+            prompt.title.ends_with("on production 'lite'"),
+            red,
+            "{}",
+            prompt.title
+        );
+        m.update(cx, |m, cx| m.rollback(cx));
+        wait_idle(cx, &m);
+    }
+}
+
 /// A tab on two of `rel`'s rows, read to their cap under `set`.
 fn capped_under(
     cx: &mut TestAppContext,

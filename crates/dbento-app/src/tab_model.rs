@@ -4847,7 +4847,12 @@ impl TabModel {
                 return;
             }
         };
-        let title = staged::prompt_title(state.target().relation());
+        // Settled now: a reconnect before the save lands may change what the file says.
+        let production = self.is_production();
+        let mut title = staged::prompt_title(state.target().relation());
+        if production {
+            title.push_str(&staged::on_production(&self.spec.connection));
+        }
         let sql = staged::preview(&render_sql(&batch));
         self.save_rows = rows;
         self.save = SaveState::Applying;
@@ -4896,11 +4901,18 @@ impl TabModel {
         });
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |m, cx| m.applied(result, title, sql, cx));
+            let _ = this.update(cx, |m, cx| m.applied(result, title, production, sql, cx));
         }));
     }
 
-    fn applied(&mut self, result: ApplyResult, title: String, sql: String, cx: &mut Context<Self>) {
+    fn applied(
+        &mut self,
+        result: ApplyResult,
+        title: String,
+        production: bool,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) {
         self.save = SaveState::Idle;
         match result {
             // Nobody is left to answer a closed tab's prompt, so its transaction ends here.
@@ -4909,12 +4921,7 @@ impl TabModel {
             }
             Ok(Ok(applied)) => {
                 self.prompts += 1;
-                let production = self.is_production();
-                let mut title = title;
                 let detail = staged::prompt_detail(applied.affected());
-                if production {
-                    title.push_str(&staged::on_production(&self.spec.connection));
-                }
                 self.prompt = Some(ApplyPrompt {
                     id: self.prompts,
                     title,
