@@ -496,6 +496,14 @@ async fn mysql_and_mariadb_find_what_the_field_finds() {
                     &["1", "2"],
                     &[],
                 ),
+                // By collation `ß` is `ss` and case does not count; by bytes small letters are last.
+                (
+                    "SELECT id, name FROM t",
+                    "name",
+                    ">STRASSE",
+                    &["3"],
+                    &["1", "2", "3"],
+                ),
                 ("SELECT id, tag FROM t", "tag", "ANN", &[], &["1", "3"]),
                 ("SELECT id, tm FROM t", "tm", "=14:30", &["1"], &[]),
             ],

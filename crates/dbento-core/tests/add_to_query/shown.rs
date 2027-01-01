@@ -24,7 +24,7 @@ async fn a_double_compares_as_the_number_shown() {
         ] {
             let w = whole(&mut s, sql).await;
             assert_eq!(w.columns[1].type_name(), "DOUBLE", "{label}: {sql}");
-            every_value(&mut s, e, &label, sql, &[]).await;
+            every_value(&mut s, e, &label, sql, &[], &[]).await;
         }
         let plain = "SELECT id, q FROM dd";
         finds(
@@ -101,7 +101,7 @@ async fn a_mariadb_uuid_or_address_reads_as_the_text_shown() {
         .await;
         let mut s = fx.session(SessionOptions::default()).await;
         let all = "SELECT * FROM a";
-        every_value(&mut s, Engine::Mysql, &label, all, &[]).await;
+        every_value(&mut s, Engine::Mysql, &label, all, &[], &[]).await;
         finds(
             &mut s,
             Engine::Mysql,
@@ -243,6 +243,9 @@ async fn sqlite_finds_a_real_by_the_number_shown() {
             // A part of the number, and a zero with a sign, are only found as SQLite writes them.
             (all, "u", "e16", &["8"], &["2", "8"]),
             (all, "u", "-0.0", &[], &["6"]),
+            // A date column compares the text SQLite makes of a number.
+            (all, "d", "=1e300", &[], &["1"]),
+            (all, "d", "=10000000000000000.0", &[], &["2", "5", "8"]),
         ],
     )
     .await;
@@ -289,6 +292,14 @@ async fn a_sqlite_text_or_date_column_compares_a_number_as_its_text() {
         "sqlite",
         &[
             (mixed, "nc", "=ab", &["1"], &[]),
+            (
+                mixed,
+                "t",
+                ">10",
+                &["1", "11", "12", "13", "2"],
+                &["1", "2"],
+            ),
+            (mixed, "d", "=5.0", &[], &["11"]),
             (mixed, "rt", "=ab", &["1"], &[]),
         ],
     )

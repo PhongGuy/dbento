@@ -1,10 +1,25 @@
 //! Every type of each engine, compared by every operator with each value it shows.
 use super::*;
 
+/// The operators of a filter, a search among them.
+const OPS: [&str; 7] = ["", "=", "!=", ">", ">=", "<", "<="];
+
+/// What `refused` lists for a column without an order, one that can only be searched, and bytes.
+const NO_ORDER: &str = "> >= < <=";
+const SEARCH_ONLY: &str = "= != > >= < <=";
+const ALL: &str = "search = != > >= < <=";
+
 /// Asserts that on each column of `types` every comparison with a shown value, and a search for it,
-/// finds the field's rows, and that exactly the columns `searched` take no comparison.
-async fn every_operator(s: &mut Session, engine: Engine, label: &str, searched: &[&str]) {
-    every_value(s, engine, label, "SELECT * FROM types", searched).await;
+/// finds the field's rows, and that exactly the columns `searched` take no comparison. `refused`
+/// lists each column with the operators it refuses with some shown value, `search` for none.
+async fn every_operator(
+    s: &mut Session,
+    engine: Engine,
+    label: &str,
+    searched: &[&str],
+    refused: &[(&str, &str)],
+) {
+    every_value(s, engine, label, "SELECT * FROM types", searched, refused).await;
 }
 
 /// The same on each column of `sql`.
@@ -14,22 +29,41 @@ pub(super) async fn every_value(
     label: &str,
     sql: &str,
     searched: &[&str],
+    refused: &[(&str, &str)],
 ) {
     let w = whole(s, sql).await;
-    let mut refused = Vec::new();
+    let mut never_compared = Vec::new();
+    let mut refusals = Vec::new();
     for (col, column) in w.columns.iter().enumerate() {
-        let shown = w.rows.iter().filter_map(|r| match &r[col].cell {
-            Cell::Text(t) => Some(t),
-            Cell::Null | Cell::Bytes(_) => None,
-        });
+        let name = column.name();
+        let mut shown: Vec<&str> = w
+            .rows
+            .iter()
+            .filter_map(|r| match &r[col].cell {
+                Cell::Text(t) => Some(t.as_str()),
+                Cell::Null | Cell::Bytes(_) => None,
+            })
+            .collect();
+        // Bytes show no text, and a text must be refused there all the same.
+        if shown.is_empty() {
+            shown.push("x");
+        }
         let mut compared = false;
+        let mut refuses = [false; OPS.len()];
         for value in shown {
-            for op in ["", "=", "!=", ">", ">=", "<", "<="] {
-                let filter = format!("{op}\"{}\"", value.replace('"', "\"\""));
-                let name = column.name();
-                let Ok(text) = add_to_query(engine, sql, w.writes, &w.columns, &[(col, &filter)])
-                else {
+            for (at, op) in OPS.iter().enumerate() {
+                // Without an operator an empty text is no filter.
+                if op.is_empty() && value.is_empty() {
                     continue;
+                }
+                let filter = format!("{op}\"{}\"", value.replace('"', "\"\""));
+                let text = match add_to_query(engine, sql, w.writes, &w.columns, &[(col, &filter)])
+                {
+                    Ok(text) => text,
+                    Err(_) => {
+                        refuses[at] = true;
+                        continue;
+                    }
                 };
                 compared |= !op.is_empty();
                 let got = cells(typed_rows(s, &text, None).await);
@@ -38,10 +72,19 @@ pub(super) async fn every_value(
             }
         }
         if !compared {
-            refused.push(column.name());
+            never_compared.push(name);
+        }
+        let ops: Vec<&str> = (OPS.iter().zip(refuses))
+            .filter(|(_, refused)| *refused)
+            .map(|(op, _)| if op.is_empty() { "search" } else { op })
+            .collect();
+        if !ops.is_empty() {
+            refusals.push((name, ops.join(" ")));
         }
     }
-    assert_eq!(refused, searched, "{label}");
+    assert_eq!(never_compared, searched, "{label}");
+    let refusals: Vec<_> = refusals.iter().map(|(n, o)| (*n, o.as_str())).collect();
+    assert_eq!(refusals, refused, "{label}");
 }
 
 #[tokio::test]
@@ -70,7 +113,29 @@ async fn each_postgres_type_finds_what_the_field_finds() {
     fx.db.admin().await.batch_execute(setup).await.unwrap();
     let mut s = fx.session(SessionOptions::default()).await;
     let searched = ["ttz", "j", "js", "iv", "ar", "e", "mo", "bi", "ma", "by"];
-    every_operator(&mut s, Engine::Postgres, "pg", &searched).await;
+    every_operator(
+        &mut s,
+        Engine::Postgres,
+        "pg",
+        &searched,
+        &[
+            ("b", NO_ORDER),
+            ("tm", NO_ORDER),
+            ("ip", NO_ORDER),
+            ("ci", NO_ORDER),
+            ("ttz", SEARCH_ONLY),
+            ("j", SEARCH_ONLY),
+            ("js", SEARCH_ONLY),
+            ("iv", SEARCH_ONLY),
+            ("ar", SEARCH_ONLY),
+            ("e", SEARCH_ONLY),
+            ("mo", SEARCH_ONLY),
+            ("bi", SEARCH_ONLY),
+            ("ma", SEARCH_ONLY),
+            ("by", ALL),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -84,7 +149,14 @@ async fn each_sqlite_type_finds_what_the_field_finds() {
           (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
     let fx = sqlite_fixture(setup, "");
     let mut s = fx.session(SessionOptions::default()).await;
-    every_operator(&mut s, Engine::Sqlite, "sqlite", &["x"]).await;
+    every_operator(
+        &mut s,
+        Engine::Sqlite,
+        "sqlite",
+        &["x"],
+        &[("b", NO_ORDER), ("tm", NO_ORDER), ("x", ALL)],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,6 +177,21 @@ async fn each_mysql_and_mariadb_type_finds_what_the_field_finds() {
     for (label, fx) in my_fixtures("").await {
         fx.exec(setup).await;
         let mut s = fx.session(SessionOptions::default()).await;
-        every_operator(&mut s, Engine::Mysql, &label, &["f", "e", "st", "b", "vb"]).await;
+        every_operator(
+            &mut s,
+            Engine::Mysql,
+            &label,
+            &["f", "e", "st", "b", "vb"],
+            &[
+                ("tm", NO_ORDER),
+                ("t2", NO_ORDER),
+                ("f", ALL),
+                ("e", SEARCH_ONLY),
+                ("st", SEARCH_ONLY),
+                ("b", ALL),
+                ("vb", ALL),
+            ],
+        )
+        .await;
     }
 }
