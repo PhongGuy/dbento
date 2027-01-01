@@ -5001,7 +5001,7 @@ impl TabModel {
                         }
                         // Also for a run started meanwhile, which may have read the rows before
                         // the commit: nothing tells.
-                        m.behind = Some(Behind::Commit);
+                        let before = m.behind.replace(Behind::Commit);
                         // A table that waited for these edits shows now, in place of a re-run. One
                         // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
@@ -5015,9 +5015,13 @@ impl TabModel {
                                 m.notice = Some(ROWS_BEFORE_COMMIT.into());
                             }
                         } else if let Some(state) = m.browse.clone() {
-                            m.kept_next = kept;
-                            m.keep_next = true;
-                            m.count_next = m.results.first().and_then(|r| match r.count {
+                            // The re-run of a connection changed meanwhile reads another place,
+                            // which the saved rows and their count say nothing of.
+                            let moved = before == Some(Behind::Connection);
+                            m.kept_next = if moved { Vec::new() } else { kept };
+                            m.keep_next = !moved;
+                            let counted = m.results.first().filter(|_| !moved);
+                            m.count_next = counted.and_then(|r| match r.count {
                                 CountState::Done {
                                     rows,
                                     extra_results,

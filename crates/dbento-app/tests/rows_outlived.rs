@@ -8,7 +8,7 @@ use crate::support::{
 use dbento_app::browse::BrowseEvent;
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, SETTINGS_LOST, StatementEnd};
 use dbento_app::tab_model::{
-    ROWS_FROM_BLOCK, ROWS_FROM_OLD_SETTINGS, ROWS_SAVE_UNKNOWN, SaveState, TabModel,
+    CountState, ROWS_FROM_BLOCK, ROWS_FROM_OLD_SETTINGS, ROWS_SAVE_UNKNOWN, SaveState, TabModel,
 };
 use dbento_app::txn::{
     COMMIT_UNCONFIRMED, IDLE_ROLLED_BACK, ROWS_IN_OPEN_TXN, SAVE_IN_TXN, TXN_TICK, TxnOutcome,
@@ -1287,4 +1287,62 @@ fn rows_of_a_changed_session_whose_runner_stopped_take_no_save(cx: &mut TestAppC
     run_table(cx, &m);
     saves_after_a_run(cx, &m);
     assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+/// A save begun before the connection moved commits where it began; its count and its rows say
+/// nothing of the table the tab shows next, be that described at once or only by a later run.
+#[gpui_kit::test]
+fn a_commit_carries_nothing_over_to_a_moved_connection(cx: &mut TestAppContext) {
+    const ROWS: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT); \
+        INSERT INTO t VALUES (7, 'seventh', 'n');";
+    for found in [true, false] {
+        let fx = fixture(&format!("{T} INSERT INTO t VALUES (3, 'third', 'n');"), "");
+        let m = ready(cx, &fx, "t");
+        m.update(cx, |m, _| m.set_max_rows(Some(2)));
+        run_table(cx, &m);
+        assert!(m.update(cx, |m, cx| m.start_count(0, cx)), "counts");
+        wait_real(cx, "the count", |cx| {
+            m.read_with(cx, |m, _| {
+                matches!(m.results()[0].count, CountState::Done { .. }) && !m.running()
+            })
+        });
+        stage(cx, &m);
+        assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+        wait_prompt(cx, &m);
+        let b = moved(
+            &fx,
+            if found {
+                ROWS
+            } else {
+                "CREATE TABLE other(id)"
+            },
+        );
+        reconnect(cx, &m, b);
+        m.update(cx, |m, cx| m.commit(cx));
+        let settled = |cx: &mut TestAppContext| {
+            wait_idle(cx, &m);
+            wait_real(cx, "the table", |cx| {
+                m.read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+            });
+        };
+        settled(cx);
+        assert_eq!(value_of(&fx, "t", "note", 1), "typed", "where it began");
+        if !found {
+            rusqlite::Connection::open(fx.dir.path().join("data/b.db"))
+                .unwrap()
+                .execute_batch(ROWS)
+                .unwrap();
+            m.update(cx, |m, cx| m.apply_filter("id > 0", cx));
+            settled(cx);
+        }
+        assert_eq!(name(cx, &m, 0).as_deref(), Some("seventh"), "{found}");
+        m.read_with(cx, |m, _| {
+            let count = &m.results()[0].count;
+            let kept: Vec<_> = m.kept_rows().iter().map(|k| &k.label).collect();
+            assert!(
+                matches!(count, CountState::Idle) && kept.is_empty(),
+                "{found}: {count:?}, {kept:?}"
+            );
+        });
+    }
 }
