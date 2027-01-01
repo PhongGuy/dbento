@@ -399,3 +399,38 @@ fn a_bracketed_name_that_hides_a_lock_is_never_classified_as_a_read() {
         assert_eq!(got, Err(Refused::MayWrite), "{sql}");
     }
 }
+
+#[test]
+fn a_bracket_a_mariadb_mode_reads_as_a_quote_is_refused() {
+    for sql in [
+        "SELECT 1 AS [a#b] FROM t FOR UPDATE",
+        "SELECT 1 AS [a-- b] FROM t FOR UPDATE",
+        "SELECT 1 AS [id] FROM t",
+        "SELECT 1 AS id FROM t WHERE a] = 1",
+    ] {
+        assert_eq!(wrap(Engine::Mysql, sql), Err(Refused::Unreadable), "{sql}");
+    }
+    for sql in [
+        "SELECT '[a#b]' AS id, \"[\" FROM t",
+        "SELECT `[a#b]` AS id FROM t",
+        "SELECT id /* [a#b] */ FROM t # [",
+    ] {
+        assert!(wrap(Engine::Mysql, sql).is_ok(), "{sql}");
+    }
+    assert!(wrap(Engine::Postgres, "SELECT a[1] AS id FROM t").is_ok());
+    assert!(wrap(Engine::Sqlite, "SELECT a AS [id] FROM t").is_ok());
+}
+
+#[test]
+fn a_mysql_number_that_runs_into_an_unfinished_exponent_is_refused() {
+    for sql in [
+        "SELECT 1e1.5e-- 3 AS id FROM t FOR UPDATE",
+        "SELECT 1e1.e-- 3 AS id FROM t FOR UPDATE",
+        "SELECT 1E1.5E-- 3 AS id FROM t",
+    ] {
+        assert_eq!(wrap(Engine::Mysql, sql), Err(Refused::Unreadable), "{sql}");
+    }
+    for sql in ["SELECT 1t.name AS id FROM 1t", "SELECT 1e1.5e3 AS id"] {
+        assert!(wrap(Engine::Mysql, sql).is_ok(), "{sql}");
+    }
+}

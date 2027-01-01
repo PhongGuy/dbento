@@ -70,18 +70,22 @@ pub(super) fn settled(engine: Engine, sql: &str) -> Option<Vec<Tok>> {
 
 /// Whether servers may see other tokens than this one. Some take a control character for a space
 /// and others do not, and MySQL drops an exponent without digits together with the sign after it,
-/// so that `1.e-- 3` holds no comment.
+/// so that `1.e-- 3` holds no comment. In one MariaDB mode brackets quote a name, and a `#` in it
+/// opens no comment.
 fn read_apart(engine: Engine, kind: LexKind, text: &str) -> bool {
     let quoted = is_comment(kind) || matches!(kind, LexKind::String | LexKind::QuotedIdent);
     let control = |b: u8| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r');
+    // MySQL may split a token with more than one exponent or dot, so only its last part counts.
     let unfinished = |number: &str| {
-        number.ends_with('.')
-            || (number.contains('.') && number.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        number
+            .rsplit_once('.')
+            .is_some_and(|(_, digits)| digits.bytes().all(|b| b.is_ascii_digit()))
     };
     (!quoted && text.bytes().any(control))
         || (engine == Engine::Mysql
-            && kind == LexKind::Number
-            && text.strip_suffix(['e', 'E']).is_some_and(unfinished))
+            && ((kind == LexKind::Punct && matches!(text, "[" | "]"))
+                || (kind == LexKind::Number
+                    && text.strip_suffix(['e', 'E']).is_some_and(unfinished))))
 }
 
 /// A token that is neither space nor comment.
