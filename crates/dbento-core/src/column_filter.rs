@@ -972,6 +972,11 @@ impl OwnedNumber {
     }
 }
 
+/// Whether a filter reads `text` as an infinity or NaN, in any spelling.
+pub(crate) fn reads_not_finite(text: &str) -> bool {
+    Number::parse(text).is_some_and(|n| n.class != 0)
+}
+
 /// A signed exponent; one too large to hold is pinned to the largest that is.
 fn power(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);

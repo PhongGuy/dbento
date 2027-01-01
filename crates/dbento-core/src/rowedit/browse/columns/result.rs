@@ -4,7 +4,7 @@ use tokio_postgres::types::Type;
 
 use super::{Kind, mysql_base, written};
 use crate::column_filter::{
-    CellTest, CmpOp, ColumnTest, FilterTextError as Bad, parse_column_filter,
+    CellTest, CmpOp, ColumnTest, FilterTextError as Bad, parse_column_filter, reads_not_finite,
 };
 use crate::introspect::quote_ident;
 use crate::rowedit::EditColumn;
@@ -64,6 +64,10 @@ pub(crate) fn result_condition(
             Kind::sqlite(declared),
             Kind::Text | Kind::LiteDate | Kind::LiteTime
         );
+    // SQLite has no literal for these, and as a text one would equal no stored number.
+    if stored && matches!(&test, ColumnTest::Cmp(_, value) if reads_not_finite(value)) {
+        return Err(ResultRefusal::Text(Bad::NotANumber));
+    }
     let type_name = if stored { "" } else { declared };
     let sign = if stored { "+" } else { "" };
     let term = format!("{sign}q.{}", quote_ident(engine, column.name()));
@@ -182,6 +186,33 @@ mod tests {
                 ("BLOB", None, "=x", Err(bad(Bad::Bytes))),
                 ("BLOB", None, "!null", Ok("+q.c IS NOT NULL")),
             ],
+        );
+    }
+
+    #[test]
+    fn sqlite_refuses_what_is_no_finite_number_where_it_compares_what_is_stored() {
+        let refused = Err(bad(Bad::NotANumber));
+        check(
+            Engine::Sqlite,
+            &[
+                ("REAL", None, "inf", refused),
+                ("REAL", None, "=inf", refused),
+                ("REAL", None, ">-inf", refused),
+                ("REAL", None, "!=Infinity", refused),
+                ("REAL", None, "<+INF", refused),
+                ("REAL", None, "=NaN", refused),
+                ("REAL", None, "=-nan", refused),
+                ("REAL", None, "!null", Ok("+q.c IS NOT NULL")),
+                ("", None, "=inf", refused),
+                ("", None, "inf", Ok("+q.c LIKE '%inf%' ESCAPE '!'")),
+                ("", None, "=info", Ok("+q.c = 'info'")),
+                ("TEXT", None, "=inf", Ok("q.c = 'inf'")),
+                ("DATE", None, "=inf", Ok("q.c = 'inf'")),
+            ],
+        );
+        check(
+            Engine::Postgres,
+            &[("float8", Some(701), "=inf", Ok("q.c = 'inf'"))],
         );
     }
 
