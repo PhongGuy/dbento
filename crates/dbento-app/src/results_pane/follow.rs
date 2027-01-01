@@ -112,8 +112,8 @@ pub fn row_pitch(list: &UniformListScrollHandle, drawn: usize) -> Option<f32> {
     (drawn > 0).then(|| f32::from(size.contents.height) / drawn as f32)
 }
 
-/// What fixes which row each table row shows, save for rows that land: the run, the result, its
-/// local sort, its filter and how many rows are inserted.
+/// What fixes which row each table row shows, save for rows that land: the fresh run (a further
+/// page is not one), the result, its local sort, its filter and how many rows are inserted.
 type RowLayout = (u64, usize, Option<(usize, bool)>, Option<u64>, usize);
 
 /// The shown rows as the pane last took note of them.
@@ -138,7 +138,7 @@ impl ResultsPane {
         let m = self.model.read(cx);
         let sort = (m.results().get(stmt)).and_then(|r| r.store.local_sort());
         let inserted = m.edits().inserted();
-        (m.run_id(), stmt, sort, filter_mark(m, stmt), inserted)
+        (m.fresh_run().0, stmt, sort, filter_mark(m, stmt), inserted)
     }
 
     /// The inserted rows above the loaded ones of the shown result.

@@ -1075,7 +1075,8 @@ pub struct ResultsPane {
     table: Entity<TableState<ResultsDelegate>>,
     /// The result tab the user picked in this run; `None` follows [`shown`].
     selected: Option<usize>,
-    /// The run, result index, column count and whether it has rows the table's columns were built for.
+    /// The fresh run, result index, column count and whether it has rows the table's columns were
+    /// built for. A further page is a run of its own but leaves the rows, so `run_id` would not do.
     built: Option<(u64, usize, usize, bool)>,
     /// The column view the table's columns were built with.
     built_view: Option<ColumnView>,
@@ -1462,7 +1463,7 @@ impl ResultsPane {
     /// ignored even before `sync` clears it, so a frame drawn first never indexes a new run by it.
     pub fn displayed(&self, cx: &App) -> Option<usize> {
         let m = self.model.read(cx);
-        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        let current = self.built.is_some_and(|(run, ..)| run == m.fresh_run().0);
         displayed(m.results(), self.selected.filter(|_| current))
     }
 
@@ -1470,7 +1471,7 @@ impl ResultsPane {
     /// has no columns, as a write's.
     pub fn subject(&self, cx: &App) -> Option<usize> {
         let m = self.model.read(cx);
-        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        let current = self.built.is_some_and(|(run, ..)| run == m.fresh_run().0);
         body_subject(m.results(), self.selected.filter(|_| current))
     }
 
@@ -3223,7 +3224,7 @@ impl ResultsPane {
         }
         let m = self.model.read(cx);
         // A pick belongs to the run it was made in; a new run falls back to `shown`.
-        if self.built.is_some_and(|(run, ..)| run != m.run_id()) {
+        if self.built.is_some_and(|(run, ..)| run != fresh) {
             self.selected = None;
         }
         // A picked result that was closed gives way to the next open one, else the one before it.
@@ -3243,7 +3244,7 @@ impl ResultsPane {
         // Rows arriving flips the last field once, which re-sizes columns from the first batch.
         let key = displayed(m.results(), self.selected).map(|ix| {
             let store = &m.results()[ix].store;
-            (m.run_id(), ix, store.columns().len(), store.rows() > 0)
+            (fresh, ix, store.columns().len(), store.rows() > 0)
         });
         // The menu acts on the run and result it opened over, so either changing closes it.
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
