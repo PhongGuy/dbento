@@ -542,8 +542,9 @@ the OS keychain under the connection's name, or a derived child's parent, tied t
 connection's target with `ai.user` as the account, so a changed `ai.user`, host or port does not
 reuse it. When the keychain has none it is read from `DBENTO_AI_PASSWORD_<NAME>`, named like the
 proxy variable. It is required: without it an AI session refuses to connect rather than log in
-any other way. A `secret = "none"` connection's AI login takes no password. Renaming a
-connection does not move the AI password; store it again under the new name.
+any other way. A `secret = "none"` connection's AI login takes no password. After a
+rename, the app moves the AI password along with the connection's other secrets; without the app,
+store it again under the new name.
 
 The full MongoDB driver syntax check is not part of the format: Dbento runs it when it connects
 and when it saves a connection, so a malformed but secret-free uri fails that one connection only.

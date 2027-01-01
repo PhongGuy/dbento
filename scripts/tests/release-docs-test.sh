@@ -156,7 +156,7 @@ test_release_notes_explain_updates() {
   section=$(awk '/^## Updates$/ { on = 1; next } /^## / { on = 0 } on' "$notes")
   [[ -n $section ]] || { fail "release-notes.md has no Updates section"; return 0; }
   grep -qF 'checks GitHub once a day' <<<"$section" || fail "Updates does not say how often Dbento checks"
-  grep -qF 'Check for updates' <<<"$section" || fail "Updates does not say how to turn the check off"
+  grep -qF 'Check automatically' <<<"$section" || fail "Updates does not say how to turn the check off"
   grep -qiF 'keychain' <<<"$section" || fail "Updates does not warn about the macOS keychain prompt"
   if grep -qF 'does not update itself' <<<"$section"; then fail "Updates still says Dbento does not update itself"; fi
 }

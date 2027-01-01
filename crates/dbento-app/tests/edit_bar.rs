@@ -1,8 +1,13 @@
 //! The pending bar, the apply prompt and the rejection banner of a browse tab.
-use crate::support::{Opened, edit_target, label_of, launched, present, wait_real, wait_unlocked};
+use crate::conflict_actions::reconnect_elsewhere;
+use crate::support::{
+    Opened, edit_target, has_tip, label_of, launched, present, resize, wait_real, wait_unlocked,
+};
 use dbento_app::results_pane::save_label;
-use dbento_app::tab_model::SaveState;
-use dbento_core::{Change, EditBatch, EditValue, RelationKind, RowKey, render_sql};
+use dbento_app::runner::Event;
+use dbento_app::tab_model::{Fence, ROWS_FROM_OLD_SETTINGS, SaveState, fence_text};
+use dbento_app::txn::SAVE_IN_TXN;
+use dbento_core::{Change, EditBatch, EditValue, RelationKind, RowKey, TxnState, render_sql};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -175,4 +180,75 @@ fn the_save_button_stages_the_open_editor_first(cx: &mut TestAppContext) {
     assert_eq!(pane.read_with(cx, |p, _| p.editing()), None);
     wait_real(cx, "the prompt", |cx| present(cx, o.win, "confirm-dialog"));
     click(cx, &o, "apply-rollback");
+}
+
+/// Save's name beside its keys, as its tooltip shows while nothing stands in its way.
+const USUAL: &str = "Save and its keys";
+/// What Save says under the pointer in a window `width` wide.
+fn save_tip(cx: &mut TestAppContext, o: &Opened, width: f32) -> Option<String> {
+    resize(cx, o, width);
+    if !has_tip(cx, o, "save-edits") {
+        return None;
+    }
+    if present(cx, o.win, "tooltip-keys-chip") {
+        return Some(USUAL.to_owned());
+    }
+    label_of(cx, o.win, "tooltip-text")
+}
+const WIDE: f32 = 1_600.;
+const SLIM: f32 = 480.;
+
+#[gpui_kit::test]
+fn a_save_that_is_off_says_why(cx: &mut TestAppContext) {
+    let o = t(cx);
+    let m = o.model(cx);
+    reconnect_elsewhere(cx, &o.fx, &m);
+    assert_eq!(save_tip(cx, &o, WIDE), None, "nothing is staged");
+    assert_eq!(save_tip(cx, &o, SLIM).as_deref(), Some(USUAL));
+    stage_z(cx, &o);
+    for width in [WIDE, SLIM] {
+        let tip = save_tip(cx, &o, width);
+        assert_eq!(tip.as_deref(), Some(ROWS_FROM_OLD_SETTINGS), "{width}");
+        o.assert_inert(cx, "save-edits");
+    }
+}
+
+#[gpui_kit::test]
+fn save_is_off_under_the_fence_and_says_why(cx: &mut TestAppContext) {
+    let o = t(cx);
+    stage_z(cx, &o);
+    assert_eq!(save_tip(cx, &o, SLIM).as_deref(), Some(USUAL));
+    let fence = Fence::Changed {
+        now_read_only: false,
+    };
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.set_fence(Some(fence), cx));
+    for width in [WIDE, SLIM] {
+        let tip = save_tip(cx, &o, width);
+        assert_eq!(tip.as_deref(), Some(fence_text(fence)), "{width}");
+        o.assert_inert(cx, "save-edits");
+    }
+    m.update(cx, |m, cx| m.set_fence(None, cx));
+    assert!(o.strip_enabled(cx, "save-edits"), "once lifted");
+}
+
+#[gpui_kit::test]
+fn save_over_an_open_transaction_takes_the_click_and_explains(cx: &mut TestAppContext) {
+    let o = t(cx);
+    stage_z(cx, &o);
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::Transaction {
+            state: TxnState::Open,
+            statements: 1,
+            since: Some(std::time::SystemTime::now()),
+        });
+        cx.notify();
+    });
+    assert!(o.strip_enabled(cx, "save-edits"));
+    assert_eq!(save_tip(cx, &o, SLIM).as_deref(), Some(USUAL));
+    click(cx, &o, "save-edits");
+    assert_eq!(
+        label_of(cx, o.win, "edit-banner").as_deref(),
+        Some(SAVE_IN_TXN)
+    );
 }

@@ -307,6 +307,7 @@ impl NewIndexDialog {
             config: self.config.clone(),
             sql: text.sql.clone(),
             run,
+            reads_only: false,
         };
         // Closing first lets the dialog give focus back before the new tab takes it.
         let mut closed = false;

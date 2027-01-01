@@ -91,7 +91,7 @@ mod filter_chip;
 mod follow;
 mod history_step;
 
-pub use filter_chip::filters_text;
+pub use filter_chip::{AddToQuery, filters_text};
 use follow::MenuTarget;
 pub use follow::{Followed, RowsInView, row_pitch};
 
@@ -1075,7 +1075,8 @@ pub struct ResultsPane {
     table: Entity<TableState<ResultsDelegate>>,
     /// The result tab the user picked in this run; `None` follows [`shown`].
     selected: Option<usize>,
-    /// The run, result index, column count and whether it has rows the table's columns were built for.
+    /// The fresh run, result index, column count and whether it has rows the table's columns were
+    /// built for. A further page is a run of its own but leaves the rows, so `run_id` would not do.
     built: Option<(u64, usize, usize, bool)>,
     /// The column view the table's columns were built with.
     built_view: Option<ColumnView>,
@@ -1462,7 +1463,7 @@ impl ResultsPane {
     /// ignored even before `sync` clears it, so a frame drawn first never indexes a new run by it.
     pub fn displayed(&self, cx: &App) -> Option<usize> {
         let m = self.model.read(cx);
-        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        let current = self.built.is_some_and(|(run, ..)| run == m.fresh_run().0);
         displayed(m.results(), self.selected.filter(|_| current))
     }
 
@@ -1470,7 +1471,7 @@ impl ResultsPane {
     /// has no columns, as a write's.
     pub fn subject(&self, cx: &App) -> Option<usize> {
         let m = self.model.read(cx);
-        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        let current = self.built.is_some_and(|(run, ..)| run == m.fresh_run().0);
         body_subject(m.results(), self.selected.filter(|_| current))
     }
 
@@ -3224,7 +3225,7 @@ impl ResultsPane {
         }
         let m = self.model.read(cx);
         // A pick belongs to the run it was made in; a new run falls back to `shown`.
-        if self.built.is_some_and(|(run, ..)| run != m.run_id()) {
+        if self.built.is_some_and(|(run, ..)| run != fresh) {
             self.selected = None;
         }
         // A picked result that was closed gives way to the next open one, else the one before it.
@@ -3244,7 +3245,7 @@ impl ResultsPane {
         // Rows arriving flips the last field once, which re-sizes columns from the first batch.
         let key = displayed(m.results(), self.selected).map(|ix| {
             let store = &m.results()[ix].store;
-            (m.run_id(), ix, store.columns().len(), store.rows() > 0)
+            (fresh, ix, store.columns().len(), store.rows() > 0)
         });
         // The menu acts on the run and result it opened over, so either changing closes it.
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
@@ -3706,8 +3707,13 @@ impl ResultsPane {
         let tool = |id: &'static str, icon, label, on: bool| {
             icon_button(id, icon, label, on, cx).when(narrow, |b| b.w(NARROW_BUTTON))
         };
+        // With nothing to save it would be off anyway, so this is not the reason then.
+        let save_off = m.save_off().filter(|_| n > 0 || self.any_editor_open(cx));
         let tipped = |id: &'static str, button: Button| {
-            let (tip, keys) = strip_tip(id, cx).unwrap_or(("", None));
+            let (tip, keys) = match save_off.filter(|_| id == "save-edits") {
+                Some(why) => (why, None),
+                None => strip_tip(id, cx).unwrap_or(("", None)),
+            };
             keyed_tip(id, tip, keys, button)
         };
         let add = match bare {
@@ -3754,11 +3760,15 @@ impl ResultsPane {
                 };
                 let (text, edge) = confirm::chip_colours(style, cx);
                 let keys = keys_for(&SaveEdits, cx);
-                save.px_2()
+                let save = save
+                    .px_2()
                     .icon(ui::Icons::Save)
                     .label(save_label(state))
-                    .children(keys.map(|k| ui::key_chip_colored(chip_keys(&k), text, edge, cx)))
-                    .into_any_element()
+                    .children(keys.map(|k| ui::key_chip_colored(chip_keys(&k), text, edge, cx)));
+                match save_off {
+                    Some(_) => tipped("save-edits", save),
+                    None => save.into_any_element(),
+                }
             }
             1 => {
                 let save = save.px_2().icon(ui::Icons::Save).label(save_label(state));
@@ -4182,19 +4192,25 @@ impl ResultsPane {
         let text = m.edit_banner()?.to_owned();
         let conflicts = !m.conflicts().is_empty();
         let reload = conflicts && m.browse().is_some_and(|b| b.target().stable_key());
-        let reload_disabled = !m.can_reload_conflicts();
+        let (drop_disabled, reload_disabled) = (!m.can_drop_conflicts(), !m.can_reload_conflicts());
+        let refusal = m.save_refusal();
         let (drop_model, reload_model) = (self.model.clone(), self.model.clone());
         // Outlined like the reconnect banner's action: a dialog's secondary fill vanishes on the
         // light pane, while the input-colored border reads as a button in both themes.
         let drop = conflicts.then(|| {
-            Button::new("edit-banner-drop")
+            let button = Button::new("edit-banner-drop")
                 .outline()
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
                 .label("Save the rest, drop conflicting rows")
+                .disabled(drop_disabled)
                 .on_click(move |_, _, cx| {
                     drop_model.update(cx, |m, cx| m.drop_conflicts(cx));
-                })
+                });
+            match refusal {
+                Some(why) => keyed_tip("edit-banner-drop", why, None, button),
+                None => button.into_any_element(),
+            }
         });
         let reload = reload.then(|| {
             Button::new("edit-banner-reload")
