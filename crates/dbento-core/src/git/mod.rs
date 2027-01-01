@@ -741,7 +741,7 @@ fn way_out(by_sync: bool) -> &'static str {
     if by_sync {
         "Sync and answer what it asks, then rename again, or choose another name."
     } else {
-        "Choose another name."
+        "You can only read the team's files, so a sync can't settle this. Choose another name."
     }
 }
 

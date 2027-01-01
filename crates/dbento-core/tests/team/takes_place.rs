@@ -303,7 +303,7 @@ fn a_check_that_takes_too_long_says_what_helps() {
         let way = if role == "write" {
             "Sync and answer what it asks, then rename again, or choose another name."
         } else {
-            "Choose another name."
+            "You can only read the team's files, so a sync can't settle this. Choose another name."
         };
         assert_eq!(
             said.to_string(),
@@ -494,7 +494,7 @@ fn a_reader_is_refused_and_told_to_choose_another_name() {
     assert_eq!(
         said.to_string(),
         "The team still has queries/a/q.sql, and something from queries/b/ would take its place. \
-         Choose another name."
+         You can only read the team's files, so a sync can't settle this. Choose another name."
     );
     // Another name is a way out, and so is the way back.
     for names in [("b", "d"), ("c", "a"), ("d", "b")] {

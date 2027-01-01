@@ -204,7 +204,8 @@ fn a_rename_back_that_takes_too_long_to_check_says_what_helps(cx: &mut TestAppCo
         label_of(cx, s.win, "confirm-detail").as_deref(),
         Some(
             "Nothing was renamed. The check whether queries/next/ still has what the team has in \
-             queries/lite/ took too long. Choose another name."
+             queries/lite/ took too long. You can only read the team's files, so a sync can't \
+             settle this. Choose another name."
         )
     );
     assert!(fx.ws.join(new).exists() && !fx.ws.join("queries/lite").exists());
