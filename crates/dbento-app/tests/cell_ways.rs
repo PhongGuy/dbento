@@ -217,9 +217,9 @@ fn no_way_out_of_a_cell_loses_its_text_unsaid(cx: &mut TestAppContext) {
     }
 }
 
-/// The next page belongs to a new run, so the grid lets go of what was open in it.
+/// The next page is a run of its own, but it appends below rows that stay where they are.
 #[gpui_kit::test]
-fn a_next_page_says_that_it_drops_the_text(cx: &mut TestAppContext) {
+fn a_next_page_keeps_the_text_and_says_nothing(cx: &mut TestAppContext) {
     let o = expired_big(cx, None);
     open_cell(cx, &o, Some("typed"));
     let m = o.model(cx);
@@ -227,7 +227,6 @@ fn a_next_page_says_that_it_drops_the_text(cx: &mut TestAppContext) {
     wait_real(cx, "the page", |cx| {
         m.read_with(cx, |m, _| m.results()[0].store.rows() > 1_000)
     });
-    assert_eq!(cell_text(cx, &o), None);
-    let says = "The text typed in \"v\" was dropped because its rows changed.";
-    assert_eq!(notice(cx, &o).as_deref(), Some(says));
+    assert_eq!(cell_text(cx, &o).as_deref(), Some("typed"));
+    assert_eq!(notice(cx, &o), None);
 }

@@ -309,6 +309,7 @@ mod row_color;
 mod row_counts;
 mod row_limit;
 mod row_view;
+mod rows_outlived;
 mod run_keys;
 mod run_split;
 mod run_target;

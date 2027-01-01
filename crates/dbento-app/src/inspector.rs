@@ -45,7 +45,7 @@ pub enum InspectorEvent {
     },
 }
 
-/// (run, displayed result, its local sort, its filter, inserted rows): a change re-addresses
+/// (fresh run, displayed result, its local sort, its filter, inserted rows): a change re-addresses
 /// every row.
 type Seen = (
     u64,
@@ -207,7 +207,8 @@ impl Inspector {
 
     /// Points the form at the followed row, where text that cannot be staged keeps it on its
     /// own. A new run, result, sort, filter or inserted-row count first drops its open field
-    /// unstaged, as the results pane does, since its row would address different data.
+    /// unstaged, as the results pane does, since its row would address different data. A further
+    /// page leaves the loaded rows in place and drops nothing.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(tab), Some(form)) = (&self.tab, &self.form) else {
             return cx.notify();
@@ -218,7 +219,7 @@ impl Inspector {
         let m = tab.read(cx).model().read(cx);
         let sort = stmt.and_then(|ix| m.results()[ix].store.local_sort());
         let filter = stmt.and_then(|ix| m.results()[ix].store.filter_mark());
-        let key = (m.run_id(), stmt, sort, filter, m.edits().inserted());
+        let key = (m.fresh_run().0, stmt, sort, filter, m.edits().inserted());
         if self.seen.replace(key).is_some_and(|seen| seen != key) {
             form.update(cx, |f, cx| f.drop_moved(window, cx));
         }
