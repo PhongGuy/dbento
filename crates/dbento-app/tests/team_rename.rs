@@ -122,6 +122,54 @@ fn a_menu_rename_without_the_note_changes_nothing(cx: &mut TestAppContext) {
     only_the_rest_is_sent(cx, &fx, &s);
 }
 
+/// The app on a synced folder where the team still has a query under the name that one of `lite` would
+/// get, as another connection has left it.
+fn in_the_place(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
+    let (fx, s) = hidden(cx);
+    fx.local_commit(OWN, "the team's\n");
+    std::fs::remove_dir_all(fx.ws.join("queries/next")).unwrap();
+    (fx, s)
+}
+
+/// The refusal in `says` tells what to do, and nothing has changed.
+#[track_caller]
+fn refused_for_the_team_s(
+    cx: &mut TestAppContext,
+    rename: fn(&mut TestAppContext, &TeamStarted),
+    says: &'static str,
+) {
+    let (fx, s) = in_the_place(cx);
+    let before = std::fs::read(fx.ws.join("dbento.toml")).unwrap();
+    let note = std::fs::read(fx.ws.join(NOTE)).unwrap();
+    rename(cx, &s);
+    wait_real(cx, "the refusal", |cx| present(cx, s.win, says));
+    assert_eq!(
+        label_of(cx, s.win, says).as_deref(),
+        Some(
+            "Nothing was renamed. The team still has queries/next/private/own.sql, and a file from \
+             queries/lite/ would take its place. Sync and answer what it asks, then rename again, or \
+             choose another name."
+        ),
+        "the refusal"
+    );
+    let now = |rel: &str| std::fs::read(fx.ws.join(rel)).unwrap();
+    assert!(now("dbento.toml") == before, "dbento.toml has changed");
+    assert!(now(NOTE) == note, "the note has changed");
+    let there = |rel: &str| fx.ws.join(rel).exists();
+    assert!(there("queries/lite/private/own.sql"), "the query is gone");
+    assert!(!there("queries/next"), "the folder has moved");
+}
+
+#[gpui_kit::test]
+fn a_form_rename_onto_a_team_s_query_is_refused(cx: &mut TestAppContext) {
+    refused_for_the_team_s(cx, by_form, "conn-error");
+}
+
+#[gpui_kit::test]
+fn a_menu_rename_onto_a_team_s_query_is_refused(cx: &mut TestAppContext) {
+    refused_for_the_team_s(cx, by_menu, "confirm-detail");
+}
+
 #[cfg(unix)]
 #[gpui_kit::test]
 fn a_move_by_hand_after_a_failed_one_sends_nothing_private(cx: &mut TestAppContext) {
