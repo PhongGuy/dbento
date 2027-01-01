@@ -4,6 +4,8 @@
 mod advice;
 mod answers;
 mod api;
+#[cfg(unix)]
+mod aside;
 mod both_changed;
 mod clone;
 mod commit;

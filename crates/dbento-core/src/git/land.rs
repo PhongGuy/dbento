@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
-use super::rules::private_folder;
+use super::scratch::{PrivateFolder, private_folder};
 use super::shape::{Spot, folders_of, is_empty_id, on_disk, paths, pathspec_file, spot, under};
 use super::way::{Spots, flags, refusal};
 use super::{GitError, GitOptions, SyncError, run};
@@ -362,7 +362,7 @@ struct Judged<'a> {
     /// The files that are whole as the landing's start has them.
     back: HashSet<&'a [u8]>,
     /// The files as the landing's target has them, each at its own path in this folder.
-    theirs: TempDir,
+    theirs: PrivateFolder,
     /// Those of `git_wrote` that are only the start of either side's: git was stopped in the
     /// middle, or the user shortened the file.
     unsure: Vec<&'a [u8]>,
@@ -392,7 +392,8 @@ fn judge<'a>(
     let (mut git_wrote, mut back, mut unsure) = (HashSet::new(), HashSet::new(), Vec::new());
     for c in files {
         let path = c.path.as_slice();
-        let like = |side: &TempDir| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
+        let like =
+            |side: &PrivateFolder| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
         let as_theirs = like(&theirs)?;
         if as_theirs != Likeness::Whole {
             let as_mine = like(&mine)?;
@@ -422,14 +423,14 @@ fn written(
     commit: &str,
     paths: Vec<&[u8]>,
     opts: &GitOptions,
-) -> Result<TempDir, SyncError> {
+) -> Result<PrivateFolder, SyncError> {
     let files = private_folder()?;
     // An empty list would mean every path.
     if paths.is_empty() {
         return Ok(files);
     }
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     local(&["read-tree", commit], dir, aside)?;
     let mut there = OsString::from("--work-tree=");
     there.push(files.path());

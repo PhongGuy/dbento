@@ -8,6 +8,8 @@ use std::process::ExitStatus;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(any(not(unix), test))]
+use super::scratch::PrivateFolder;
 use super::{GitError, GitOptions, redact_token};
 use crate::outside::{self, OutsideError};
 
@@ -164,7 +166,7 @@ fn no_hooks() -> std::io::Result<PathBuf> {
 
 /// A folder in the user's temporary folder that is made when it is first asked for.
 #[cfg(any(not(unix), test))]
-struct EmptyFolder(Mutex<Option<tempfile::TempDir>>);
+struct EmptyFolder(Mutex<Option<PrivateFolder>>);
 
 #[cfg(any(not(unix), test))]
 impl EmptyFolder {
@@ -176,9 +178,7 @@ impl EmptyFolder {
         {
             return Ok(folder.path().to_owned());
         }
-        let made = tempfile::Builder::new()
-            .prefix("dbento-no-hooks")
-            .tempdir()?;
+        let made = PrivateFolder::named("dbento-no-hooks")?;
         let path = made.path().to_owned();
         // Dropping the old one would delete what is at its path by now.
         std::mem::forget(held.replace(made));

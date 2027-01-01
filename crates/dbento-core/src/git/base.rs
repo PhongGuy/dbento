@@ -6,6 +6,7 @@ use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::commit::{failed, local, unexpected, with_identity};
+use super::scratch::private_folder;
 use super::shape::{on_disk, paths};
 use super::way::Spots;
 use super::{GitError, GitOptions, SyncError, run};
@@ -96,8 +97,8 @@ fn disputed<'a>(
     let held = local(&["ls-tree", "-r", "-z", "--name-only", tree], dir, opts)?;
     let held: Vec<&[u8]> = paths(&held).filter(|path| spots.meet(path)).collect();
 
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     local(&["read-tree", tree], dir, aside)?;
     let id = store_text(dir, scratch.path(), DISPUTED, opts)?;
     for some in held.chunks(AT_ONCE) {

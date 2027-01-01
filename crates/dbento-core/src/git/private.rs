@@ -21,6 +21,7 @@ use super::left_out::{
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
+use super::scratch::private_folder;
 use super::shape::{
     Spot, folders_of, held, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
 };
@@ -1084,8 +1085,8 @@ fn take_out(
     };
     let below = below_saves(binding, head, opts)?;
     let parent = below.as_deref().unwrap_or(head);
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     local(&["read-tree", head], dir, aside)?;
     remove(aside)?;
     let tree = local(&["write-tree"], dir, aside)?;

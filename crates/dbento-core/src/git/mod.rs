@@ -15,6 +15,7 @@ mod rebase;
 mod refusal;
 mod rules;
 pub(crate) mod run;
+mod scratch;
 mod shape;
 mod way;
 
@@ -44,6 +45,7 @@ pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
+use scratch::PrivateFolder;
 pub(crate) use shape::{folders_of, on_disk};
 pub(crate) use way::few;
 
@@ -169,10 +171,10 @@ impl GitOptions {
         self
     }
 
-    /// The same options for calls that work on the index file `index` and leave the real one be.
-    fn aside(&self, index: PathBuf) -> GitOptions {
+    /// The same options for calls that work on the index in `folder` and leave the real one be.
+    fn aside(&self, folder: &PrivateFolder) -> GitOptions {
         GitOptions {
-            index: Some(index),
+            index: Some(folder.index()),
             ..self.clone()
         }
     }
