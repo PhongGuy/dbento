@@ -500,27 +500,48 @@ fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<PrivateF
 }
 
 /// Closes the folders in `git_dir` that an older Dbento's [`keep_aside`] left open to others. They
-/// stay, as one may hold the only copy of a text. One that cannot be closed is another user's.
+/// stay, as one may hold the only copy of a text. What cannot be closed stops nobody.
 pub(super) fn close_kept(git_dir: &Path) {
     #[cfg(unix)]
-    for entry in fs::read_dir(git_dir.join(KEPT))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let ours = entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(KEPT_ONE.as_bytes());
-        // This does not follow a link.
-        let Ok(meta) = entry.metadata() else { continue };
-        if ours && meta.is_dir() && meta.permissions().mode() & 0o077 != 0 {
-            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
-        }
-    }
+    let _ = close_open_ones(&git_dir.join(KEPT));
     #[cfg(not(unix))]
     let _ = git_dir;
+}
+
+/// Each folder in `all` is looked at and closed through one handle, and no link is followed, not
+/// even one that takes a folder's place meanwhile.
+#[cfg(unix)]
+fn close_open_ones(all: &Path) -> io::Result<()> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let mut folder = fs::File::options();
+    folder.read(true);
+    folder.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let all = folder.open(all)?;
+    let me = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for entry in Dir::read_from(&all)? {
+        let entry = entry?;
+        if !is_kept(entry.file_name().to_bytes()) {
+            continue;
+        }
+        let Ok(one) = openat(&all, entry.file_name(), flags, Mode::empty()) else {
+            continue;
+        };
+        let one = fs::File::from(one);
+        let meta = one.metadata()?;
+        if meta.uid() == me && meta.mode() & 0o077 != 0 {
+            let _ = one.set_permissions(fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Whether [`keep_aside`] gives its folders names like `name`: six letters or digits at the end.
+#[cfg(unix)]
+fn is_kept(name: &[u8]) -> bool {
+    name.strip_prefix(KEPT_ONE.as_bytes())
+        .is_some_and(|end| end.len() == 6 && end.iter().all(u8::is_ascii_alphanumeric))
 }
 
 /// What [`restore`] goes by besides the changes.
@@ -626,4 +647,19 @@ fn drop_empty_folders(dir: &Path, path: &[u8], changes: &[Change]) -> Result<(),
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_folder_is_known_by_the_name_it_is_given() {
+        let all = tempfile::tempdir().unwrap();
+        for _ in 0..50 {
+            let one = PrivateFolder::within(all.path(), KEPT_ONE).unwrap();
+            let name = one.path().file_name().unwrap();
+            assert!(is_kept(name.as_encoded_bytes()), "{name:?}");
+        }
+    }
 }

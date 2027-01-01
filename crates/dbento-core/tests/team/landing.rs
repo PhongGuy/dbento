@@ -846,25 +846,64 @@ mod unix {
         });
     }
 
+    /// Makes the folder `at`, open to others, with a file in it.
+    fn open_folder(at: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        write(at, "queries/a.sql", "typed\n");
+        fs::set_permissions(at, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn a_sync_closes_what_earlier_undos_left_open_and_deletes_none_of_it() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
         let sb = Sandbox::new();
         sb.origin();
         let w = sb.clone_as("w");
         let (all, other) = (w.join(".git/dbento-kept"), sb.path().join("other"));
-        write(&all, "pull-old/queries/a.sql", "typed\n");
-        write(&all, "mine/a.sql", "mine\n");
-        fs::create_dir(&other).unwrap();
-        for open in [&all.join("pull-old"), &all.join("mine"), &other] {
-            fs::set_permissions(open, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        symlink(&other, all.join("pull-link")).unwrap();
+        let old = all.join("pull-Old123");
+        open_folder(&old);
+        open_folder(&other);
+        let link = all.join("pull-Link12");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
         synced(&sb, &w);
-        let text = read(&all, "pull-old/queries/a.sql");
+        assert_eq!(mode(&old), 0o700, "it is still open");
+        let text = read(&old, "queries/a.sql");
         assert_eq!(text.as_deref(), Some("typed\n"), "it was deleted");
-        let modes = [&all.join("pull-old"), &all.join("mine"), &other].map(|at| mode(at));
-        assert_eq!(modes, [0o700, 0o755, 0o755], "only Dbento's own are closed");
+        assert_eq!(fs::read_link(&link).unwrap(), other, "the link");
+        assert_eq!(mode(&other), 0o755, "what the link leads to");
+    }
+
+    #[test]
+    fn a_sync_closes_no_folder_with_another_name() {
+        let sb = Sandbox::new();
+        sb.origin();
+        let w = sb.clone_as("w");
+        let all = w.join(".git/dbento-kept");
+        let names = [
+            "mine",
+            "pull-",
+            "pull-notes",
+            "pull-letters",
+            "pull-my-old",
+            "Pull-Old123",
+        ];
+        for name in names {
+            open_folder(&all.join(name));
+        }
+        synced(&sb, &w);
+        let closed = names.iter().filter(|name| mode(&all.join(name)) != 0o755);
+        assert_eq!(closed.collect::<Vec<_>>(), [&""; 0], "closed");
+    }
+
+    #[test]
+    fn a_sync_closes_nothing_where_a_link_leads() {
+        let sb = Sandbox::new();
+        sb.origin();
+        let (w, other) = (sb.clone_as("w"), sb.path().join("other"));
+        let old = other.join("pull-Old123");
+        open_folder(&old);
+        std::os::unix::fs::symlink(&other, w.join(".git/dbento-kept")).unwrap();
+        synced(&sb, &w);
+        assert_eq!(mode(&old), 0o755, "it was closed");
     }
 
     /// A git whose landing runs `half`, and which from then on fails every call like `step`.
