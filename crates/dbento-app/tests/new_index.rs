@@ -792,3 +792,31 @@ fn a_dialog_on_its_way_out_does_not_block_a_new_one(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_ne!(open(cx), first);
 }
+
+#[gpui_kit::test]
+fn a_wide_tables_column_menu_uses_a_short_windows_height(cx: &mut TestAppContext) {
+    let columns: Vec<String> = (0..60).map(|n| format!("c{n} TEXT")).collect();
+    let o = launched(cx, &format!("CREATE TABLE t({});", columns.join(", ")), "");
+    open_on(cx, &o, "lite", "main");
+    ready(cx, &o);
+    let height = px(480.);
+    cx.simulate_window_resize(o.win, size(px(900.), height));
+    click_id(cx, o.win, ("new-index-column", 0usize));
+    let menu = bounds(cx, o.win, "popup-menu");
+    assert!(
+        menu.top() >= px(0.) && menu.bottom() <= height,
+        "{menu:?} in a {height:?} window"
+    );
+    assert!(
+        menu.size.height > height * 0.75,
+        "the menu stops at {:?} of {height:?}",
+        menu.size.height
+    );
+    press(cx, &o, "end");
+    press(cx, &o, "enter");
+    assert_eq!(
+        label_of(cx, o.win, ("new-index-column", 0usize)).as_deref(),
+        Some("c59"),
+        "the last row is within reach"
+    );
+}

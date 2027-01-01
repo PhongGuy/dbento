@@ -5565,10 +5565,9 @@ fn grid_menu(
     let Ok((target, sections)) = weak.update(cx, |p, cx| p.open_menu(cx)) else {
         return menu;
     };
-    // The kit snaps the menu 8 px inside the window but never shortens it, so a long menu
-    // scrolls within the window's height instead of running off its bottom.
-    let fit = window.bounds().size.height - px(2. * 8.);
-    let mut menu = menu.min_w(px(180.)).max_h(fit).scrollable(true);
+    // The kit stops a menu of more than 20 rows at half the window; this one may take all the
+    // height there is, and the kit keeps it inside the window.
+    let mut menu = menu.min_w(px(180.)).max_h(window.bounds().size.height);
     for (s, section) in sections.into_iter().enumerate() {
         if s > 0 {
             menu = menu.separator();
