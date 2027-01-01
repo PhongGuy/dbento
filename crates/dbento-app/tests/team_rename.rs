@@ -204,7 +204,7 @@ fn a_rename_back_that_takes_too_long_to_check_says_what_helps(cx: &mut TestAppCo
         label_of(cx, s.win, "confirm-detail").as_deref(),
         Some(
             "Nothing was renamed. The check whether queries/next/ still has what the team has in \
-             queries/lite/ took too long. You can only read the team's files, so a sync can't \
+             queries/lite/ took too long. You can only read the team's files, so a sync may not \
              settle this. Choose another name."
         )
     );

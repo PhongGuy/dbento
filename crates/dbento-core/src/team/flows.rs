@@ -1089,7 +1089,8 @@ fn bound(paths: &StatePaths, dir: &Path) -> Result<super::Binding, FolderSyncErr
 /// Notes, before a rename is applied, that the private queries of `plan`'s connection stay here under
 /// the new name too. Hold the result until [`EditPlan::move_queries`] is done; after an error do
 /// neither, or they could be sent. Refuses with [`SyncError::TakesPlace`] where one of the queries would
-/// stand where the team still has another. It waits only a short while for a sync that runs.
+/// stand where the team still has another, and with [`SyncError::SlowCheck`] where there was no time to
+/// tell whether they are the team's own. It waits only a short while for a sync that runs.
 pub fn team_carry_private(
     paths: &StatePaths,
     plan: &EditPlan,
