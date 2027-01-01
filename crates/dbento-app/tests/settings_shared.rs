@@ -394,6 +394,7 @@ fn a_quit_saves_a_change_that_still_waits(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui_kit::test]
 fn a_settings_file_that_hangs_costs_a_quit_its_limit_and_nothing_else(cx: &mut TestAppContext) {
+    use dbento_app::quit_save::{CLOSED_LIMIT, SESSION_LIMIT};
     use dbento_app::{app::SavedState, persist::load_json};
     let o = opened(cx, "", "", 0);
     let paths = AppPaths::in_dir(o.files.path());
@@ -407,8 +408,9 @@ fn a_settings_file_that_hangs_costs_a_quit_its_limit_and_nothing_else(cx: &mut T
     let start = Instant::now();
     cx.quit();
     let took = start.elapsed();
-    assert!(took >= Duration::from_millis(900), "it was asked: {took:?}");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // The window is still open, as when a session ends.
+    let asked = took >= SESSION_LIMIT - Duration::from_millis(100);
+    assert!(asked && took < CLOSED_LIMIT, "{took:?}");
     let state = load_json::<SavedState>(&paths.state).value;
-    assert!(state.window.is_some(), "the settings go last");
+    assert!(state.window.is_some(), "the state goes first");
 }
