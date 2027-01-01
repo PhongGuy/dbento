@@ -16,6 +16,7 @@ mod tests;
 
 pub(crate) use columns::{ResultRefusal, result_condition};
 use sorted::Continue;
+pub(crate) use sorted::mysql_base;
 pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};
 use tail::Tail;

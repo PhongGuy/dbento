@@ -12,7 +12,7 @@ mod tests;
 use std::collections::HashSet;
 
 use crate::introspect::quote_ident;
-use crate::rowedit::{ResultRefusal, result_condition};
+use crate::rowedit::{ResultRefusal, mysql_base, result_condition};
 use crate::{ColumnInfo, Engine, FilterTextError, Writes, statement_count};
 
 const HEAD: &str = "-- Column filters added by Dbento. The database compares here, so letter case, accents, spaces, dates and times follow its rules.\n";
@@ -189,14 +189,14 @@ pub fn add_to_query(
     Ok(text)
 }
 
-/// Whether the level may change a very large number of `columns`. MariaDB caps a computed DOUBLE in
-/// the temporary table it stores the level in, and cannot be told from MySQL here.
+/// Whether the level may change a very large number of `columns`. MariaDB caps a computed DOUBLE
+/// or FLOAT in the temporary table it stores the level in, and cannot be told from MySQL here.
 fn large_may_change(engine: Engine, columns: &[ColumnInfo]) -> bool {
-    let double = |column: &ColumnInfo| {
-        let base = column.type_name().split([' ', '(']).next();
-        base.is_some_and(|base| base.eq_ignore_ascii_case("double"))
+    let floating = |column: &ColumnInfo| {
+        let base = mysql_base(column.type_name());
+        base.eq_ignore_ascii_case("double") || base.eq_ignore_ascii_case("float")
     };
-    engine == Engine::Mysql && columns.iter().any(double)
+    engine == Engine::Mysql && columns.iter().any(floating)
 }
 
 /// The clause that leaves no row out but makes the engine finish a derived table first, as its

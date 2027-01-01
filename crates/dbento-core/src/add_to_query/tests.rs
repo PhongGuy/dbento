@@ -293,22 +293,22 @@ fn filters_join_with_and_and_a_refusal_names_its_column() {
 }
 
 #[test]
-fn a_double_anywhere_in_a_mysql_result_warns_of_very_large_numbers() {
+fn a_double_or_float_anywhere_in_a_mysql_result_warns_of_very_large_numbers() {
     let text = |engine, ty: &str| {
         let columns = [int(engine, "id"), ColumnInfo::new("r", ty, None)];
         let sql = "SELECT id, r FROM t ORDER BY abs(id)";
         add_to_query(engine, sql, Writes::No, &columns, &[(0, "=5")]).unwrap()
     };
     let warning = "-- MariaDB may turn a computed number of 1e17 or more into 1e17 here (below zero, -1e17).\n";
-    for ty in ["DOUBLE", "DOUBLE UNSIGNED"] {
+    for ty in ["DOUBLE", "DOUBLE UNSIGNED", "FLOAT", "FLOAT UNSIGNED"] {
         let start = format!("{HEAD}{}{warning}{ORDER_LOST}SELECT", level("LIMIT"));
         let got = text(Engine::Mysql, ty);
         assert!(got.starts_with(&start), "{ty}: {got}");
     }
     for (engine, ty) in [
         (Engine::Mysql, "DECIMAL"),
-        (Engine::Mysql, "FLOAT"),
         (Engine::Postgres, "DOUBLE"),
+        (Engine::Postgres, "FLOAT"),
         (Engine::Sqlite, "DOUBLE"),
     ] {
         let got = text(engine, ty);

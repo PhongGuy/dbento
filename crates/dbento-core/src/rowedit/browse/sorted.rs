@@ -196,7 +196,7 @@ pub(super) fn type_keyable(target: &EditTarget, name: &str) -> bool {
 }
 
 /// The type's name without its length, labels or attributes.
-pub(super) fn mysql_base(type_name: &str) -> &str {
+pub(crate) fn mysql_base(type_name: &str) -> &str {
     type_name.split(['(', ' ']).next().unwrap_or_default()
 }
 

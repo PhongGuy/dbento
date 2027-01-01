@@ -85,6 +85,31 @@ async fn mariadb_turns_a_very_large_computed_double_into_another() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mariadb_turns_a_very_large_computed_float_into_another() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE TABLE large (id INT, g FLOAT(30,2)) ENGINE=InnoDB; \
+            INSERT INTO large VALUES (1, 1.5e22), (2, -1.5e22), (3, 4)",
+        )
+        .await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let e = Engine::Mysql;
+        let sql = "SELECT id, greatest(g, g) AS r FROM large";
+        let w = whole(&mut s, sql).await;
+        let text = wrapped_text(e, sql, &w, 0, ">0");
+        let got = cells(typed_rows(&mut s, &text, None).await);
+        let mut want = cells(w.rows);
+        if label.starts_with("mariadb") {
+            assert_eq!(w.columns[1].type_name(), "FLOAT", "{label}");
+            want[0][1] = Cell::Text("99999998430674940.00".into());
+            want[1][1] = Cell::Text("-99999998430674940.00".into());
+        }
+        assert_eq!(got, want, "{label}");
+        assert!(text.contains("-- MariaDB may turn"), "{label}: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_mariadb_uuid_or_address_reads_as_the_text_shown() {
     for (label, fx) in my_fixtures("").await {
         if !label.starts_with("mariadb") {
