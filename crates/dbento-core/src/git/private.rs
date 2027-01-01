@@ -1736,12 +1736,39 @@ impl Notebook {
         })?;
         let on_disk = load(&path)?;
         let note = on_disk.clone().on(dir)?;
-        Ok(Notebook {
+        let mut book = Notebook {
             path,
             on_disk,
             note,
             _lock: lock,
-        })
+        };
+        book.end_unseen(dir, opts)?;
+        Ok(book)
+    }
+
+    /// Ends each move that the rename itself did not see come, where a rule hides what is at the new
+    /// name by now and it has another text than the team's file: that one is the user's own.
+    fn end_unseen(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+        let seen =
+            |to: &Vec<u8>, m: &Moved| (self.on_disk.kept.get(&m.from)).is_some_and(|k| k.to == *to);
+        let mut new = self.note.moved.clone();
+        new.retain(|to, moved| moved.is_gone && !seen(to, moved) && is_plain_file(dir, to));
+        let hidden = hidden(dir, new.keys().map(Vec::as_slice), opts)?;
+        new.retain(|to, _| hidden.contains_key(to));
+        if new.is_empty() {
+            return Ok(());
+        }
+        if let Some(head) = rev(dir, "HEAD", opts)? {
+            let saved = held(dir, &head, &["queries/"], opts)?;
+            let same = unchanged(dir, &new, &saved, opts)?;
+            new.retain(|to, _| !same.contains(to));
+            for (to, moved) in new {
+                self.note.moved.remove(&to);
+                self.note.add(&to);
+                self.note.kept.insert(moved.from, Kept { to, sure: true });
+            }
+        }
+        Ok(())
     }
 
     /// [`Note::arrived`], and notes which of the copies a rule keeps here.

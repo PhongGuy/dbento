@@ -274,7 +274,12 @@ fn a_file_that_is_back_has_not_moved_any_more() {
 /// Renames `pg` of `w` to `scratch`, stopped after the note was written, and with `moved` after the
 /// folder has moved too: what comes after that never happens.
 fn stopped_rename(sb: &Sandbox, w: &Path, moved: bool) {
-    let plan = plan_of(w, "pg", "scratch");
+    stopped(sb, w, ("pg", "scratch"), moved);
+}
+
+/// The same for the connection `old` and its name `new`.
+fn stopped(sb: &Sandbox, w: &Path, (old, new): (&str, &str), moved: bool) {
+    let plan = plan_of(w, old, new);
     let hold = carry(sb, w, &plan, &sb.options()).unwrap();
     let note = fs::read(w.join(NOTE)).unwrap();
     plan.apply().unwrap();
@@ -322,6 +327,90 @@ fn a_rename_stopped_before_the_folder_moved_may_be_done_by_hand() {
             assert!(!has(&sb, &[OLD]));
         }
     }
+}
+
+/// Nobody saw the team's file arrive at the new name, so a text of its own there is the user's.
+#[test]
+fn a_private_file_below_a_rule_is_not_sent_for_one_whose_rename_was_stopped() {
+    for share in [false, true] {
+        let sb = Sandbox::new();
+        let w = shared(&sb, "*.tmp\n");
+        stopped_rename(&sb, &w, false);
+        remove(&w, &[OLD]);
+        write(&w, EXCLUDE, "queries/scratch/\n");
+        write(&w, NEW, "quite another\n");
+        question(&sb, &w, &sb.options(), &[OLD]);
+        write(&w, EXCLUDE, "");
+        for _ in 0..2 {
+            let asked = sync(&sb, &w, &sb.options());
+            assert!(!sb.stored(&bare(&sb), "quite another\n"), "sent: {asked:?}");
+            assert!(has(&sb, &[OLD]), "deleted: {asked:?}");
+        }
+        assert_eq!(held(&sb, &w), [NEW]);
+        // Each file has an answer of its own.
+        if share {
+            assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [OLD]);
+            synced(&sb, &w);
+        } else {
+            let asked = question(&sb, &w, &sb.options(), &[OLD]);
+            sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+        }
+        assert_eq!(has(&sb, &[OLD]), share);
+        assert_eq!(held(&sb, &w), [NEW]);
+        assert!(!sb.stored(&bare(&sb), "quite another\n"));
+    }
+}
+
+/// The first rename saw the team's file arrive, which says nothing of the second one's new name.
+#[test]
+fn a_private_file_is_not_sent_where_the_second_rename_was_stopped() {
+    let (last, rule) = ("queries/last/a.sql", "queries/last/\n");
+    let sb = Sandbox::new();
+    let w = shared(&sb, "*.tmp\n");
+    rename_from(&sb, &w, "pg", "scratch");
+    stopped(&sb, &w, ("scratch", "last"), false);
+    remove(&w, &[NEW]);
+    write(&w, EXCLUDE, rule);
+    write(&w, last, "quite another\n");
+    question(&sb, &w, &sb.options(), &[OLD]);
+    write(&w, EXCLUDE, "");
+    for _ in 0..2 {
+        let asked = sync(&sb, &w, &sb.options());
+        assert!(!sb.stored(&bare(&sb), "quite another\n"), "sent: {asked:?}");
+        assert!(has(&sb, &[OLD]), "deleted: {asked:?}");
+    }
+    assert_eq!(held(&sb, &w), [last]);
+
+    // Where both were done, the user's own edit goes along once no rule hides it.
+    let sb = Sandbox::new();
+    let w = shared(&sb, "*.tmp\n");
+    rename_from(&sb, &w, "pg", "scratch");
+    rename_from(&sb, &w, "scratch", "last");
+    write(&w, EXCLUDE, rule);
+    write(&w, last, MINE);
+    question(&sb, &w, &sb.options(), &[OLD]);
+    write(&w, EXCLUDE, "");
+    synced(&sb, &w);
+    assert_eq!(sb.origin_show(last).as_deref(), Some(MINE));
+    assert!(!has(&sb, &[OLD]));
+}
+
+/// As after a rename that an older version did: the note does not tell that the file has come.
+#[test]
+fn an_edited_file_that_nobody_saw_arrive_is_asked_about_once() {
+    let sb = Sandbox::new();
+    // The same rule hides it under both names, so it would go along.
+    let w = shared(&sb, "a.sql\n");
+    stopped_rename(&sb, &w, true);
+    write(&w, NEW, MINE);
+    let asked = asks(&sb, &w, &sb.options(), &[OLD]);
+    assert!(!sb.stored(&bare(&sb), MINE));
+    sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+    for _ in 0..2 {
+        synced(&sb, &w);
+        assert!(!has(&sb, &[OLD]) && !has(&sb, &[NEW]));
+    }
+    assert_eq!(read(&w, NEW).as_deref(), Some(MINE));
 }
 
 #[test]
