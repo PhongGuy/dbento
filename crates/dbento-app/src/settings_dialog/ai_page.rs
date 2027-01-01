@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use super::SettingsView;
 use crate::ai_settings::{self, AiEditError, AiPageContext, EditQueue, QueuedEdit, Stamped};
+use crate::crash::writes::InFlight;
 use crate::quit_save::report;
 use crate::settings_index::SettingEntry;
 use crate::theme;
@@ -342,7 +343,12 @@ impl SettingsView {
             return;
         }
         let queue = Arc::clone(&self.ai.queue);
-        let job = cx.background_spawn(async move { queue.run_next(&paths, &dir) });
+        // Counted from here on, so a crash waits for a limit that was clicked.
+        let in_flight = InFlight::start();
+        let job = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            queue.run_next(&paths, &dir)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let Some((ran, got)) = job.await else {
                 return;

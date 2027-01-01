@@ -127,7 +127,7 @@ test_ci_macos_runs_locked_clippy() {
   grep -qxF '    runs-on: macos-latest' "$CI" || fail "no macos-latest job"
   grep -qxF '        run: cargo clippy --workspace --all-targets --all-features --locked -- -Dwarnings' "$CI" \
     || fail "macOS clippy line"
-  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::'" "$CI" \
+  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::' 'reached::' 'crash::'" "$CI" \
     || fail "macOS core tests line"
   # Only this runner swaps a bundle on APFS.
   grep -qxF '        run: cargo test --locked -p dbento-core --no-default-features --features update --lib --test integration -- update:: update_install::' \
@@ -174,10 +174,16 @@ test_release_profile_trims_build_paths() {
     || fail "the release profile keeps build paths"
 }
 
+# Shipped binaries lose their debug info and keep the symbol table a crash report reads names from.
+test_release_profile_strips_debug_info_only() {
+  sed -n '/^\[profile\.release\]$/,/^$/p' "$ROOT/Cargo.toml" | grep -qxF 'strip = "debuginfo"' \
+    || fail "the release profile does not strip debug info only"
+}
+
 # The Windows run has no condition and no dispatch input, so it can be a required check. It
 # builds what the release ships with the release's Windows features, and runs only tests that
 # need no database server, since the runner has no podman: the updater, add to workspace,
-# script save and workspace text files.
+# script save, crash reports and workspace text files.
 test_ci_windows_runs_on_every_push_and_pr() {
   local dispatch job features
   dispatch=$(awk '/^  workflow_dispatch:$/ { on = 1; next } on && /^([a-z]|  [a-z])/ { on = 0 } on' "$CI")
@@ -195,13 +201,14 @@ test_ci_windows_runs_on_every_push_and_pr() {
     || fail "the windows job does not build the CLI and app with the release's features ($features)"
   local m
   for m in update:: update_check:: update_config:: update_download:: update_install:: update_install_kind:: \
-    update_manifest:: update_signature:: parse_stack:: reached:: ai_policy::; do
+    update_manifest:: update_signature:: parse_stack:: reached:: ai_policy:: crash::; do
     grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --features keychain,update --lib --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the core $m tests"
   done
   grep -qxF "        run: cargo test --locked -p dbento-cli $features --test integration -- cli_update::" <<<"$job" \
     || fail "the windows job does not run the CLI update tests"
-  for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save::; do
+  for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save:: \
+    crash_files:: crash_hook:: crash_exit:: crash_endings:: crash_setting::; do
     grep -qE "^        run: cargo test --locked -p dbento-app $features --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the app $m tests"
   done
@@ -249,7 +256,7 @@ test_ci_windows_installer_runs_the_path_scenarios() {
 # Beta clippy plus a check after cargo update, unlocked on purpose, read-only and pinned.
 test_weekly_checks_beta_and_updated_deps() {
   [[ -f $WEEKLY ]] || { fail "no weekly.yml"; return 0; }
-  [[ $(job_timeouts "$WEEKLY") == "beta-clippy=60 updated-deps=60 " ]] || fail "weekly timeouts: $(job_timeouts "$WEEKLY")"
+  [[ $(job_timeouts "$WEEKLY") == "beta-clippy=60 macos-crash-reports=45 updated-deps=60 " ]] || fail "weekly timeouts: $(job_timeouts "$WEEKLY")"
   pinned_uses_only "$WEEKLY"
   grep -qxE '  schedule:' "$WEEKLY" && grep -qxE '  workflow_dispatch:' "$WEEKLY" || fail "weekly triggers"
   grep -qxF '  contents: read' "$WEEKLY" || fail "weekly is not contents: read"
@@ -258,6 +265,28 @@ test_weekly_checks_beta_and_updated_deps() {
   grep -qxF '        run: cargo update' "$WEEKLY" || fail "no cargo update"
   grep -qxF '        run: cargo check --workspace --all-targets --all-features' "$WEEKLY" || fail "updated check line"
   grep -q 'libclang-dev' "$WEEKLY" || fail "weekly LINUX_BUILD_DEPS lacks libclang-dev"
+}
+
+# How a crash ends the process, and its locks, differ on macOS, but the tests build the whole
+# app, so they run there once a week and not in the pull request gate.
+test_weekly_runs_the_apps_crash_report_tests_on_macos() {
+  local job app="crash_files:: crash_hook:: crash_exit:: crash_endings::"
+  job=$(job_runs "$WEEKLY" macos-crash-reports)
+  grep -qxF '    runs-on: macos-latest' <<<"$job" || fail "weekly crash report tests do not run on macos-latest"
+  grep -qxF "        run: cargo test --locked -p dbento-app --no-default-features --features dbento-core/keychain --test integration -- $app" <<<"$job" \
+    || fail "weekly macOS app crash report tests line"
+  if grep -q 'cache' <<<"$(grep -v '^ *#' <<<"$job")"; then fail "the weekly macOS job uses a cache"; fi
+  if grep -q -- '-p dbento-app' <<<"$(job_runs "$CI" macos-clippy)"; then fail "ci still builds the app's tests on macOS"; fi
+}
+
+# A run started by hand on a branch only checks: it can write nothing to the repository and
+# saves no cache, which would push out master's.
+test_weekly_leaves_nothing_behind_on_a_branch() {
+  if grep -qE ': write|secrets\.|github\.token' "$WEEKLY"; then fail "weekly can write to the repository"; fi
+  [[ $(grep -c 'uses: actions/checkout@' "$WEEKLY") == "$(grep -cxF '          persist-credentials: false' "$WEEKLY")" ]] \
+    || fail "a weekly checkout keeps its credentials"
+  [[ $(grep -c 'uses: Swatinem/rust-cache@' "$WEEKLY") == "$(grep -cxF "          save-if: \${{ github.ref == 'refs/heads/master' }}" "$WEEKLY")" ]] \
+    || fail "a weekly rust-cache step saves outside master"
 }
 
 # A new RustSec advisory lands without a change on our side, so both lockfiles are scanned

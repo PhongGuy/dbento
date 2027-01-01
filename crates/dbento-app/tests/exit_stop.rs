@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::support::crash_child::leave_no_core;
 use dbento_core::{SshEnv, SshHome, SshSecrets, StatePaths, Workspace, probe_host_key};
 
 /// Names the child scenario to run; unset, every child test returns at once.
@@ -29,7 +30,7 @@ fn system_ssh() -> Option<PathBuf> {
     found
 }
 
-fn pid_file(dir: &Path) -> PathBuf {
+pub(crate) fn pid_file(dir: &Path) -> PathBuf {
     dir.join("proxy.pid")
 }
 
@@ -60,7 +61,7 @@ fn prepare(dir: &Path) {
 }
 
 /// The pid in `file`, waiting up to `limit` for it.
-fn pid_within(file: &Path, limit: Duration) -> Option<u32> {
+pub(crate) fn pid_within(file: &Path, limit: Duration) -> Option<u32> {
     let deadline = Instant::now() + limit;
     loop {
         if let Ok(text) = std::fs::read_to_string(file)
@@ -87,7 +88,7 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Asserts `pid` ends within `limit`.
-fn gone_within(pid: u32, limit: Duration, what: &str) {
+pub(crate) fn gone_within(pid: u32, limit: Duration, what: &str) {
     let deadline = Instant::now() + limit;
     while alive(pid) {
         assert!(Instant::now() < deadline, "{what}");
@@ -96,7 +97,7 @@ fn gone_within(pid: u32, limit: Duration, what: &str) {
 }
 
 /// SIGKILLs the proxy named in the pid file on drop if it still runs.
-struct KillOnDrop(PathBuf);
+pub(crate) struct KillOnDrop(pub(crate) PathBuf);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -120,18 +121,15 @@ impl Drop for Reaped {
     }
 }
 
-/// Runs child test `name` of this file against the prepared `dir`, core dumps off.
+/// Runs child test `name` of this file against the prepared `dir`.
 fn spawn_child(name: &str, dir: &Path) -> Reaped {
     spawn_child_of("exit_stop", name, dir)
 }
 
-/// Runs child test `name` of test file `file` against the prepared `dir`, core dumps off, with
+/// Runs child test `name` of test file `file` against the prepared `dir`, with
 /// a home, XDG folders and no session bus of its own.
 pub(crate) fn spawn_child_of(file: &str, name: &str, dir: &Path) -> Reaped {
-    let child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-        .arg(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .arg(format!("{file}::{name}"))
         .args(["--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
@@ -175,14 +173,18 @@ pub(crate) fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String
     (status, out)
 }
 
-/// The prepared directory when this process is the child for `name`.
+/// The prepared directory when this process is the child for `name`, whose core dumps it turns off.
 pub(crate) fn child_dir(name: &str) -> Option<PathBuf> {
-    (std::env::var(CHILD).as_deref() == Ok(name)).then(|| std::env::var_os(DIR).unwrap().into())
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return None;
+    }
+    leave_no_core();
+    Some(std::env::var_os(DIR).unwrap().into())
 }
 
 /// Starts the host-key probe of `pg` on its own thread and runtime, which never returns
 /// while the ProxyCommand stalls, and gives the ProxyCommand's pid once it wrote it.
-fn start_proxy(dir: &Path) -> u32 {
+pub(crate) fn start_proxy(dir: &Path) -> u32 {
     let ssh = system_ssh().unwrap();
     let at = dir.to_owned();
     std::thread::spawn(move || {
@@ -202,7 +204,7 @@ fn start_proxy(dir: &Path) -> u32 {
 }
 
 /// A fresh prepared directory, or `None` without a system ssh.
-fn prepared() -> Option<tempfile::TempDir> {
+pub(crate) fn prepared() -> Option<tempfile::TempDir> {
     system_ssh()?;
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());
@@ -218,7 +220,7 @@ fn child_main_thread_panic() {
     let Some(dir) = child_dir("child_main_thread_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     let pid = start_proxy(&dir);
     // Caught here, not by libtest, so the probe is still alive while the pid is checked.
     let caught = std::panic::catch_unwind(fatal_panic);
@@ -239,6 +241,34 @@ fn a_panic_on_the_installing_thread_stops_the_proxy() {
     assert!(status.success() && out.contains("1 passed"), "{out}");
 }
 
+#[test]
+fn child_second_main_thread_panic() {
+    let Some(dir) = child_dir("child_second_main_thread_panic") else {
+        return;
+    };
+    dbento_app::exit::install_panic_hook(None);
+    start_proxy(&dir);
+    assert!(std::panic::catch_unwind(fatal_panic).is_err());
+    panic!("a second one, not caught");
+}
+
+#[test]
+fn a_second_panic_on_the_installing_thread_is_printed_and_no_proxy_is_left() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_second_main_thread_panic", dir.path());
+    let (status, out) = finish(&mut child, Duration::from_secs(30));
+    assert!(!status.success(), "{out}");
+    for payload in [
+        "a fatal panic on the installing",
+        "a second one, not caught",
+    ] {
+        assert!(out.contains(payload), "{payload}: {out}");
+    }
+    let pid = pid_within(&pid_file(dir.path()), Duration::ZERO).expect("the proxy ran");
+    gone_within(pid, Duration::from_secs(2), "the proxy is left running");
+}
+
 extern "C" fn cannot_unwind() {
     panic!("a panic inside an extern \"C\" function");
 }
@@ -248,7 +278,7 @@ fn child_extern_c_panic() {
     let Some(dir) = child_dir("child_extern_c_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     start_proxy(&dir);
     // Another thread, so only the cannot-unwind rule can make this panic fatal.
     let _ = std::thread::spawn(cannot_unwind).join();
@@ -283,7 +313,7 @@ fn child_caught_task_panic() {
     let Some(dir) = child_dir("child_caught_task_panic") else {
         return;
     };
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    dbento_app::exit::install_panic_hook(None);
     let pid = start_proxy(&dir);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

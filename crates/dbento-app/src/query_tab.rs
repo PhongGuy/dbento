@@ -40,7 +40,8 @@ use crate::carriage_return::{Code, ReturnMarks};
 use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask_closable, ask_on};
-use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot, Moved};
+use crate::crash::writes::InFlight;
+use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftOp, DraftSlot, Moved, OpQueue};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
 use crate::format::format_edit;
@@ -825,6 +826,8 @@ pub struct QueryTab {
     draft: Option<DraftSlot>,
     // The pending debounce; replacing or dropping it cancels the write it would make.
     draft_task: Option<Task<()>>,
+    // The draft operations whose pause is over.
+    draft_ops: Arc<OpQueue>,
     // The editor-over-results split, and the editor height it starts at when set.
     split: Entity<ResizableState>,
     start_height: Option<Pixels>,
@@ -871,9 +874,6 @@ struct ReplaceUndo {
     pre_selection: Range<usize>,
     range: Range<usize>,
 }
-
-// A draft write or removal, ready to run off the main thread.
-pub(crate) type DraftOp = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 impl QueryTab {
     /// A tab over `model` for `conn`, with the editor focused. With `sidebar`, the editor
@@ -1051,6 +1051,7 @@ impl QueryTab {
             dismissed: None,
             draft,
             draft_task: None,
+            draft_ops: Arc::default(),
             split: cx.new(|_| ResizableState::default()),
             start_height: None,
             shown_height: None,
@@ -1352,25 +1353,35 @@ impl QueryTab {
         }
         self.draft_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_DEBOUNCE).await;
-            let Ok(Some(op)) = this.update(cx, |this, cx| this.draft_op(true, cx)) else {
-                return;
-            };
-            // On its own, since the next keystroke ends this task but not the write.
-            cx.spawn(async move |cx| {
-                let write = cx.background_spawn(async move {
-                    if let Err(e) = op() {
-                        report(&format!("cannot save a draft: {e}"));
-                    }
-                });
-                write.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.draft.as_ref().is_some_and(DraftSlot::has_moved) {
-                        cx.emit(QueryTabEvent::DraftMoved);
-                    }
-                });
-            })
-            .detach();
+            let _ = this.update(cx, |this, cx| this.write_draft(cx));
         }));
+    }
+
+    // Starts the operation in this turn, so a crash in it still waits for the write. The job is on
+    // its own, since the next keystroke ends the debounce but not the write.
+    fn write_draft(&self, cx: &mut Context<Self>) {
+        let Some(op) = self.draft_op(true, cx) else {
+            return;
+        };
+        if !self.draft_ops.push_for_job(op) {
+            return;
+        }
+        let (ops, in_flight) = (Arc::clone(&self.draft_ops), InFlight::start());
+        let write = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            if let Err(e) = ops.run_job() {
+                report(&format!("cannot save a draft: {e}"));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            write.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.draft.as_ref().is_some_and(DraftSlot::has_moved) {
+                    cx.emit(QueryTabEvent::DraftMoved);
+                }
+            });
+        })
+        .detach();
     }
 
     // The operation that brings the draft in line with the tab: a write when edited or

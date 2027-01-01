@@ -86,6 +86,15 @@ mod connection_url_paste;
 mod copy;
 mod count_footer;
 mod count_toolbar;
+mod crash_dialog;
+mod crash_endings;
+mod crash_exit;
+mod crash_files;
+mod crash_hook;
+mod crash_notice;
+mod crash_setting;
+#[cfg(target_os = "linux")]
+mod crash_writes;
 mod ddl_handover;
 mod definition_dock;
 mod definition_panel;
