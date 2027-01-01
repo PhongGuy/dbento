@@ -1828,7 +1828,7 @@ impl TabModel {
             if self.banner.as_deref() == Some(txn::ROWS_IN_OPEN_TXN) {
                 self.banner = None;
             }
-            self.say_block_rows();
+            self.say_rows_behind();
         }
     }
 
@@ -1842,19 +1842,20 @@ impl TabModel {
         changed
     }
 
-    // Tells that the browsed rows outlived their transaction, beside what is already said of its
-    // end.
-    fn say_block_rows(&mut self) {
-        if self.behind != Some(Behind::Block) || !self.ran_browse() {
+    // Tells what the browsed rows outlived, beside what is already said of its end. A block that
+    // ended with its connection gives way to that, as its advice would be said twice.
+    fn say_rows_behind(&mut self) {
+        let Some(why) = self.behind.map(Behind::why).filter(|_| self.ran_browse()) else {
             return;
-        }
+        };
         let said = self.notice.take().unwrap_or_default();
+        let said = said.replace(ROWS_FROM_BLOCK, why);
         self.notice = Some(if said.is_empty() {
-            ROWS_FROM_BLOCK.to_owned()
-        } else if said.contains(ROWS_FROM_BLOCK) {
+            why.to_owned()
+        } else if said.contains(why) {
             said
         } else {
-            format!("{}. {ROWS_FROM_BLOCK}", said.trim_end_matches('.'))
+            format!("{}. {why}", said.trim_end_matches('.'))
         });
     }
 
@@ -1932,8 +1933,13 @@ impl TabModel {
         let name = &self.spec.connection;
         let old = self.spec.workspace.connection(name);
         let same = (old.zip(workspace.connection(name))).is_some_and(|(a, b)| a.same_session(&b));
+        // A read-only connection takes no edit, so there is nothing to tell of saving.
+        let writes = !(workspace.connection(name)).is_some_and(|c| c.read_only());
         if !same {
             self.behind = Some(Behind::Connection);
+            if writes {
+                self.say_rows_behind();
+            }
             self.landed_borrowed = true;
             self.browse = (self.browse.take()).map(|s| s.with_borrowed_settings(true));
         }
@@ -4383,13 +4389,13 @@ impl TabModel {
 
     /// Editable, no save in flight, no question pending, and nothing executing: a running tab
     /// qualifies only while its stream is parked (paused or at its cap). Never on rows that have
-    /// outlived what they were read from, whose keys may have moved. Staged edits aside.
+    /// outlived what they were read from, whose keys may have moved, nor under the fence. Staged
+    /// edits aside.
     pub fn save_ready(&self) -> bool {
         // The field, not `running()`: a parked stream still holds its read lock, so `save`
         // stops it first.
         self.editable()
-            && !self.stale
-            && self.behind.is_none()
+            && self.save_off().is_none()
             && self.save == SaveState::Idle
             && self.confirm.is_none()
             && (!self.running || self.paused.is_some() || self.parked_at_cap().is_some())
@@ -4431,11 +4437,16 @@ impl TabModel {
     /// fenced, the table's columns changed, the rows outlived what they were read from, or a
     /// transaction is open.
     pub fn save_refusal(&self) -> Option<&'static str> {
+        self.save_off().or(self.txn_refusal())
+    }
+
+    /// The part of `save_refusal` that turns Save off. An open transaction does not: trying tells of
+    /// it in the banner.
+    pub fn save_off(&self) -> Option<&'static str> {
         self.fence
             .map(fence_text)
             .or(self.stale.then_some(COLUMNS_BLOCKED))
             .or(self.behind.map(Behind::why))
-            .or(self.txn_refusal())
     }
 
     // Says why Save is refused, if it is, since an earlier notice may be gone by the time the user

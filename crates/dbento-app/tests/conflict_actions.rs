@@ -522,7 +522,7 @@ fn transaction(cx: &mut TestAppContext, m: &Entity<TabModel>, state: TxnState) {
     });
 }
 /// Reconnects to a copy of the table in another file, where id 1 is a row of its own.
-fn reconnect_elsewhere(cx: &mut TestAppContext, fx: &Fx, m: &Entity<TabModel>) {
+pub(crate) fn reconnect_elsewhere(cx: &mut TestAppContext, fx: &Fx, m: &Entity<TabModel>) {
     rusqlite::Connection::open(fx.dir.path().join("data/b.db"))
         .unwrap()
         .execute_batch(T)

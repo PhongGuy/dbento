@@ -3706,8 +3706,13 @@ impl ResultsPane {
         let tool = |id: &'static str, icon, label, on: bool| {
             icon_button(id, icon, label, on, cx).when(narrow, |b| b.w(NARROW_BUTTON))
         };
+        // With nothing to save it would be off anyway, so this is not the reason then.
+        let save_off = m.save_off().filter(|_| n > 0 || self.any_editor_open(cx));
         let tipped = |id: &'static str, button: Button| {
-            let (tip, keys) = strip_tip(id, cx).unwrap_or(("", None));
+            let (tip, keys) = match save_off.filter(|_| id == "save-edits") {
+                Some(why) => (why, None),
+                None => strip_tip(id, cx).unwrap_or(("", None)),
+            };
             keyed_tip(id, tip, keys, button)
         };
         let add = match bare {
@@ -3754,11 +3759,15 @@ impl ResultsPane {
                 };
                 let (text, edge) = confirm::chip_colours(style, cx);
                 let keys = keys_for(&SaveEdits, cx);
-                save.px_2()
+                let save = save
+                    .px_2()
                     .icon(ui::Icons::Save)
                     .label(save_label(state))
-                    .children(keys.map(|k| ui::key_chip_colored(chip_keys(&k), text, edge, cx)))
-                    .into_any_element()
+                    .children(keys.map(|k| ui::key_chip_colored(chip_keys(&k), text, edge, cx)));
+                match save_off {
+                    Some(_) => tipped("save-edits", save),
+                    None => save.into_any_element(),
+                }
             }
             1 => {
                 let save = save.px_2().icon(ui::Icons::Save).label(save_label(state));

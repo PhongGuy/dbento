@@ -427,11 +427,36 @@ fn rows_of_other_settings_take_no_save(cx: &mut TestAppContext) {
     stage(cx, &m);
     let b = moved(&fx, T);
     reconnect(cx, &m, b);
+    assert_eq!(said(cx, &m).as_deref(), Some(ROWS_FROM_OLD_SETTINGS));
     try_save(cx, &m);
     assert_eq!((fx.count(TYPED), count_b(&fx, TYPED)), (0, 0));
     refuses(cx, &m, ROWS_FROM_OLD_SETTINGS, "another file");
     saves_after_a_run(cx, &m);
     assert_eq!((fx.count(TYPED), count_b(&fx, TYPED)), (0, 1));
+}
+
+/// Nothing is said where Save had nothing to do: over other rows, or on a read-only connection.
+#[gpui_kit::test]
+fn a_reconnect_over_rows_that_take_no_edit_says_nothing(cx: &mut TestAppContext) {
+    for read_only in [false, true] {
+        let fx = fixture(T, "");
+        let m = ready(cx, &fx, "t");
+        if !read_only {
+            run(cx, &m, "SELECT 1");
+        }
+        let mut b = moved(&fx, T);
+        if read_only {
+            let toml = fx.dir.path().join("dbento.toml");
+            let text = std::fs::read_to_string(&toml).unwrap();
+            let path = "path = \"data/b.db\"";
+            assert!(text.contains(path), "{text}");
+            let text = text.replace(path, &format!("{path}\nread_only = true"));
+            std::fs::write(&toml, text).unwrap();
+            b = Arc::new(Workspace::open(fx.dir.path()).unwrap());
+        }
+        reconnect(cx, &m, b);
+        assert_eq!(said(cx, &m), None, "read-only: {read_only}");
+    }
 }
 
 /// The rows of an ended block are the earlier settings' too, and those words weigh more.
@@ -443,6 +468,9 @@ fn a_reconnect_over_an_open_block_names_the_settings(cx: &mut TestAppContext) {
     stage(cx, &m);
     let b = moved(&fx, T);
     reconnect(cx, &m, b);
+    let said = said(cx, &m).unwrap();
+    assert!(said.contains(ROWS_FROM_OLD_SETTINGS), "{said}");
+    assert!(!said.contains(ROWS_FROM_BLOCK), "advice once: {said}");
     refuses(cx, &m, ROWS_FROM_OLD_SETTINGS, "another file");
 }
 

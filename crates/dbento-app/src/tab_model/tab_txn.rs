@@ -226,7 +226,7 @@ impl TabModel {
         self.txn.end_failed(message.clone());
         self.notice = Some(message);
         // Told after the block's end, it must not hide what that did to the rows.
-        self.say_block_rows();
+        self.say_rows_behind();
     }
 
     /// The session went away without the runner saying so: an open transaction is lost, a
