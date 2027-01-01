@@ -53,7 +53,7 @@ pub enum AddToQueryError {
     #[error("a filtered column has no name; give it one with AS")]
     NoName,
     /// The name does not say which column is meant.
-    #[error("two columns are named {column}; give one another name with AS")]
+    #[error("two columns are named \"{column}\"; give one another name with AS")]
     Duplicate {
         /// The name in question.
         column: String,

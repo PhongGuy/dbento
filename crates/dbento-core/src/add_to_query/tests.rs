@@ -462,3 +462,14 @@ fn a_mysql_number_that_runs_into_an_unfinished_exponent_is_refused() {
         assert!(wrap(Engine::Mysql, sql).is_ok(), "{sql}");
     }
 }
+
+#[test]
+fn the_name_two_columns_share_stands_in_quotes() {
+    let why = Refused::Duplicate {
+        column: "name".into(),
+    };
+    assert_eq!(
+        why.to_string(),
+        "two columns are named \"name\"; give one another name with AS"
+    );
+}

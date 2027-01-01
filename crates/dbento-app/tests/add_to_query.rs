@@ -172,7 +172,7 @@ fn a_result_with_two_columns_of_one_name_says_so(cx: &mut TestAppContext) {
     narrow(cx, &m, 0, 1, "ann");
     assert_eq!(
         refusal(cx, &o, 0),
-        "Two columns are named a; give one another name with AS."
+        "Two columns are named \"a\"; give one another name with AS."
     );
 }
 
@@ -287,7 +287,7 @@ fn a_refusal_shows_a_notice_and_opens_nothing(cx: &mut TestAppContext) {
     click_id(cx, o.win, ADD);
     cx.run_until_parked();
     let notice = label_of(cx, o.win, "notice").unwrap_or_default();
-    assert!(notice.contains("Two columns are named a"), "{notice}");
+    assert!(notice.contains("Two columns are named \"a\""), "{notice}");
     assert_eq!(tabs(cx, &o), 1);
 }
 
