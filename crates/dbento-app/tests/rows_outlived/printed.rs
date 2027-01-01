@@ -193,10 +193,9 @@ fn a_cancelled_statement_that_changed_the_date_style_takes_no_save(cx: &mut Test
     m.update(cx, |m, _| m.cancel());
     wait_real(cx, "the stop", |cx| m.read_with(cx, |m, _| ended(m)));
     assert_eq!(name(cx, &m, 0).as_deref(), Some("first"));
-    if m.update(cx, |m, cx| m.stage_cell(0, 2, "typed", cx)) {
-        save_settles(cx, &m);
-        refuses(cx, &m, WHY, "cancelled");
-    }
+    stage(cx, &m);
+    save_settles(cx, &m);
+    refuses(cx, &m, WHY, "cancelled");
     assert_eq!(pg_typed(&rt, &db), "");
 }
 
