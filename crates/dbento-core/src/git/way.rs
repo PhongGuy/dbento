@@ -6,6 +6,7 @@ use std::path::Path;
 use super::commit::{is_synced, local, with_paths};
 use super::land::{Change, Entry, changes};
 use super::rules::is_rules;
+use super::scratch::private_folder;
 use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot};
 use super::{GitOptions, SyncError};
 use crate::team::{Binding, Role};
@@ -145,8 +146,8 @@ fn flagged(
     if mine.is_empty() {
         return Ok(Vec::new());
     }
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     let list = pathspec_file(mine)?;
     local(&with_paths(&["reset", "-q", from], &list), dir, aside)?;
     local(&["update-index", "-q", "--refresh"], dir, aside)?;

@@ -11,6 +11,7 @@ use super::deletes::{Looked, before_save};
 use super::land::undo_landing;
 use super::private::{Answer, Notebook, Stuck, Those, files_of, hidden_since, look, read};
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
+use super::scratch::private_folder;
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
     pathspec_file, refuse_swapped, to_name, under,
@@ -333,8 +334,9 @@ pub(super) fn on_disk_now(
     rules: Option<&OldRules>,
     opts: &GitOptions,
 ) -> Result<OnDisk, SyncError> {
-    let scratch = tempfile::tempdir()?;
-    let copy = scratch.path().join("index");
+    let scratch = private_folder()?;
+    let copy = scratch.index();
+    let copy = copy.path();
     let index = local(&["rev-parse", "--git-path", "index"], dir, opts)?;
     let index = on_disk(dir, index.trim_ascii_end());
     // Git looks again at a file no older than its index, or it would miss an edit made right after
@@ -342,8 +344,8 @@ pub(super) fn on_disk_now(
     let copied = fs::metadata(&index)
         .and_then(|meta| meta.modified())
         .and_then(|time| {
-            fs::copy(&index, &copy)?;
-            let file = File::options().write(true).open(&copy)?;
+            fs::copy(&index, copy)?;
+            let file = File::options().write(true).open(copy)?;
             file.set_modified(time)
         });
     match copied {
@@ -351,7 +353,7 @@ pub(super) fn on_disk_now(
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let aside = &opts.aside(copy);
+    let aside = &opts.aside(&scratch);
     undo_deletes(dir, aside)?;
     let (known, repositories) = known(dir, &WORKSPACE_PATHS, aside)?;
     if !known.is_empty() {

@@ -4,6 +4,8 @@
 mod advice;
 mod answers;
 mod api;
+#[cfg(unix)]
+mod aside;
 mod both_changed;
 mod clone;
 mod commit;
@@ -44,5 +46,6 @@ mod stub;
 mod submodules;
 mod support;
 mod sync;
+mod takes_place;
 mod two_bases;
 mod unfinished;

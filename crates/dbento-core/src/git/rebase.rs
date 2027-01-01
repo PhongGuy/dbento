@@ -12,6 +12,7 @@ use super::commit::{with_identity, with_paths};
 use super::land::{Entry, changes, land};
 use super::private::judge_landed;
 use super::push::{Tips, remote_tip, squash, undoes_nothing};
+use super::scratch::private_folder;
 use super::shape::{paths, pathspec_file};
 use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
@@ -245,8 +246,8 @@ fn build(
     } = sides;
     let plan = plan_toml(dir, base, mine, theirs, opts)?;
     // Git puts a lock beside an index, so the throwaway one gets a folder of its own.
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     // A file the team adds stays where they put it, though I renamed the folder.
     let merge = [
         "-c",
