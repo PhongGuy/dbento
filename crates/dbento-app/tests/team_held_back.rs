@@ -13,7 +13,7 @@ use crate::support::{centred_banner, click_id, label_of, present};
 const OWN: &str = "queries/private/own.sql";
 
 /// The app on a folder whose rule for `files` private files has just gone.
-fn asked(cx: &mut TestAppContext, files: usize) -> (TeamFx, TeamStarted, TeamView) {
+pub(crate) fn asked(cx: &mut TestAppContext, files: usize) -> (TeamFx, TeamStarted, TeamView) {
     let fx = team_fx("write");
     fx.local_commit(".gitignore", "queries/private/\n*.db\n");
     write(&fx.ws, OWN, "my own\n");

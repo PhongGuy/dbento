@@ -137,6 +137,7 @@ mod edit_stop;
 mod edit_strip;
 mod edit_undo;
 mod editor_menu;
+mod enter_guards;
 mod exit_stop;
 mod explain_keys;
 mod explain_model;

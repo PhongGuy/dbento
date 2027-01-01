@@ -24,14 +24,14 @@ const KEY: &str = "tls = \"verify\"\ntls_cert = \"c.crt\"\ntls_key = \"c.key\"\n
 const SECRET: &str = "Qz7vK9xW";
 
 /// Postgres `name` as `user` on the closed port 127.0.0.1:9 reading `db`, with `extra` lines.
-fn pg(name: &str, user: &str, db: &str, extra: &str) -> String {
+pub(crate) fn pg(name: &str, user: &str, db: &str, extra: &str) -> String {
     format!(
         "\n[connections.{name}]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"{db}\"\nuser = \"{user}\"\n{extra}"
     )
 }
 
 /// A workspace at /w holding `lite` and `body`, parsed without touching the disk.
-fn at_w(body: &str) -> Workspace {
+pub(crate) fn at_w(body: &str) -> Workspace {
     let dir = PathBuf::from("/w");
     Workspace::from_text(
         dir.clone(),
@@ -44,7 +44,7 @@ fn at_w(body: &str) -> Workspace {
 /// A store whose reads and writes fail with `get` and `set` while those are set, and which
 /// counts its reads.
 #[derive(Default)]
-struct Broken {
+pub(crate) struct Broken {
     inner: MemoryStore,
     get: std::sync::Mutex<Option<SecretError>>,
     set: std::sync::Mutex<Option<SecretError>>,
@@ -57,7 +57,7 @@ impl Broken {
             ..Broken::default()
         }
     }
-    fn set_get(&self, e: Option<SecretError>) {
+    pub(crate) fn set_get(&self, e: Option<SecretError>) {
         *self.get.lock().unwrap() = e;
     }
     fn reads(&self) -> usize {
@@ -87,7 +87,7 @@ fn locked() -> SecretError {
         message: "locked".into(),
     }
 }
-fn unavailable() -> SecretError {
+pub(crate) fn unavailable() -> SecretError {
     SecretError::Unavailable {
         message: "no keychain".into(),
     }
@@ -184,11 +184,11 @@ fn an_unavailable_keychain_and_a_failing_one_are_errors() {
     assert!(probe(&failing, &keys).is_err());
 }
 
-fn memory() -> Arc<dyn SecretStore> {
+pub(crate) fn memory() -> Arc<dyn SecretStore> {
     Arc::new(MemoryStore::new())
 }
 
-fn no_env() -> EnvLookup {
+pub(crate) fn no_env() -> EnvLookup {
     Arc::new(|_| None)
 }
 
@@ -198,12 +198,12 @@ fn zw(name: &str) -> String {
     pg(name, "w", "x", "")
 }
 
-struct App {
+pub(crate) struct App {
     dir: PathBuf,
     _fx: support::Fx,
     _files: tempfile::TempDir,
-    win: AnyWindowHandle,
-    shell: Entity<dbento_app::shell::Shell>,
+    pub(crate) win: AnyWindowHandle,
+    pub(crate) shell: Entity<dbento_app::shell::Shell>,
     store: Arc<dyn SecretStore>,
     pins: std::cell::RefCell<std::collections::HashMap<String, dbento_core::SecretPin>>,
 }
@@ -211,7 +211,7 @@ struct App {
 impl App {
     /// The password key for `name`: pinned to `name`'s config while the file declares it,
     /// else to the pin last seen for it, so an old name keeps the pin it was saved under.
-    fn password(&self, name: &str) -> SecretKey {
+    pub(crate) fn password(&self, name: &str) -> SecretKey {
         let declared = dbento_core::Workspace::open(&self.dir)
             .ok()
             .and_then(|ws| ws.declared(name).map(|c| c.secret_pin()));
@@ -234,10 +234,10 @@ impl App {
     fn passphrase(&self, name: &str) -> SecretKey {
         SecretKey::key_passphrase(&self.dir, name)
     }
-    fn holds(&self, k: &SecretKey) -> bool {
+    pub(crate) fn holds(&self, k: &SecretKey) -> bool {
         self.store.get(k).unwrap().is_some()
     }
-    fn save(&self, k: &SecretKey) {
+    pub(crate) fn save(&self, k: &SecretKey) {
         self.store.set(k, &Secret::new(SECRET)).unwrap();
     }
     /// Runs the reload a watcher event would, and lets it finish.
@@ -250,7 +250,7 @@ impl App {
         support::settle_reload(cx, &self.shell);
     }
     /// Rewrites dbento.toml as `lite` then `body` from outside the app, then reloads.
-    fn outside(&self, cx: &mut TestAppContext, body: &str) {
+    pub(crate) fn outside(&self, cx: &mut TestAppContext, body: &str) {
         std::fs::write(self.dir.join("dbento.toml"), format!("{LITE}{body}")).unwrap();
         self.reload(cx);
     }
@@ -264,7 +264,12 @@ impl App {
 
 /// The app on a workspace of `lite` and `body` over `store` and `env`, with no tab open; a
 /// `zw` in `body` gets a saved password.
-fn app(cx: &mut TestAppContext, body: &str, store: Arc<dyn SecretStore>, env: EnvLookup) -> App {
+pub(crate) fn app(
+    cx: &mut TestAppContext,
+    body: &str,
+    store: Arc<dyn SecretStore>,
+    env: EnvLookup,
+) -> App {
     app_in(cx, body, store, env, false)
 }
 
@@ -506,7 +511,7 @@ fn a_move_holds_only_while_the_file_still_says_what_was_asked() {
     );
 }
 
-fn asked(cx: &mut TestAppContext, a: &App, from: &str) {
+pub(crate) fn asked(cx: &mut TestAppContext, a: &App, from: &str) {
     let lead = format!("{from} was renamed");
     wait_real(cx, "the question", |cx| {
         label_of(cx, a.win, "confirm-detail").is_some_and(|d| d.starts_with(&lead))
@@ -2321,13 +2326,13 @@ fn closed_a_withheld_rename_with_a_locked_keychain_waits(cx: &mut TestAppContext
 }
 
 /// `store` twice: to switch, and as the app takes it.
-fn shared(store: Broken) -> (Arc<Broken>, Arc<dyn SecretStore>) {
+pub(crate) fn shared(store: Broken) -> (Arc<Broken>, Arc<dyn SecretStore>) {
     let store = Arc::new(store);
     (Arc::clone(&store), store)
 }
 
 /// Waits for the question about passwords that could not be moved yet; its text.
-fn waiting(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
+pub(crate) fn waiting(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
     wait_real(cx, "the waiting question", |cx| {
         present(cx, win, "rename-waits-retry")
     });
@@ -2339,7 +2344,7 @@ fn waiting(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
 impl App {
     /// Waits until this workspace is the one state.json saved last, then checks that its list
     /// still has `name`.
-    fn remembers(&self, cx: &mut TestAppContext, name: &str) {
+    pub(crate) fn remembers(&self, cx: &mut TestAppContext, name: &str) {
         wait_real(cx, "the state write", |_| {
             let saved = load_json::<SavedState>(&self.state()).value;
             saved

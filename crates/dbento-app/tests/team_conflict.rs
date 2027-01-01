@@ -21,7 +21,7 @@ const A: &str = "queries/a.sql";
 const REFUSAL: &str =
     "remote: potluck-reject secret_value refs/heads/main queries/a.sql password\n";
 
-fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
+pub(crate) fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
     let fx = team_fx("write");
     fx.local_commit(A, "select 2;\n");
     fx.teammate(A, "select 3;\n");
@@ -37,7 +37,12 @@ fn conflicts(cx: &mut TestAppContext, s: &TeamStarted) -> Vec<OpenConflict> {
 }
 
 /// The id of `part` of the row of the `at`th conflict.
-fn id(cx: &mut TestAppContext, s: &TeamStarted, part: &'static str, at: usize) -> ElementId {
+pub(crate) fn id(
+    cx: &mut TestAppContext,
+    s: &TeamStarted,
+    part: &'static str,
+    at: usize,
+) -> ElementId {
     part_id(part, &conflict_key(&conflicts(cx, s)[at]))
 }
 
@@ -58,7 +63,7 @@ fn click(cx: &mut TestAppContext, s: &TeamStarted, part: &'static str, at: usize
 }
 
 /// A conflict on `A` whose file has the text `newer` by now, saved and synced.
-fn changed_since(cx: &mut TestAppContext, newer: &str) -> (TeamFx, TeamStarted) {
+pub(crate) fn changed_since(cx: &mut TestAppContext, newer: &str) -> (TeamFx, TeamStarted) {
     let (fx, s) = conflicted(cx);
     write(&fx.ws, A, newer);
     touch(cx, &s);
@@ -74,7 +79,7 @@ fn compare_opens(cx: &mut TestAppContext, s: &TeamStarted) {
     });
 }
 
-fn on_disk(fx: &TeamFx, rel: &str) -> Option<String> {
+pub(crate) fn on_disk(fx: &TeamFx, rel: &str) -> Option<String> {
     std::fs::read_to_string(fx.ws.join(rel)).ok()
 }
 
