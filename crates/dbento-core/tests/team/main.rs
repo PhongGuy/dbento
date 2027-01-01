@@ -15,6 +15,8 @@ mod gone;
 #[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;
+#[cfg(unix)]
+mod hooks;
 mod in_the_way;
 mod landing;
 #[cfg(unix)]

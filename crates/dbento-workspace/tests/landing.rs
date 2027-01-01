@@ -267,7 +267,9 @@ fn the_temporary_file_sits_beside_the_target_and_goes_when_dropped() {
     let temp = landing.temp_path().to_owned();
     assert_eq!(temp.parent(), Some(dir.path()));
     let name = temp.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with(".dbento-export-"), "{name}");
+    let random = name.strip_prefix(".dbento-export-").unwrap();
+    // A longer name would be too long in a folder where this one just fits.
+    assert_eq!(random.len(), 6, "{name}");
     drop(landing);
     assert_eq!(names(dir.path()), [""; 0]);
 }

@@ -6,7 +6,7 @@ use std::io::{Read, Write as _};
 use std::path::Path;
 
 use dbento_core::file_look::Look;
-use dbento_core::{CellRef, ColumnInfo, LandError, Landing, Over};
+use dbento_core::{CellRef, ColumnInfo, LandError, Landing, Over, TempRecords};
 
 use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, hidden, safe_text};
 use crate::objects::size_words;
@@ -830,9 +830,14 @@ pub fn file_bytes(copy: CellCopy, declared: &Declared) -> Option<Vec<u8>> {
 }
 
 /// Writes `bytes` to the file at `path` whole or not at all. A database file, one of its working
-/// files and a read-only file are refused; any other old file is replaced.
-pub fn save_bytes(path: &Path, bytes: &[u8]) -> Result<(), LandError> {
-    let landing = Landing::begin(path, Over::Writable, false)?;
+/// files and a read-only file are refused; any other old file is replaced. The temporary file is
+/// noted in `records`.
+pub fn save_bytes(
+    path: &Path,
+    bytes: &[u8],
+    records: Option<&TempRecords>,
+) -> Result<(), LandError> {
+    let landing = Landing::begin_recorded(path, Over::Writable, false, records)?;
     landing
         .file()
         .write_all(bytes)

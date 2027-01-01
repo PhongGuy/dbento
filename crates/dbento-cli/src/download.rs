@@ -10,6 +10,7 @@ use dbento_core::{
 use crate::Exit;
 use crate::exec::{Interrupted, open};
 use crate::interrupt::Interrupt;
+use crate::temp_files::swept_records;
 
 /// Arguments of `dbento download`.
 #[derive(clap::Args)]
@@ -76,6 +77,8 @@ pub(crate) async fn download(
     );
     let interrupt =
         Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
+    // Before the connect, so a slow disk holds up no open session.
+    let records = swept_records();
     let mut session = match open(ws, conn, SessionOptions::default(), &interrupt).await {
         Ok(session) => session,
         Err(e) if e.is::<Interrupted>() => return Ok(Exit::Failed),
@@ -88,9 +91,12 @@ pub(crate) async fn download(
         eprintln!("interrupted");
         return Ok(Exit::Failed);
     }
-    let options = DownloadOptions::default()
+    let mut options = DownloadOptions::default()
         .with_max_size(args.max_size)
         .with_force(args.force);
+    if let Some(records) = records {
+        options = options.with_temp_records(records);
+    }
     let result = session.download_object(&key, &args.output, options).await;
     // The download already settled; a failure closing a read-only session changes nothing.
     let _ = session.close().await;

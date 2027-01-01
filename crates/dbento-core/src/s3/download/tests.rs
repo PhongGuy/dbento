@@ -2,7 +2,9 @@ use super::holder::Holder;
 use super::support::{client, gated, get, head, key, names, stub};
 use crate::aws::AwsCancel;
 use crate::s3::download::{download, land};
-use crate::{DownloadError, DownloadOptions, LandError, Landing, ObjectBrowseError, Over};
+use crate::{
+    DownloadError, DownloadOptions, LandError, Landing, ObjectBrowseError, Over, TempRecords,
+};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -45,6 +47,34 @@ async fn the_partial_is_a_hidden_sibling_while_bytes_arrive() {
     assert!(during[0].starts_with(".dbento-export-"), "{during:?}");
     assert!(matches!(result, Err(DownloadError::Timeout)), "{result:?}");
     assert!(names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn the_partial_is_on_record_only_while_the_download_runs() {
+    let s = stub(vec![head(100), get(100, &[7; 10], true)]).await;
+    let (dir, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let records = state.path().join("temp-files");
+    let opts = DownloadOptions::default().with_temp_records(TempRecords::new(&records));
+    let (c, cancel, k) = (client(s.port), AwsCancel::new(), key());
+    let dest = dir.path().join("out.bin");
+    let on_record = || std::fs::read_dir(&records).map_or(0, Iterator::count);
+    let run = download(&c, &cancel, &k, &dest, &opts);
+    let partial = async {
+        while names(dir.path()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        on_record()
+    };
+    // Once the file is seen the run is dropped, which ends the download as a cancel does.
+    tokio::select! {
+        r = run => panic!("the download ended before its partial file was seen: {r:?}"),
+        seen = partial => assert_eq!(seen, 1),
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !names(dir.path()).is_empty() || on_record() > 0 {
+        assert!(std::time::Instant::now() < deadline, "{}", on_record());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

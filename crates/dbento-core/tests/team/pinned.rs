@@ -75,7 +75,10 @@ fn moved_at((ready, settled): (&Sandbox, &Settled), pull: Pull, at: usize, act: 
     );
     let got = sync(&sb, &w, &sb.wrapped(&body));
     let which = read(sb.path(), "which").unwrap_or_default();
-    let which = which.split("dbento-no-hooks").last().unwrap_or_default();
+    let which = which
+        .split("core.hooksPath=/dev/null")
+        .last()
+        .unwrap_or_default();
     let what = format!("{pull:?}, call {at}: {} got {got:?}", which.trim());
     let (late, hand) = (at > 0 && act == FETCH, at > 0 && act == COMMIT);
     let kept = |after: &str| {

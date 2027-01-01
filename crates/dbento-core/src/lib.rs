@@ -20,8 +20,8 @@ pub use file_open::{
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
 pub use dbento_workspace::{
-    FieldKind as LoginFieldKind, LandError, Landing, MASK_VERSION, Over, WITHHELD, busy_hint,
-    refuse_database, shown as shown_field,
+    FieldKind as LoginFieldKind, KeptTemp, KeptWhy, LandError, Landing, MASK_VERSION, Over, Swept,
+    TempRecords, WITHHELD, busy_hint, refuse_database, shown as shown_field,
 };
 #[doc(hidden)]
 pub use session::{refuse_login_host, withheld::login_shown};
@@ -36,10 +36,10 @@ mod workspace;
 pub use workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
     FormattedDuration, HiddenColumn, InitError, JumpSpec, LoginField, MAX_QUERY_FILE_BYTES,
-    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin,
-    SecretSource, SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration,
-    inherited_color, is_env_secret_name, parse_duration, proxy_engine, read_text_file,
-    valid_database_name, write_text_atomic,
+    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQueries, SavedQuery,
+    SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, TransactionMode, UnreadFolder, Workspace,
+    format_duration, inherited_color, is_env_secret_name, parse_duration, proxy_engine,
+    read_text_file, valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]

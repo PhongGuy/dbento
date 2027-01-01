@@ -10,14 +10,14 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use dbento_core::ai_policy::BYTE_BUDGET;
-use dbento_core::{QueryFileError, Workspace};
+use dbento_core::{Databases, QueryFileError, Workspace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ToolError;
 use crate::server::DbentoServer;
 
-/// The most saved queries one listing returns.
+/// The most saved queries, and the most unreadable folders, one listing returns.
 const MAX_LISTED: usize = 1000;
 
 /// `read_saved_query` input.
@@ -34,6 +34,10 @@ pub(crate) struct SavedList {
     queries: Vec<SavedEntry>,
     /// More saved queries exist than were listed.
     truncated: bool,
+    /// The folders under `queries/` that could not be read in full, sorted by path. Their
+    /// queries may be missing from the list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable_folders: Vec<String>,
 }
 
 /// One saved query file.
@@ -61,19 +65,27 @@ pub(crate) struct SavedText {
 }
 
 /// Every exposed `.sql`, `.js`, `.surql`, `.redis`, `.partiql` or `.s3` file under `queries/`,
-/// sorted by path.
+/// sorted by path, and the folders there that could not be read. A folder of an unexposed
+/// connection is left out without a word.
 pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> {
     let ws = server.workspace().await?;
-    let found = blocking(move || {
+    let (found, unread) = blocking(move || {
         queries_inside(&ws)?;
-        let queries = ws.saved_queries().map_err(|_| unreadable())?;
-        Ok(queries
+        let saved = ws.saved_queries().map_err(|_| unreadable())?;
+        let found: Vec<_> = saved
+            .queries
             .into_iter()
             .map(|q| {
                 let gates = [gate(&ws, q.path()), target_connection(&ws, q.path())];
                 (q, gates)
             })
-            .collect::<Vec<_>>())
+            .collect();
+        let unread: Vec<_> = saved
+            .unread
+            .into_iter()
+            .map(|folder| (folder_gates(&ws, &folder.path), folder.path))
+            .collect();
+        Ok((found, unread))
     })
     .await?;
     let mut queries: Vec<SavedEntry> = found
@@ -86,7 +98,18 @@ pub(crate) async fn list(server: &DbentoServer) -> Result<SavedList, ToolError> 
         .collect();
     let truncated = queries.len() > MAX_LISTED;
     queries.truncate(MAX_LISTED);
-    Ok(SavedList { queries, truncated })
+    // Only paths go out: the reason is the system's own text.
+    let unreadable_folders = unread
+        .iter()
+        .filter(|(gates, _)| gates.is_empty() || gates.iter().any(|c| server.exposed(c)))
+        .map(|(_, path)| slashed(path))
+        .take(MAX_LISTED)
+        .collect();
+    Ok(SavedList {
+        queries,
+        truncated,
+        unreadable_folders,
+    })
 }
 
 /// The text of one saved query, cut to the byte budget.
@@ -167,6 +190,24 @@ fn gate(ws: &Workspace, rel: &Path) -> Option<String> {
         let in_folder = rel.components().count() > 2;
         (in_folder && ws.declared(name).is_some()).then(|| name.to_owned())
     })
+}
+
+/// The connections of which one must be exposed for the unreadable `folder` to be named; empty
+/// when it belongs to none. It is judged as a query directly in it would be. A parent's own
+/// folder also holds its children's, and a listed child already tells the AI its parent's name.
+fn folder_gates(ws: &Workspace, folder: &Path) -> Vec<String> {
+    let Some(gate) = gate(ws, &folder.join("x.sql")) else {
+        return Vec::new();
+    };
+    let parent = ws
+        .declared(&gate)
+        .filter(|_| folder == Path::new("queries").join(&gate));
+    let mut gates = Vec::new();
+    if let Some(Databases::Listed(names)) = parent.and_then(|p| p.databases()) {
+        gates.extend(names.iter().map(|name| format!("{gate}/{name}")));
+    }
+    gates.push(gate);
+    gates
 }
 
 /// The path with `/` between its parts on every platform.

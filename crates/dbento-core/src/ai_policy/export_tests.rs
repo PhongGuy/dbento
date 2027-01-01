@@ -117,3 +117,36 @@ fn an_edit_leaves_the_section_as_the_file_has_it() {
     let saved = edit(&dir, &ws(&p), PolicyEdit::Enabled(true));
     assert!(saved["workspaces"][WS].get("export").is_none(), "{saved}");
 }
+
+#[test]
+fn only_a_section_that_does_not_parse_is_malformed() {
+    let malformed = |entry: Value| ws(&load(entry).1).export().is_malformed();
+    for bad in [
+        json!({"keep_hours": "168"}),
+        json!({"keep_hours": -1}),
+        json!({"keep_hours": 1.5}),
+        json!({"enabled": "yes", "keep_hours": 168}),
+        json!({"dir": 3}),
+        json!(7),
+        json!([]),
+    ] {
+        assert!(malformed(json!({"export": bad})), "{bad}");
+    }
+    for good in [
+        Value::Null,
+        json!({}),
+        json!({"keep_hours": null, "later": 1}),
+        json!({"keep_hours": 1000}),
+        json!({"enabled": true, "keep_hours": 2}),
+    ] {
+        assert!(!malformed(json!({"export": good})), "{good}");
+    }
+    assert!(!malformed(json!({"enabled": true})), "no section");
+    assert!(!WorkspacePolicy::default().export().is_malformed());
+}
+
+#[test]
+fn a_list_in_place_of_the_section_turns_nothing_on() {
+    let (_d, p) = load(json!({"export": [true, true]}));
+    assert!(!ws(&p).export().enabled());
+}

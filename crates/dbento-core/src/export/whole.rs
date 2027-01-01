@@ -15,7 +15,7 @@ use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSumma
 use crate::session::ReadOnlyMode;
 use crate::{
     CancelHandle, CellRef, Classification, ColumnInfo, Engine, ExecuteError, Landing, Limits, Over,
-    ParamValues, ReadOnlyEnforcement, ResultBatch, Session, Writes,
+    ParamValues, ReadOnlyEnforcement, ResultBatch, Session, TempRecords, Writes,
 };
 
 mod count;
@@ -144,6 +144,7 @@ pub struct ExportJob {
     params: ParamValues,
     no_clobber: bool,
     private: bool,
+    temp_records: Option<TempRecords>,
     cut: Option<PathBuf>,
     refuse_categories: &'static [&'static str],
     refuse_object_reads: bool,
@@ -170,6 +171,7 @@ impl ExportJob {
             params: ParamValues::default(),
             no_clobber: false,
             private: false,
+            temp_records: None,
             cut: None,
             refuse_categories: &[],
             refuse_object_reads: false,
@@ -203,6 +205,12 @@ impl ExportJob {
     /// The file is created owner-only (0600 on Unix), never taking an existing file's mode.
     pub fn private(mut self) -> Self {
         self.private = true;
+        self
+    }
+
+    /// Notes the temporary file in `records`, so a sweep can remove it if the export is cut off.
+    pub fn with_temp_records(mut self, records: TempRecords) -> Self {
+        self.temp_records = Some(records);
         self
     }
 
@@ -655,12 +663,17 @@ async fn pump(
 /// Checks `job`'s destination and makes its temp file, off the async threads.
 async fn begin_file(job: &ExportJob) -> Result<Landing, ExportError> {
     let (path, private) = (job.path.clone(), job.private);
+    let records = job.temp_records.clone();
     let over = if job.no_clobber {
         Over::Nothing
     } else {
         Over::Writable
     };
-    match tokio::task::spawn_blocking(move || Landing::begin(&path, over, private)).await {
+    match tokio::task::spawn_blocking(move || {
+        Landing::begin_recorded(&path, over, private, records.as_ref())
+    })
+    .await
+    {
         Ok(begun) => begun.map_err(ExportError::Destination),
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(_) => Err(ExportError::Cancelled { rows: 0 }),

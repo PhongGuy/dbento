@@ -674,6 +674,7 @@ impl ValuePanel {
         let run = key.run;
         // Named now, since the result may be gone by the time the save fails.
         let m = model.read(cx);
+        let records = m.spec().temp_records();
         let column = (m.results().get(at.stmt))
             .and_then(|r| r.store.columns().get(at.col))
             .map_or("", |c| c.name());
@@ -734,7 +735,7 @@ impl ValuePanel {
             let written = cx
                 .background_spawn(async move {
                     let bytes = file_bytes(copy, &declared).ok_or(RESULT_CHANGED.to_owned())?;
-                    save_bytes(&to, &bytes)
+                    save_bytes(&to, &bytes, records.as_ref())
                         .map(|()| bytes.len())
                         .map_err(|e| format!("Could not save the file: {}", land_error_text(&e)))
                 })
