@@ -1,14 +1,18 @@
 //! The app's query history: entries queued on the main thread and written in order off it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use dbento_core::{
     Engine, ExecuteError, History, HistoryEntry, HistoryError, HistoryFilter, HistoryOutcome,
 };
+use futures_util::FutureExt as _;
+use futures_util::future::Shared;
 use gpui_kit::{App, AppContext as _, Context, Task};
 
+use crate::crash::writes::InFlight;
 use crate::file_lock::{Locked, Locker, POLL, try_share};
 use crate::quit_save::{Job, report};
 use crate::runner::{StatementEnd, StopReason};
@@ -23,6 +27,9 @@ pub struct HistoryLog {
     path: PathBuf,
     history: Arc<Mutex<Option<History>>>,
     queue: Arc<Mutex<Vec<HistoryEntry>>>,
+    // Whether the newest job has yet to take the queue, so entries added now are its to write.
+    waiting: Arc<AtomicBool>,
+    newest: Option<Shared<Task<u64>>>,
     written: u64,
 }
 
@@ -33,6 +40,8 @@ impl HistoryLog {
             path,
             history: Arc::new(Mutex::new(None)),
             queue: Arc::new(Mutex::new(Vec::new())),
+            waiting: Arc::default(),
+            newest: None,
             written: 0,
         }
     }
@@ -43,22 +52,41 @@ impl HistoryLog {
         self.write(entries, cx).detach();
     }
 
-    /// `append`, as a task that ends once `entries` are written. Dropping it stops the write,
-    /// which leaves them to the next one.
+    /// `append`, as a task that ends once `entries` are written. The write starts in this turn,
+    /// so a crash in it still waits for them, and goes on when the task is dropped.
     pub(crate) fn write(&mut self, entries: Vec<HistoryEntry>, cx: &mut Context<Self>) -> Task<()> {
         if entries.is_empty() {
             return Task::ready(());
         }
         lock(&self.queue).extend(entries);
-        let (path, history, queue) = (
+        let joins = self.waiting.swap(true, Ordering::SeqCst);
+        let job = match &self.newest {
+            Some(job) if joins => job.clone(),
+            _ => self.start_job(cx),
+        };
+        cx.spawn(async move |_, _| {
+            job.await;
+        })
+    }
+
+    // Starts a job that writes the queue, and counts what it wrote whoever waits for it.
+    fn start_job(&mut self, cx: &mut Context<Self>) -> Shared<Task<u64>> {
+        let (path, history, queue, waiting) = (
             self.path.clone(),
             Arc::clone(&self.history),
             Arc::clone(&self.queue),
+            Arc::clone(&self.waiting),
         );
+        let in_flight = InFlight::start();
+        let job = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            write_queue(&path, &history, &queue, &waiting)
+        });
+        let job = job.shared();
+        self.newest = Some(job.clone());
+        let ended = job.clone();
         cx.spawn(async move |this, cx| {
-            let written = cx
-                .background_spawn(async move { write_queue(&path, &history, &queue) })
-                .await;
+            let written = ended.await;
             let _ = this.update(cx, |log, cx| {
                 if written > 0 {
                     log.written += written;
@@ -66,6 +94,8 @@ impl HistoryLog {
                 }
             });
         })
+        .detach();
+        job
     }
 
     /// Writes whatever is queued when it runs, after any write already under way. For a quit: what
@@ -165,8 +195,12 @@ fn write_queue(
     path: &std::path::Path,
     history: &Mutex<Option<History>>,
     queue: &Mutex<Vec<HistoryEntry>>,
+    waiting: &AtomicBool,
 ) -> u64 {
     let mut slot = lock(history);
+    // Before the queue is taken, so an entry this job misses starts the next one; after the lock,
+    // so a disk that hangs holds one waiting job and no more.
+    waiting.store(false, Ordering::SeqCst);
     let entries = std::mem::take(&mut *lock(queue));
     // Nothing queued opens no file, which opening would create.
     if entries.is_empty() {
@@ -307,5 +341,43 @@ mod tests {
             log.flush_job()();
         });
         assert_eq!(kept(&path), 1);
+    }
+
+    #[gpui_kit::test]
+    fn entries_share_the_job_that_waits_and_are_counted_once(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let entry = || lock(&queued(&path).queue).remove(0);
+        let log = cx.new(|_| HistoryLog::new(path.clone()));
+        let (first, second) = log.update(cx, |log, cx| {
+            let first = log.write(vec![entry()], cx);
+            assert!(log.waiting.load(Ordering::SeqCst), "its job waits");
+            (first, log.write(vec![entry(), entry()], cx))
+        });
+        cx.run_until_parked();
+        assert!(first.is_ready() && second.is_ready(), "both are told");
+        assert_eq!(log.read_with(cx, |log, _| log.written()), 3);
+        assert_eq!(kept(&path), 3);
+        // Nothing waits now, so the next entry has a job of its own.
+        let third = log.update(cx, |log, cx| log.write(vec![entry()], cx));
+        cx.run_until_parked();
+        assert!(third.is_ready());
+        assert_eq!(kept(&path), 4);
+    }
+
+    #[gpui_kit::test]
+    fn a_write_is_counted_when_nobody_waits_for_it(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let entry = || lock(&queued(&path).queue).remove(0);
+        let log = cx.new(|_| HistoryLog::new(path.clone()));
+        // The one that starts the job and the one that joins it, both dropped at once.
+        log.update(cx, |log, cx| {
+            drop(log.write(vec![entry()], cx));
+            drop(log.write(vec![entry()], cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(log.read_with(cx, |log, _| log.written()), 2);
+        assert_eq!(kept(&path), 2);
     }
 }

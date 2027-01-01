@@ -283,6 +283,34 @@ fn staged_edits_cannot_apply_or_commit_under_the_fence(cx: &mut TestAppContext) 
     );
 }
 
+// The fence refuses the commit's own run, so the rows shown are older than the commit.
+#[gpui_kit::test]
+fn a_connection_changed_during_the_commit_leaves_saving_off(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "9", cx)), "staged");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "applies");
+    wait_prompt(cx, &m);
+    let run = m.update(cx, |m, cx| {
+        m.commit(cx);
+        let now_read_only = false;
+        m.set_fence(Some(Fence::Changed { now_read_only }), cx);
+        m.run_id()
+    });
+    wait_idle(cx, &m);
+    let ws = Arc::clone(&fx.ws);
+    drop(m.update(cx, |m, cx| m.reconnect(ws, cx)));
+    wait_real(cx, "the new session", |cx| {
+        m.read_with(cx, |m, _| m.read_only().is_some())
+    });
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 1);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "8", cx)), "staged");
+    m.read_with(cx, |m, _| {
+        assert_eq!((m.run_id(), m.editable()), (run, true), "the old rows");
+        assert!(!m.can_save(), "no save on them");
+    });
+}
+
 #[gpui_kit::test]
 fn reconnect_lifts_the_fence_before_it_connects(cx: &mut TestAppContext) {
     let fx = fixture("", "");

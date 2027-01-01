@@ -84,3 +84,13 @@ fn the_temporary_file_records_sit_beside_the_history() {
         assert_eq!(p.temp_records.parent(), p.history.parent());
     }
 }
+
+#[test]
+fn crash_reports_sit_beside_the_history() {
+    let p = StatePaths::in_dir(Path::new("/x"));
+    assert_eq!(p.crashes, Path::new("/x/crashes"));
+    if let Some(p) = StatePaths::platform() {
+        assert!(p.crashes.ends_with("dbento/crashes"));
+        assert_eq!(p.crashes.parent(), p.history.parent());
+    }
+}

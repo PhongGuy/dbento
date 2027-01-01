@@ -3,8 +3,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,38 @@ impl Draft {
             ..self
         }
     }
+}
+
+/// A draft write or removal, ready to run off the main thread.
+pub(crate) type DraftOp = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+/// One tab's draft operations on their way to the disk: one runs and the newest waits. One that
+/// is replaced loses nothing, since its [`DraftSlot`] skips it once a newer one was made.
+#[derive(Default)]
+pub(crate) struct OpQueue {
+    next: Mutex<Option<DraftOp>>,
+    // Held through each operation, so a disk that hangs holds one waiting job and no more.
+    turn: Mutex<()>,
+}
+
+impl OpQueue {
+    /// Puts `op` in the place of one that waits; true when the caller must start a job that calls
+    /// `run_job`, false when one already waits that will take this operation.
+    #[must_use]
+    pub(crate) fn push_for_job(&self, op: DraftOp) -> bool {
+        lock(&self.next).replace(op).is_none()
+    }
+
+    /// Runs the newest operation, after any under way.
+    pub(crate) fn run_job(&self) -> io::Result<()> {
+        let _turn = lock(&self.turn);
+        let op = lock(&self.next).take();
+        op.map_or(Ok(()), |op| op())
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // The file of one draft at one moment.
@@ -261,7 +293,8 @@ fn read_regular(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::twice;
+    use super::{OpQueue, twice};
+    use std::sync::{Arc, Mutex, mpsc};
 
     #[test]
     fn a_failed_read_is_tried_once_more() {
@@ -274,5 +307,39 @@ mod tests {
             assert_eq!(twice(read), got);
             assert_eq!(n, tries);
         }
+    }
+
+    #[test]
+    fn a_hanging_draft_write_holds_one_waiting_job_that_runs_the_newest() {
+        let queue = OpQueue::default();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let op = |n: u32| -> super::DraftOp {
+            let ran = Arc::clone(&ran);
+            Box::new(move || {
+                ran.lock().unwrap().push(n);
+                Ok(())
+            })
+        };
+        let (started, starts) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let first = op(1);
+            let hangs = Box::new(move || {
+                started.send(()).unwrap();
+                let _ = released.recv();
+                first()
+            });
+            assert!(queue.push_for_job(hangs), "nothing waits");
+            s.spawn(|| queue.run_job().unwrap());
+            starts.recv().unwrap();
+            assert!(queue.push_for_job(op(2)), "the first has begun");
+            s.spawn(|| queue.run_job().unwrap());
+            for n in 3..5 {
+                assert!(!queue.push_for_job(op(n)), "one waits");
+            }
+            drop(release);
+        });
+        assert_eq!(*ran.lock().unwrap(), [1, 4]);
+        assert!(queue.push_for_job(op(5)), "all ended");
     }
 }

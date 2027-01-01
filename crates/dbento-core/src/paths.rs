@@ -38,6 +38,8 @@ pub struct StatePaths {
     pub ai_policy: PathBuf,
     /// The audit log of every AI tuning attempt, one JSON object per line.
     pub ai_tuning: PathBuf,
+    /// The folder of crash reports and the locks of the runs that may write one.
+    pub crashes: PathBuf,
     /// The folder of files the MCP `export` tool writes, one subfolder per workspace.
     pub mcp_exports: PathBuf,
     /// The records of temporary files made in the user's folders, for [`crate::TempRecords`].
@@ -47,8 +49,8 @@ pub struct StatePaths {
 impl StatePaths {
     /// The platform locations: state, settings, keymap, team and AI policy under the config
     /// dir, history, drafts, approvals, team conflicts, SSH known hosts, environment secret
-    /// targets, the AI tuning log and temporary file records under the data dir, MCP exports under
-    /// the cache dir, each in a `dbento` folder. `None` without a home directory.
+    /// targets, the AI tuning log, crash reports and temporary file records under the data dir, MCP
+    /// exports under the cache dir, each in a `dbento` folder. `None` without a home directory.
     pub fn platform() -> Option<StatePaths> {
         let config = dirs::config_dir()?.join("dbento");
         let data = dirs::data_dir()?.join("dbento");
@@ -66,6 +68,7 @@ impl StatePaths {
             env_secret_targets: data.join("env_secret_targets"),
             ai_policy: config.join("ai_policy.json"),
             ai_tuning: data.join("ai_tuning.jsonl"),
+            crashes: data.join("crashes"),
             mcp_exports: cache.join("mcp-exports"),
             temp_records: data.join("temp-files"),
         })
@@ -86,6 +89,7 @@ impl StatePaths {
             env_secret_targets: dir.join("env_secret_targets"),
             ai_policy: dir.join("ai_policy.json"),
             ai_tuning: dir.join("ai_tuning.jsonl"),
+            crashes: dir.join("crashes"),
             mcp_exports: dir.join("mcp-exports"),
             temp_records: dir.join("temp-files"),
         }
