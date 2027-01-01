@@ -1255,6 +1255,7 @@ fn refuse_to_take_a_place(
     note: &Note,
     head: Option<&str>,
     (old, new): (&str, &str),
+    role: Role,
     opts: &GitOptions,
 ) -> Result<(), SyncError> {
     let index = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
@@ -1339,13 +1340,14 @@ fn refuse_to_take_a_place(
     Err(SyncError::TakesPlace {
         paths: taken.map(std::borrow::Cow::into_owned).collect(),
         from: shown(old.as_bytes()),
+        by_sync: role == Role::Write,
     })
 }
 
 /// Notes that what is private in `queries/<old>/` is so in `queries/<new>/` too, with the user's
 /// answers, and that the team's files there are the team's under the new name. The old entries stay, as
-/// nothing has moved yet. Refuses, with nothing noted, where a file of a member who may write would
-/// take the place of one the team has.
+/// nothing has moved yet. Refuses, with nothing noted, where a file would take the place of one the team
+/// has.
 pub(crate) fn carry(
     binding: &Binding,
     old: &str,
@@ -1362,13 +1364,9 @@ pub(crate) fn carry(
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
     let head = rev(dir, "HEAD", opts)?;
-    match binding.role {
-        // What a reader has is never sent.
-        Role::Read => {}
-        Role::Write => {
-            refuse_to_take_a_place(dir, &book.note, head.as_deref(), (&old, &new), opts)?
-        }
-    }
+    // A reader sends nothing, but may be allowed to write later.
+    let (names, role) = ((&*old, &*new), binding.role);
+    refuse_to_take_a_place(dir, &book.note, head.as_deref(), names, role, opts)?;
     let from = folded(old.as_bytes());
     let before = book.note.clone();
     book.look_past(dir, old.as_bytes(), opts)?;

@@ -56,9 +56,16 @@ fn disk(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 /// The rename of `old` to `new` is refused for the team's files `paths`, and nothing has changed.
 #[track_caller]
 fn refused(sb: &Sandbox, w: &Path, old: &str, new: &str, paths: &[&str]) {
+    refused_as("write", sb, w, (old, new), paths);
+}
+
+/// [`refused`] for a member with `role`.
+#[track_caller]
+fn refused_as(role: &str, sb: &Sandbox, w: &Path, (old, new): (&str, &str), paths: &[&str]) {
     let plan = plan_of(w, old, new);
+    let state = bind(sb, w, role);
     let before = disk(w);
-    let got = carry(sb, w, &plan, &sb.options());
+    let got = team_carry_private(&state, &plan, &sb.options());
     let Err(FolderSyncError::Sync(e @ SyncError::TakesPlace { .. })) = got else {
         panic!("{old} to {new} was not refused: {got:?}");
     };
@@ -280,26 +287,71 @@ fn a_folder_that_the_index_has_in_another_case_is_looked_at_as_well() {
     refused(&sb, &w, "b", "a", &[A]);
 }
 
+/// The rename of `old` to `new` with `state`, unless it is refused.
+fn try_rename(
+    sb: &Sandbox,
+    w: &Path,
+    state: &StatePaths,
+    (old, new): (&str, &str),
+) -> Result<(), FolderSyncError> {
+    let plan = plan_of(w, old, new);
+    let hold = team_carry_private(state, &plan, &sb.options())?;
+    plan.apply().unwrap();
+    plan.move_queries().unwrap();
+    drop(hold);
+    Ok(())
+}
+
 #[test]
-fn a_reader_and_a_folder_no_team_syncs_are_never_refused() {
-    for bound in [true, false] {
-        let sb = Sandbox::new();
-        let w = two(&sb, "*.tmp\n", &[A, B]);
-        let state = if bound {
-            bind(&sb, &w, "read")
-        } else {
-            StatePaths::in_dir(&sb.path().join("none"))
-        };
-        for (old, new) in [("a", "c"), ("b", "a"), ("c", "b")] {
-            let plan = plan_of(&w, old, new);
-            let hold = team_carry_private(&state, &plan, &sb.options()).unwrap();
-            plan.apply().unwrap();
-            plan.move_queries().unwrap();
-            drop(hold);
-        }
-        assert_eq!(read(&w, A), Some(text(B)));
-        assert_eq!(read(&w, B), Some(text(A)));
+fn a_folder_no_team_syncs_is_never_refused() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, B]);
+    let state = StatePaths::in_dir(&sb.path().join("none"));
+    for names in [("a", "c"), ("b", "a"), ("c", "b")] {
+        try_rename(&sb, &w, &state, names).unwrap();
     }
+    assert_eq!(read(&w, A), Some(text(B)));
+    assert_eq!(read(&w, B), Some(text(A)));
+}
+
+#[test]
+fn a_reader_s_private_file_is_not_sent_once_the_reader_may_write() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A]);
+    write(&w, EXCLUDE, "queries/b/\n");
+    write(&w, B, "my own\n");
+    synced(&sb, &w);
+    let state = bind(&sb, &w, "read");
+    try_rename(&sb, &w, &state, ("a", "c")).unwrap();
+    let got = try_rename(&sb, &w, &state, ("b", "a"));
+    let synced = sync(&sb, &w, &sb.options());
+    assert!(
+        !sb.stored(&bare(&sb), "my own\n"),
+        "it was sent: {synced:?}"
+    );
+    assert!(got.is_err(), "it was not refused");
+    assert_eq!(read(&w, B).as_deref(), Some("my own\n"));
+}
+
+#[test]
+fn a_reader_is_refused_and_told_to_choose_another_name() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, B]);
+    let state = bind(&sb, &w, "read");
+    try_rename(&sb, &w, &state, ("a", "c")).unwrap();
+    refused_as("read", &sb, &w, ("b", "a"), &[A]);
+    let said = try_rename(&sb, &w, &state, ("b", "a")).unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        "The team still has queries/a/q.sql, and a file from queries/b/ would take its place. \
+         Choose another name."
+    );
+    // Another name is a way out, and so is the way back.
+    for names in [("b", "d"), ("c", "a"), ("d", "b")] {
+        try_rename(&sb, &w, &state, names).unwrap();
+    }
+    assert_eq!(read(&w, A), Some(text(A)));
+    assert_eq!(read(&w, B), Some(text(B)));
 }
 
 #[test]

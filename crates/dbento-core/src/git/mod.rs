@@ -362,12 +362,14 @@ pub enum SyncError {
     },
     /// A rename would put a file of this machine where the team still has another, and a sync would send
     /// the one for the other. Nothing was renamed or noted.
-    #[error("{}", takes_place(paths, from))]
+    #[error("{}", takes_place(paths, from, *by_sync))]
     TakesPlace {
         /// The team's files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
         /// The folder to rename in the same form, with a `/` at its end.
         from: String,
+        /// Whether a sync can settle it, which one of a member who only reads cannot.
+        by_sync: bool,
     },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
@@ -718,15 +720,19 @@ pub(crate) fn in_use(path: &str, log: &str) -> String {
     )
 }
 
-fn takes_place(paths: &[String], from: &str) -> String {
+fn takes_place(paths: &[String], from: &str, by_sync: bool) -> String {
     let (files, their) = if paths.len() == 1 {
         ("a file", "its")
     } else {
         ("files", "their")
     };
+    let way = if by_sync {
+        "Sync and answer what it asks, then rename again, or choose another name."
+    } else {
+        "Choose another name."
+    };
     format!(
-        "The team still has {}, and {files} from {} would take {their} place. Sync and answer what it \
-         asks, then rename again, or choose another name.",
+        "The team still has {}, and {files} from {} would take {their} place. {way}",
         few(paths),
         crate::display_key(from)
     )
