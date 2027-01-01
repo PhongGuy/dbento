@@ -165,6 +165,10 @@ pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. 
 pub const ROWS_BEFORE_COMMIT: &str = "These rows were loaded before your last commit. Saving is \
     off so no edit lands on the wrong row; copy what you typed, then run the table again.";
 
+/// Why rows take no save after a COMMIT whose outcome is not known.
+pub const ROWS_SAVE_UNKNOWN: &str = "It is not known whether your last save went through. Saving \
+    is off so nothing is saved twice; copy what you typed, then run the table again to check.";
+
 /// Why rows take no save once the transaction they were loaded in has ended.
 pub const ROWS_FROM_BLOCK: &str = "These rows were loaded in a transaction that has ended. Saving \
     is off so no edit lands on the wrong row; copy what you typed, then run the table again.";
@@ -174,6 +178,8 @@ pub const ROWS_FROM_BLOCK: &str = "These rows were loaded in a transaction that 
 enum Behind {
     /// This tab's own commit.
     Commit,
+    /// A COMMIT of this tab's edits that may or may not have gone through.
+    Unknown,
     /// The transaction they were loaded in.
     Block,
 }
@@ -183,6 +189,7 @@ impl Behind {
     fn why(self) -> &'static str {
         match self {
             Behind::Commit => ROWS_BEFORE_COMMIT,
+            Behind::Unknown => ROWS_SAVE_UNKNOWN,
             Behind::Block => ROWS_FROM_BLOCK,
         }
     }
@@ -4964,11 +4971,9 @@ impl TabModel {
                             m.set_browse(state, cx);
                         }
                     }
-                    Ok(Err(e)) if commit => m.banner = Some(staged::commit_error_text(&e)),
+                    Ok(Err(e)) if commit => m.commit_failed(&e),
                     Err(_) if commit => {
-                        m.banner = Some(staged::commit_error_text(&ApplyError::CommitUnknown(
-                            ExecuteError::SessionClosed,
-                        )))
+                        m.commit_failed(&ApplyError::CommitUnknown(ExecuteError::SessionClosed))
                     }
                     // A failed ROLLBACK closed its session, and the server rolls back on close.
                     _ => {}
@@ -4976,6 +4981,15 @@ impl TabModel {
                 cx.notify();
             });
         }));
+    }
+
+    // Only `CommitFailed` proves that nothing was committed, so any other error, later ones
+    // included, turns saving off rather than risk the same edits twice.
+    fn commit_failed(&mut self, e: &ApplyError) {
+        self.banner = Some(staged::commit_error_text(e));
+        if !matches!(e, ApplyError::CommitFailed(_)) {
+            self.behind = Some(Behind::Unknown);
+        }
     }
 
     /// Whether a loaded cell is sent back as a number: only SQLite keeps a value's stored

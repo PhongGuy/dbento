@@ -1,17 +1,18 @@
-//! Rows that outlive the transaction they were read in take no save. The edits stay, and a run
-//! brings saving back.
+//! Rows that outlive what they were read from take no save: a transaction that ended, a COMMIT
+//! whose outcome is unknown. The edits stay, and a run brings saving back.
 use crate::support::{
-    browsing, fixture, init_tokio, pg_ready, ready, value_of, wait_idle, wait_prompt, wait_real,
-    wait_real_or,
+    browsing, db, fixture, init_tokio, pg_ready, ready, relayed_pg_spec, value_of, wait_idle,
+    wait_prompt, wait_real, wait_real_or,
 };
-use dbento_app::runner::{Event, RunnerTuning};
-use dbento_app::tab_model::{ROWS_FROM_BLOCK, SaveState, TabModel};
+use dbento_app::browse::BrowseEvent;
+use dbento_app::runner::{Event, RunnerSpec, RunnerTuning};
+use dbento_app::tab_model::{ROWS_FROM_BLOCK, ROWS_SAVE_UNKNOWN, SaveState, TabModel};
 use dbento_app::txn::{
     COMMIT_UNCONFIRMED, IDLE_ROLLED_BACK, ROWS_IN_OPEN_TXN, SAVE_IN_TXN, TXN_TICK, TxnOutcome,
     lost_text,
 };
 use dbento_core::{CellRef, RelationRef, TxnState, Workspace};
-use gpui_kit::{Entity, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -80,6 +81,24 @@ fn saves_after_a_run(cx: &mut TestAppContext, m: &Entity<TabModel>) {
         None,
         "the commit went through"
     );
+}
+/// A tab on `spec` with `rel` loaded and editable.
+fn browse_on(cx: &mut TestAppContext, spec: RunnerSpec, rel: RelationRef) -> Entity<TabModel> {
+    let m = cx.new(|_| TabModel::new(spec));
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &BrowseEvent, cx| {
+            if let BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| m.load_target(rel, cx));
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    m
 }
 /// The table loaded inside a transaction that has swapped the two rows' keys.
 fn swapped_in_block(cx: &mut TestAppContext, m: &Entity<TabModel>) {
@@ -311,6 +330,90 @@ fn a_reconnect_with_the_same_settings_leaves_saving_on(cx: &mut TestAppContext) 
         wait_idle(cx, &m);
         assert_eq!(value_of(&fx, "t", "note", 1), "typed");
     }
+}
+
+/// A COMMIT that surely failed leaves the rows as they were.
+#[gpui_kit::test]
+fn a_commit_that_met_a_lock_can_be_tried_again(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    stage(cx, &m);
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    let reader = rusqlite::Connection::open(db(&fx)).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t")
+        .unwrap();
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    let banner = m.read_with(cx, |m, _| m.edit_banner().map(str::to_owned));
+    let banner = banner.expect("the commit failed");
+    assert!(banner.contains("Nothing was committed"), "{banner}");
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves again");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    assert_eq!(value_of(&fx, "t", "note", 1), "typed");
+}
+
+/// The task that waits for the COMMIT ends without its answer, while a reader holds the COMMIT up.
+#[gpui_kit::test]
+fn a_commit_whose_task_died_takes_no_second_save(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    stage(cx, &m);
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    let reader = rusqlite::Connection::open(db(&fx)).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t")
+        .unwrap();
+    m.update(cx, |m, cx| m.commit(cx));
+    // Replacing the runtime ends every task on it.
+    init_tokio(cx);
+    wait_idle(cx, &m);
+    let banner = m.read_with(cx, |m, _| m.edit_banner().map(str::to_owned));
+    assert!(banner.expect("a banner").contains("unknown"));
+    refuses(cx, &m, ROWS_SAVE_UNKNOWN, "a dead task");
+    let banner = m.read_with(cx, |m, _| m.edit_banner().map(str::to_owned));
+    assert!(banner.is_some(), "the banner stays");
+}
+
+/// The connection is cut while the server holds the COMMIT, which goes on to succeed there.
+#[gpui_kit::test]
+fn a_commit_cut_off_takes_no_second_save(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (server, _dir, spec, relay) = rt.block_on(relayed_pg_spec());
+    let other = rt.block_on(server.admin());
+    let does = |sql: &str| rt.block_on(other.batch_execute(sql)).unwrap();
+    let count = |sql: &str| -> i64 { rt.block_on(other.query_one(sql, &[])).unwrap().get(0) };
+    does(
+        "CREATE TABLE t(id int PRIMARY KEY, name text, note text); \
+         INSERT INTO t VALUES (1, 'first', 'n'), (2, 'second', 'n'); \
+         CREATE FUNCTION held() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock(7); RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER held AFTER UPDATE ON t DEFERRABLE INITIALLY DEFERRED \
+         FOR EACH ROW EXECUTE FUNCTION held();",
+    );
+    let m = browse_on(cx, spec, RelationRef::new("public", "t"));
+    stage(cx, &m);
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    does("SELECT pg_advisory_lock(7)");
+    m.update(cx, |m, cx| m.commit(cx));
+    let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    wait_real(cx, "the COMMIT to wait", |_| count(waits) == 1);
+    relay.cut();
+    wait_idle(cx, &m);
+    let banner = m.read_with(cx, |m, _| m.edit_banner().map(str::to_owned));
+    assert!(banner.expect("a banner").contains("unknown"));
+    refuses(cx, &m, ROWS_SAVE_UNKNOWN, "a cut commit");
+    does("SELECT pg_advisory_unlock(7)");
+    wait_real(cx, "the server to end the COMMIT", |_| count(waits) == 0);
 }
 
 /// More rows of a table whose loaded ones outlived their block would mix the two states.
