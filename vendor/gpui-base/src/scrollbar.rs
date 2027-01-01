@@ -1496,6 +1496,7 @@ impl Element for Scrollbar {
         // the offset the content opens at, and the application's own scrolls
         // (`scroll_to_item`, following a growing list, rows measured again)
         // move the thumb without showing it, as AppKit's overlay scrollers do.
+        // Dbento P1: any change of the offset shows it, see DBENTO-PATCHES.
         let current_offset = self.scroll_handle.offset();
         let _by_user = inner.user_scrolled || inner.dragged_axis.is_some();
         if inner

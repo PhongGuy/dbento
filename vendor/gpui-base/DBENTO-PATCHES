@@ -15,5 +15,5 @@ P1
 
 Drop condition: remove this directory, its workspace exclude and both
 [patch.crates-io] entries when a gpui-kit release resolves a gpui-base
-that passes the scrollbar tests in crates/dbento-app/tests/smooth_scroll.rs
-and scroll_areas.rs without the patch. 1.2.0 does not.
+that passes the scrollbar tests in crates/dbento-app/tests/smooth_scroll.rs,
+scroll_areas.rs and definition_panel.rs without the patch. 1.2.0 does not.
