@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::AddToQueryError;
+use super::order::Order;
 use crate::format::{LexKind, Tok, closes_unopened, lex, open_somewhere, stops_short};
 use crate::{Engine, Writes};
 
@@ -11,8 +12,8 @@ use crate::{Engine, Writes};
 pub(super) struct Query<'a> {
     /// The text as written, without the `;` that ends it and the space around it.
     pub(super) body: Cow<'a, str>,
-    /// Whether the query itself, not only one inside it, has an ORDER BY.
-    pub(super) ordered: bool,
+    /// The order of the query itself, not of one inside it.
+    pub(super) order: Order,
     /// `q`, or the first of `q1`, `q2` and so on that the query does not mention.
     pub(super) free_name: String,
 }
@@ -50,7 +51,7 @@ pub(super) fn read(
     }
     Ok(Query {
         body: without_last(sql, &toks, ends),
-        ordered: ordered(code),
+        order: Order::read(engine, code),
         free_name: free_name(code),
     })
 }
@@ -89,15 +90,15 @@ fn read_apart(engine: Engine, kind: LexKind, text: &str) -> bool {
 }
 
 /// A token that is neither space nor comment.
-struct Code<'a> {
-    kind: LexKind,
-    text: &'a str,
+pub(super) struct Code<'a> {
+    pub(super) kind: LexKind,
+    pub(super) text: &'a str,
 }
 
 impl<'a> Code<'a> {
     /// The word this token holds, else "". MySQL reads `1.INTO` as a number and a word where the
     /// lexer sees one number, so the letters that end a number count as a word.
-    fn word(&self) -> &'a str {
+    pub(super) fn word(&self) -> &'a str {
         match self.kind {
             LexKind::Word => self.text,
             LexKind::Number => {
@@ -123,11 +124,11 @@ fn is_comment(kind: LexKind) -> bool {
 }
 
 /// Whether `code` holds these words one after another.
-fn has_words(code: &[Code<'_>], words: &[&str]) -> bool {
+pub(super) fn has_words(code: &[Code<'_>], words: &[&str]) -> bool {
     code.windows(words.len()).any(|at| are_words(at, words))
 }
 
-fn are_words(code: &[Code<'_>], words: &[&str]) -> bool {
+pub(super) fn are_words(code: &[Code<'_>], words: &[&str]) -> bool {
     code.iter()
         .zip(words)
         .all(|(c, word)| c.word().eq_ignore_ascii_case(word))
@@ -221,24 +222,6 @@ fn free_name(code: &[Code<'_>]) -> String {
         name = format!("q{n}");
     }
     name
-}
-
-/// Whether the query has an ORDER BY of its own. In one that starts with `(` any ORDER BY counts,
-/// since the parentheses may be around all of it.
-fn ordered(code: &[Code<'_>]) -> bool {
-    let any_depth = code.first().is_some_and(|c| c.text == "(");
-    let mut depth = 0usize;
-    code.iter().enumerate().any(|(i, c)| {
-        match c.text {
-            "(" => depth += 1,
-            ")" => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        (any_depth || depth == 0)
-            && code
-                .get(i..i + 2)
-                .is_some_and(|at| are_words(at, &["ORDER", "BY"]))
-    })
 }
 
 /// `sql` without its last `ends` semicolon tokens and the space around it; a comment after them

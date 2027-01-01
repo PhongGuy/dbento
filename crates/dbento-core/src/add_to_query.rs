@@ -1,5 +1,8 @@
 //! Wraps a query the user wrote in one that filters its result, without changing its text.
 
+mod order;
+#[cfg(test)]
+mod order_tests;
 mod read;
 #[cfg(test)]
 mod sqlite_tests;
@@ -83,7 +86,8 @@ pub fn adds_to_query(engine: Engine) -> bool {
 /// `sql` as the inner query of a new one that keeps only the rows passing `filters`. `writes` is
 /// how the run of `sql` was classified, and `columns` are those of its result. `filters` holds a
 /// result column's index and the text in its field; blank texts are skipped. Refuses whatever
-/// might not mean the same once wrapped.
+/// might not mean the same once wrapped. The order of `sql` is asked for again where its terms are
+/// columns of the result; otherwise a comment says that it may be lost.
 pub fn add_to_query(
     engine: Engine,
     sql: &str,
@@ -108,11 +112,12 @@ pub fn add_to_query(
             Some(column) => Ok((column, text)),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    refuse_unclear_names(
-        engine,
-        columns,
-        filtered.iter().map(|(column, _)| column.name()),
-    )?;
+    let names = Names::of(engine, columns)?;
+    if let Some((column, _)) = filtered.iter().find(|(c, _)| names.unclear(c.name())) {
+        return Err(AddToQueryError::Duplicate {
+            column: column.name().to_owned(),
+        });
+    }
 
     // SQLite may name the columns of a derived table otherwise than those of the result, so there
     // the filtered level is a CTE that names each by its position.
@@ -149,24 +154,26 @@ pub fn add_to_query(
     // The limit in the middle keeps the server from testing rows before the query is finished.
     let level = format!("(SELECT * FROM (\n{}\n) AS q {word} {count})", query.body);
     let select = if by_position {
-        let names: Vec<_> = columns
+        let listed: Vec<_> = columns
             .iter()
             .map(|column| quote_ident(engine, column.name()))
             .collect();
-        let names = names.join(", ");
-        format!("WITH {level_name}({names}) AS {level}\nSELECT * FROM {level_name}")
+        let listed = listed.join(", ");
+        format!("WITH {level_name}({listed}) AS {level}\nSELECT * FROM {level_name}")
     } else {
         format!("SELECT * FROM {level} AS q")
     };
+    let order = query.order.repeated(engine, level_name, columns, &names);
     let text = format!(
         "{HEAD}\
          -- The inner {word} drops no rows: it makes the server finish your query before it filters.\n\
          -- Without it the query can be faster, but may give other rows.\n\
-         {}{}{}{select}\nWHERE {};",
+         {}{}{}{select}\nWHERE {}{};",
         if by_position { NAMES } else { "" },
         if stored_order { STORED } else { "" },
-        if query.ordered { ORDER_LOST } else { "" },
+        if order.is_none() { ORDER_LOST } else { "" },
         conditions.join("\nAND "),
+        order.unwrap_or_default(),
     );
     // Asked again of the whole, so no column name can have broken out of its quotes.
     if read::settled(engine, &text).is_none() || statement_count(engine, &text) != 1 {
@@ -193,53 +200,62 @@ fn level(engine: Engine) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Refuses a filtered name that could mean another column once the result is a derived table.
-fn refuse_unclear_names<'a>(
+/// Which names of a result still mean one column once the result is a derived table.
+struct Names<'a> {
     engine: Engine,
-    columns: &[ColumnInfo],
-    mut filtered: impl Iterator<Item = &'a str>,
-) -> Result<(), AddToQueryError> {
-    // SQLite makes another name of these even where a list gives the names.
-    let boolean =
-        |name: &&str| name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false");
-    if engine == Engine::Sqlite
-        && let Some(name) = columns.iter().map(ColumnInfo::name).find(boolean)
-    {
-        return Err(AddToQueryError::Renamed {
-            column: name.to_owned(),
-        });
-    }
-    let key = |name: &str| {
-        if engine == Engine::Postgres {
-            name.to_owned()
-        } else {
-            name.to_ascii_lowercase()
+    repeated: Vec<&'a str>,
+}
+
+impl<'a> Names<'a> {
+    /// The names of `columns`. Refuses those the engine takes in no derived table or changes there.
+    fn of(engine: Engine, columns: &'a [ColumnInfo]) -> Result<Self, AddToQueryError> {
+        // SQLite makes another name of these even where a list gives the names.
+        let boolean =
+            |name: &&str| name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false");
+        if engine == Engine::Sqlite
+            && let Some(name) = columns.iter().map(ColumnInfo::name).find(boolean)
+        {
+            return Err(AddToQueryError::Renamed {
+                column: name.to_owned(),
+            });
         }
-    };
-    let mut seen = HashSet::new();
-    let repeated: Vec<&str> = columns
-        .iter()
-        .map(ColumnInfo::name)
-        .filter(|name| !seen.insert(key(name)))
-        .collect();
-    let Some(first) = repeated.first() else {
-        return Ok(());
-    };
-    // MySQL takes no derived table with two columns of one name. SQLite renames the second `id`
-    // to `id:1`, so there a name of that form may be either column.
-    let unclear = if engine == Engine::Mysql {
-        Some(*first)
-    } else {
-        filtered.find(|name| {
-            repeated.iter().any(|r| key(r) == key(name))
-                || (engine == Engine::Sqlite && numbered(name))
-        })
-    };
-    unclear.map_or(Ok(()), |name| {
-        Err(AddToQueryError::Duplicate {
-            column: name.to_owned(),
-        })
-    })
+        let key = |name: &str| {
+            if engine == Engine::Postgres {
+                name.to_owned()
+            } else {
+                name.to_ascii_lowercase()
+            }
+        };
+        let mut seen = HashSet::new();
+        let repeated: Vec<&str> = columns
+            .iter()
+            .map(ColumnInfo::name)
+            .filter(|name| !seen.insert(key(name)))
+            .collect();
+        // MySQL takes no derived table with two columns of one name.
+        match repeated.first() {
+            Some(name) if engine == Engine::Mysql => Err(AddToQueryError::Duplicate {
+                column: (*name).to_owned(),
+            }),
+            _ => Ok(Self { engine, repeated }),
+        }
+    }
+
+    /// Whether the engine takes `a` and `b` for one name.
+    fn same(&self, a: &str, b: &str) -> bool {
+        if self.engine == Engine::Postgres {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    }
+
+    /// Whether `name` may be more than one column. SQLite renames the second `id` to `id:1`, so
+    /// beside a repeated name one of that form may be either.
+    fn unclear(&self, name: &str) -> bool {
+        self.repeated.iter().any(|other| self.same(other, name))
+            || (self.engine == Engine::Sqlite && !self.repeated.is_empty() && numbered(name))
+    }
 }
 
 /// Whether `name` ends in `:` and digits.
