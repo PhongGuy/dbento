@@ -206,8 +206,7 @@ fn run(db: &Connection, sql: &str) -> (Vec<ColumnInfo>, Vec<String>) {
     (columns, rows)
 }
 
-#[test]
-fn a_repeated_order_gives_sqlites_rows_as_the_query_did() {
+fn sqlite() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b TEXT);
@@ -220,6 +219,12 @@ fn a_repeated_order_gives_sqlites_rows_as_the_query_did() {
          INSERT INTO u VALUES (3), (1);",
     )
     .unwrap();
+    db
+}
+
+#[test]
+fn a_repeated_order_gives_sqlites_rows_as_the_query_did() {
+    let db = sqlite();
     for (sql, by) in [
         (
             "SELECT rowid, a AS rowid FROM t ORDER BY rowid",
@@ -247,6 +252,27 @@ fn a_repeated_order_gives_sqlites_rows_as_the_query_did() {
             Some("q.a, q.b"),
         ),
         ("SELECT a FROM q ORDER BY a DESC", Some("q1.a DESC")),
+        (
+            "SELECT id, b AS \"Total\" FROM t ORDER BY \"Total\"",
+            Some("q.Total"),
+        ),
+        (
+            "SELECT id, max(b) FROM t GROUP BY id ORDER BY 2",
+            Some("q.\"max(b)\""),
+        ),
+        (
+            "SELECT id, b AS \"b c\" FROM t ORDER BY `b c`",
+            Some("q.\"b c\""),
+        ),
+        (
+            "SELECT id, b AS \"b c\" FROM t ORDER BY [b c]",
+            Some("q.\"b c\""),
+        ),
+        // Only the compound inside the parentheses takes its collation from another arm.
+        (
+            "SELECT id FROM t WHERE b IN (SELECT 'C' UNION SELECT 'd' UNION SELECT 'a') ORDER BY id DESC",
+            Some("q.id DESC"),
+        ),
         // The bare name is the column of `t` here, and the result shows the one of `u`.
         (
             "SELECT u.id, t.b FROM t LEFT JOIN u USING (id) ORDER BY id DESC",
@@ -282,7 +308,7 @@ fn a_repeated_order_gives_sqlites_rows_as_the_query_did() {
 #[test]
 fn a_name_sqlite_numbered_is_only_mentioned() {
     let over = |columns: &[&str]| {
-        let sql = "SELECT 1 FROM t ORDER BY \"a:1\"";
+        let sql = "SELECT 1 FROM t ORDER BY `a:1`";
         order_over(Engine::Sqlite, columns, sql)
     };
     assert_eq!(over(&["id", "a", "a", "a:1"]), None);
@@ -290,4 +316,93 @@ fn a_name_sqlite_numbered_is_only_mentioned() {
         over(&["id", "a", "a:1"]).as_deref(),
         Some("\nORDER BY q.\"a:1\";")
     );
+}
+
+#[test]
+fn an_order_sqlite_would_read_otherwise_outside_is_only_mentioned() {
+    let db = sqlite();
+    for (sql, by) in [
+        // A string here, since no column has the name that the result gives the expression.
+        (
+            "SELECT id, max(b) FROM t GROUP BY id ORDER BY \"max(b)\" DESC",
+            "q.\"max(b)\" DESC",
+        ),
+        // The compound sorts by the collation of `t.a`, its result by that of the first arm.
+        (
+            "SELECT 'x' AS a UNION ALL SELECT a FROM t ORDER BY a",
+            "q.a",
+        ),
+        (
+            "SELECT 'x' AS a UNION ALL SELECT a FROM t ORDER BY 1 DESC",
+            "q.a DESC",
+        ),
+        ("SELECT 'x' AS a UNION SELECT a FROM t ORDER BY a", "q.a"),
+        (
+            "SELECT b || '' AS a FROM t EXCEPT SELECT a FROM t WHERE id = 4 ORDER BY a",
+            "q.a",
+        ),
+        (
+            "SELECT b || '' AS a FROM t INTERSECT SELECT b COLLATE NOCASE FROM t ORDER BY a",
+            "q.a",
+        ),
+    ] {
+        let (columns, rows) = run(&db, sql);
+        let text =
+            add_to_query(Engine::Sqlite, sql, Writes::No, &columns, &[(0, "!null")]).unwrap();
+        assert!(
+            text.contains(ORDER_LOST) && text.ends_with("IS NOT NULL;"),
+            "{text}"
+        );
+        let kept: Vec<_> = rows
+            .into_iter()
+            .filter(|r| !r.starts_with("Null"))
+            .collect();
+        let repeated = format!("{}\nORDER BY {by};", text.trim_end_matches(';'));
+        assert_ne!(run(&db, &repeated).1, kept, "{repeated}");
+    }
+    // A value, though a column may have its name.
+    let sql = "SELECT 1 FROM t ORDER BY \"current_date\"";
+    let got = order_over(Engine::Sqlite, &["id", "current_date"], sql);
+    assert_eq!(got, None);
+}
+
+#[test]
+fn a_parenthesised_query_after_a_with_list_is_only_mentioned() {
+    use Engine::{Mysql, Postgres, Sqlite};
+    for sql in [
+        "WITH x AS (SELECT 1) (SELECT id FROM t ORDER BY id DESC)",
+        "WITH x (a, b) AS (SELECT 1, 2), y AS (SELECT 3) ((SELECT id FROM t ORDER BY id))",
+        "WITH x AS (SELECT 1) (SELECT id FROM t) UNION SELECT id FROM u ORDER BY id",
+        "WITH x AS (SELECT 1) (WITH y AS (SELECT 1) SELECT id FROM t ORDER BY id)",
+    ] {
+        for engine in [Postgres, Mysql, Sqlite] {
+            assert_eq!(order(engine, sql), None, "{engine:?}: {sql}");
+        }
+    }
+    for sql in [
+        "WITH values AS MATERIALIZED (SELECT 1) (SELECT id FROM t ORDER BY id)",
+        "WITH RECURSIVE x AS (SELECT 1 AS a) CYCLE a SET c USING p (SELECT id FROM t ORDER BY id)",
+        "WITH x AS (SELECT 1) (VALUES (1) ORDER BY 1)",
+        "WITH x AS (SELECT 1) (TABLE t ORDER BY id)",
+    ] {
+        assert_eq!(order(Postgres, sql), None, "{sql}");
+    }
+    let repeated = Some("\nORDER BY q.id;");
+    for sql in [
+        "WITH x AS (SELECT 1) SELECT id FROM t ORDER BY id",
+        "WITH x (a) AS NOT MATERIALIZED (SELECT 1) SELECT id FROM t ORDER BY id",
+        "WITH x AS (SELECT 1 ORDER BY 1) SELECT id FROM t WHERE id IN (SELECT 1) ORDER BY id",
+    ] {
+        assert_eq!(order(Postgres, sql).as_deref(), repeated, "{sql}");
+    }
+    // No order of its own, only one in the list.
+    let sql = "WITH x AS (SELECT 1 ORDER BY 1) (SELECT id FROM t)";
+    assert_eq!(order(Postgres, sql).as_deref(), Some(";"));
+}
+
+#[test]
+fn sysdate_is_a_value_in_a_mariadb_mode() {
+    let of = |engine| order_over(engine, &["sysdate"], "SELECT 1 FROM t ORDER BY SysDate");
+    assert_eq!(of(Engine::Mysql), None);
+    assert!(of(Engine::Postgres).is_some() && of(Engine::Sqlite).is_some());
 }

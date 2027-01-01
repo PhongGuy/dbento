@@ -20,6 +20,21 @@ async fn keeps_order(s: &mut Session, engine: Engine, label: &str, cases: &[&str
     }
 }
 
+/// Asserts that a query in parentheses after a WITH list keeps its rows, and that the wrap says its
+/// order may be lost.
+async fn mentions_order_after_with(s: &mut Session, engine: Engine, label: &str) {
+    let sql = "WITH x AS (SELECT 1 AS one) (SELECT id, name FROM o ORDER BY id DESC)";
+    let w = whole(s, sql).await;
+    let text = wrapped_text(engine, sql, &w, 0, ">2");
+    assert!(
+        text.contains("-- The query's own ORDER BY may not hold here;")
+            && !text.contains("\nORDER BY"),
+        "{label}: {text}"
+    );
+    let got = cells(typed_rows(s, &text, None).await);
+    assert_eq!(got, field(engine, &w, 0, ">2"), "{label}: {text}");
+}
+
 /// Names that differ by case, accent and a space, in no order, and a column per kind that sorts
 /// by more than its text.
 const ROWS: &str = "INSERT INTO o VALUES (4, 'b', 40, 'low'), (2, 'C', NULL, 'high'), (9, 'a', 5, 'mid'), \
@@ -70,6 +85,7 @@ async fn postgres_keeps_the_order_it_repeats() {
         "VALUES (3, 'x'), (1, 'y'), (2, 'z') ORDER BY column1",
     ];
     keeps_order(&mut s, Engine::Postgres, "pg", &own).await;
+    mentions_order_after_with(&mut s, Engine::Postgres, "pg").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -90,5 +106,6 @@ async fn mysql_and_mariadb_keep_the_order_they_repeat() {
             "SELECT id, n / 7 AS n FROM o ORDER BY n DESC",
         ];
         keeps_order(&mut s, Engine::Mysql, &label, &own).await;
+        mentions_order_after_with(&mut s, Engine::Mysql, &label).await;
     }
 }
