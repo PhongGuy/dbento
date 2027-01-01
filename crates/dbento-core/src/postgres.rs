@@ -50,7 +50,7 @@ use crate::introspect::{
 };
 use crate::params::pg::PgPiece;
 use crate::proxy_route::ProxyRoute;
-use crate::rowedit::Param;
+use crate::rowedit::{Param, PrintLooks, PrintSettings, looks_of, pg_print_settings};
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver,
@@ -1097,6 +1097,7 @@ struct Unread {
     /// The text of a statement that could save changes on its own, sent with no block open. Never a
     /// COMMIT: the server answers one with an error, a cancel's included, only if it rolled back.
     alone: Option<String>,
+    looks: Option<PrintLooks>,
 }
 
 /// How far the drain of an owed result has come.
@@ -1596,6 +1597,13 @@ async fn finish(u: &mut Unread, owed: &SharedOwed, cancel: &PgCancel, abort: &Ab
     end
 }
 
+/// Notes for the script's looks that its statement ran to its end.
+fn note_complete(looks: Option<&PrintLooks>) {
+    if let Some(looks) = looks {
+        looks_of(looks).completed = true;
+    }
+}
+
 /// `finish` without what the end means for the statement's fate.
 async fn read_to_end(
     u: &mut Unread,
@@ -1613,11 +1621,13 @@ async fn read_to_end(
         completed,
         doubt: _,
         alone: _,
+        looks,
     } = u;
     let (settles, completed) = (*settles, &*completed);
     let rows = &mut rows.by_ref().inspect(|item| {
         if matches!(item, Ok(SimpleQueryMessage::CommandComplete(_))) {
             completed.store(true, Ordering::SeqCst);
+            note_complete(looks.as_ref());
         }
     });
     let too_late = |e: &_| follows_commit(settles, completed.load(Ordering::SeqCst), e);
@@ -1643,7 +1653,10 @@ async fn read_to_end(
                 *phase = Phase::Stopping;
                 *left = cancel.wait + CAP_WAIT_MAX;
             }
-            Read::TimedOut | Read::Broke => {
+            read => {
+                if let (Read::TimedOut, Some(looks)) = (read, &looks) {
+                    looks_of(looks).let_go = true;
+                }
                 end_session(owed, abort);
                 return End::Lost;
             }
@@ -1926,6 +1939,8 @@ pub(crate) struct PgDriver {
     /// Set once a SET or RESET is sent on this session; see `Session::settings_changed`.
     settings_changed: Arc<AtomicBool>,
     read_check: ReadCheck,
+    /// For the next script; see `look_at_print`.
+    looks: Option<PrintLooks>,
     /// Stops unread rows the session still owes when it is dropped without `close`.
     orphans: OrphanGuard,
     /// Set by `close`; see `later_lost`.
@@ -2004,6 +2019,8 @@ pub(crate) struct PgScript {
     read_only: bool,
     cancel: Arc<PgCancel>,
     read_check: ReadCheck,
+    /// Where to note the settings the next statement prints under, when they are asked for.
+    looks: Option<PrintLooks>,
 }
 
 /// A running statement. Truncating or dropping it leaves the unread rows owed, for the next
@@ -2044,6 +2061,7 @@ pub(crate) struct PgStream {
     _statement: Statement,
     /// A bound statement's piece, which maps an error's position onto the user's text.
     piece: Option<PgPiece>,
+    looks: Option<PrintLooks>,
 }
 
 impl Drop for PgStream {
@@ -2185,6 +2203,7 @@ impl Driver for PgDriver {
             read_only: params.read_only,
             settings_changed: Arc::default(),
             read_check: ReadCheck::default(),
+            looks: None,
             later_lost: Arc::default(),
         })
     }
@@ -2213,6 +2232,7 @@ impl Driver for PgDriver {
             read_only: self.read_only,
             cancel: Arc::clone(&self.cancel),
             read_check: Arc::clone(&self.read_check),
+            looks: self.looks.take(),
         }
     }
 
@@ -2329,6 +2349,11 @@ impl Driver for PgDriver {
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
             (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sent));
+        // A function named may belie its label, so a statement that calls one proves nothing.
+        let called = reach
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|r| r.funcs.len());
         // The wrapper travels alone, before the user's text: its SELECT takes the snapshot,
         // so the statement cannot make the transaction read-write. It is owed from before
         // it is sent, so any failure after this point ends it.
@@ -2370,6 +2395,9 @@ impl Driver for PgDriver {
             }
         };
         script.current_effect = effect;
+        if let Some(looks) = &script.looks {
+            looks_of(looks).steady = effect == Effect::None && called == Some(0);
+        }
         match prepared {
             Ok(statement) => {
                 let column_count = Some(statement.columns().len());
@@ -2445,6 +2473,9 @@ impl Driver for PgDriver {
                     script.current_effect,
                     Effect::EndsBlock | Effect::EndsFailedBlock
                 ));
+        // Rows read in a block never take a save, and a cancel that met a look would fail the block.
+        let looks = script.looks.take().filter(|_| idle);
+        let before = looks.as_ref().map(|_| script.look(true));
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         let sent = match bound.as_deref() {
@@ -2487,6 +2518,9 @@ impl Driver for PgDriver {
                 return Err(err);
             }
         };
+        if let Some(looks) = &looks {
+            looks_of(looks).after = Some(script.look(false));
+        }
         // The query stream lives in the PgStream from the start, so a drop before the first
         // answer leaves the reply owed; every exit but RowDescription clears it first.
         let mut stream = PgStream {
@@ -2511,6 +2545,7 @@ impl Driver for PgDriver {
             sql,
             _statement: statement.clone(),
             piece,
+            looks,
         };
         // The first message tells a row statement from one without rows, and carries a
         // failure that comes before any row.
@@ -2537,12 +2572,17 @@ impl Driver for PgDriver {
                     }
                     stream.builder = BatchBuilder::new(described.len());
                     stream.answered = true;
+                    // Answered before this message was, so it is only picked up here.
+                    if let (Some(looks), Some(before)) = (&stream.looks, before) {
+                        let found = before.await.ok().flatten();
+                        looks_of(looks).before = Some(found);
+                    }
                     stream.close_on_truncate = limits.on_truncate == OnTruncate::Close;
                     return Ok((columns, stream));
                 }
                 // Read on to ReadyForQuery, which the server sends right behind this: until then
                 // the client reports the transaction state from before the statement.
-                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.complete(n),
                 Some(Ok(_)) => {}
                 // Read on, so that the status byte is the one this error leaves.
                 Some(Err(e)) if stream.follows_commit(&e) => {}
@@ -2633,7 +2673,7 @@ impl Driver for PgDriver {
                     }
                 }
                 // Not the end yet: a bound write is only committed, or refused, after this.
-                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.complete(n),
                 Some(Ok(_)) => {}
                 Some(Err(e)) if stream.follows_commit(&e) => {}
                 Some(Err(e)) if !stream.stands_despite(&e) => {
@@ -2867,6 +2907,11 @@ WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.a
 ORDER BY a.attnum";
 
 impl PgDriver {
+    /// Has the next script note the settings it prints under.
+    pub(crate) fn look_at_print(&mut self) -> PrintLooks {
+        Arc::clone(self.looks.insert(Arc::default()))
+    }
+
     /// A script whose pieces with placeholders run with `values`.
     pub(crate) fn start_script_with(&mut self, sql: &str, values: ParamValues) -> PgScript {
         let mut script = self.start_script(sql);
@@ -3372,6 +3417,34 @@ impl PgScript {
         settle_quietly(&self.client, &self.owed, &self.close, &self.cancel, next).await
     }
 
+    /// Asks for the print settings in a request of its own, sent at once, so the server answers it
+    /// in order with the statement. A cancel meant for that may meet the look instead: `ahead` of
+    /// the statement it is sent again, and behind it the look is. A task takes the answer, as one
+    /// left unread would hold up the rest.
+    fn look(&self, ahead: bool) -> JoinHandle<Option<PrintSettings>> {
+        let (client, cancel) = (Arc::clone(&self.client), Arc::clone(&self.cancel));
+        let mut look = Box::pin(async move {
+            let found = pg_print_settings(&client).await;
+            if found.is_some() {
+                return found;
+            }
+            if !ahead {
+                return pg_print_settings(&client).await;
+            }
+            if cancel.requested.load(Ordering::SeqCst) {
+                cancel.cancel();
+            }
+            None
+        });
+        let early = (&mut look).now_or_never();
+        self.cancel.runtime.spawn(async move {
+            match early {
+                Some(found) => found,
+                None => look.await,
+            }
+        })
+    }
+
     /// Whether the next statement ends the user's transaction; see `ends_transaction`.
     fn ends_transaction_next(&self) -> bool {
         let next = self.pieces.as_slice().first();
@@ -3455,7 +3528,14 @@ impl PgStream {
             completed: AtomicBool::new(self.completed.is_some()),
             doubt,
             alone: self.alone.then(|| self.sql.clone()),
+            looks: self.looks.take(),
         }));
+    }
+
+    /// Notes the CommandComplete, which told of `rows` rows.
+    fn complete(&mut self, rows: u64) {
+        self.completed = Some(rows);
+        note_complete(self.looks.as_ref());
     }
 
     fn follows_commit(&self, e: &tokio_postgres::Error) -> bool {
@@ -3533,6 +3613,7 @@ impl Drop for Sent<'_> {
                 completed: AtomicBool::new(self.completed),
                 doubt: self.commit.take(),
                 alone: None,
+                looks: None,
             }));
         }
     }

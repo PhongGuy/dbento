@@ -5,10 +5,11 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, quote_ident};
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{self as my_catalog, rel_filter};
 use crate::postgres::{PgDriver, cell};
-use crate::rowedit::Sort;
+use crate::rowedit::{PrintSettings, Sort};
 use crate::session::Driver;
 use crate::sqlite::{SqliteDriver, known_schema};
 use crate::workspace::Engine;
+use tokio_postgres::Client;
 
 /// One column of an edit target.
 #[non_exhaustive]
@@ -200,6 +201,18 @@ impl EditTarget {
     /// takes on so key text parses and returns as that session's browse reads it.
     pub(crate) fn pins(&self) -> &[(String, String)] {
         &self.pins
+    }
+
+    /// The settings the session that described the target printed keys under, for
+    /// `Session::check_print`; empty on an engine that has no such check.
+    pub fn print_settings(&self) -> PrintSettings {
+        if self.engine == Engine::Postgres {
+            PrintSettings {
+                values: self.pins.clone(),
+            }
+        } else {
+            PrintSettings::default()
+        }
     }
 
     /// The target as a session with these output settings would describe it.
@@ -435,14 +448,7 @@ pub(crate) async fn pg_edit_target(
     }
     let only = relkind == "r" && has_children;
     let settings = d.catalog(PG_PINNED_SQL, &[]).await?;
-    let pins = match settings.first() {
-        Some(row) => PG_PINNED
-            .iter()
-            .enumerate()
-            .map(|(i, name)| Ok(((*name).to_owned(), cell::<String>(row, i)?)))
-            .collect::<Result<Vec<_>, IntrospectError>>()?,
-        None => Vec::new(),
-    };
+    let pins = pg_settings(&settings)?.values;
     let mut target = EditTarget::new(
         rel.clone(),
         Engine::Postgres,
@@ -470,6 +476,25 @@ const PG_PINNED_SQL: &str = "SELECT pg_catalog.current_setting('DateStyle'), \
 pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('TimeZone'), \
 pg_catalog.current_setting('extra_float_digits'), pg_catalog.current_setting('lc_monetary'), \
 pg_catalog.current_setting('bytea_output')";
+
+fn pg_settings(rows: &[tokio_postgres::Row]) -> Result<PrintSettings, IntrospectError> {
+    let Some(row) = rows.first() else {
+        return Ok(PrintSettings::default());
+    };
+    let values = PG_PINNED
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Ok(((*name).to_owned(), cell::<String>(row, i)?)));
+    let values = values.collect::<Result<_, IntrospectError>>()?;
+    Ok(PrintSettings { values })
+}
+
+/// The settings `pg_edit_target` notes, read in one request that is sent on the first poll; None
+/// when the server does not answer them.
+pub(crate) async fn pg_print_settings(client: &Client) -> Option<PrintSettings> {
+    let rows = client.query_typed(PG_PINNED_SQL, &[]).await.ok()?;
+    pg_settings(&rows).ok()
+}
 
 /// Describes a SQLite table or view for editing; an unknown schema or relation is `Unexpected`.
 pub(crate) async fn sqlite_edit_target(
