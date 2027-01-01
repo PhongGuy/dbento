@@ -101,3 +101,20 @@ fn the_vendored_gpui_component_is_still_the_one_resolved() {
         "vendor patch not applied: gpui-component 1.2.0 resolves from the registry"
     );
 }
+
+// The freed-table test passes on the kit's own builder too, so the patch is read in the source.
+#[test]
+fn the_vendored_row_menu_builder_holds_the_table_weakly() {
+    let state = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/gpui-component/src/table/state.rs"
+    ))
+    .expect("the vendored table state");
+    let builders: Vec<&str> = state
+        .split(".context_menu({\n")
+        .skip(1)
+        .filter_map(|body| body.lines().next())
+        .map(str::trim)
+        .collect();
+    assert_eq!(builders, ["let view = cx.entity().downgrade();"]);
+}
