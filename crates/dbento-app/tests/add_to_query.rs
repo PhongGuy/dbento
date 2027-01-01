@@ -278,6 +278,26 @@ fn the_button_opens_the_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_button_takes_the_query_of_the_result_that_shows(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    let (first, second) = (
+        "SELECT id, name FROM t WHERE id < 3",
+        "SELECT id, name FROM t WHERE id > 2",
+    );
+    o.run(cx, &format!("{first}; {second}"));
+    o.idle(cx);
+    let m = o.model(cx);
+    // Both are filtered, so the wrong one would open just as well.
+    narrow(cx, &m, 0, 1, "ann");
+    narrow(cx, &m, 1, 1, "ann");
+    click_id(cx, o.win, ("statement-result", 1usize));
+    click_id(cx, o.win, ADD);
+    assert_eq!(tabs(cx, &o), 2);
+    let sql = tab_sql(cx, &o);
+    assert!(sql.contains(second) && !sql.contains(first), "{sql}");
+}
+
+#[gpui_kit::test]
 fn a_refusal_shows_a_notice_and_opens_nothing(cx: &mut TestAppContext) {
     let o = opened(cx, T, "", 0);
     o.run(cx, "SELECT id AS a, name AS a FROM t");
