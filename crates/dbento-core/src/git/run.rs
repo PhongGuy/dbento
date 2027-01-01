@@ -208,7 +208,7 @@ fn spawn(
     let cancel: Option<&dyn Fn() -> bool> = opts.cancel.is_some().then_some(&cancelled);
     let (mut set, mut remove) = (opts.env.clone(), &SCRUBBED[..]);
     if let Some(index) = &opts.index {
-        set.push((INDEX.into(), index.into()));
+        set.push((INDEX.into(), index.path().into()));
         remove = &SCRUBBED[1..];
     }
     let own = Instant::now() + limit;

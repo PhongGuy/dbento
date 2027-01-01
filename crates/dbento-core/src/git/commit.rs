@@ -336,6 +336,7 @@ pub(super) fn on_disk_now(
 ) -> Result<OnDisk, SyncError> {
     let scratch = private_folder()?;
     let copy = scratch.index();
+    let copy = copy.path();
     let index = local(&["rev-parse", "--git-path", "index"], dir, opts)?;
     let index = on_disk(dir, index.trim_ascii_end());
     // Git looks again at a file no older than its index, or it would miss an edit made right after
@@ -343,8 +344,8 @@ pub(super) fn on_disk_now(
     let copied = fs::metadata(&index)
         .and_then(|meta| meta.modified())
         .and_then(|time| {
-            fs::copy(&index, &copy)?;
-            let file = File::options().write(true).open(&copy)?;
+            fs::copy(&index, copy)?;
+            let file = File::options().write(true).open(copy)?;
             file.set_modified(time)
         });
     match copied {

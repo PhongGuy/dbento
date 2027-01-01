@@ -45,7 +45,7 @@ pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
-use scratch::PrivateFolder;
+use scratch::{AsideIndex, PrivateFolder};
 pub(crate) use shape::{folders_of, on_disk};
 pub(crate) use way::few;
 
@@ -59,7 +59,7 @@ pub struct GitOptions {
     lock_wait: Duration,
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
-    index: Option<PathBuf>,
+    index: Option<AsideIndex>,
     /// When every call has to be over, whatever its own limit.
     deadline: Option<Instant>,
     /// The files a sync may delete or empty for the whole team.

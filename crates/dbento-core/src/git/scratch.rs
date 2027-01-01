@@ -1,5 +1,5 @@
-//! The folders git work happens in, or puts a copy in. What lies in one tells of the workspace's files,
-//! private ones too, so nobody but the user may look into it.
+//! The folders git work happens in, or puts a copy in. What lies in one tells of the workspace's
+//! files, private ones too, so nobody but the user may look into it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,8 +35,18 @@ impl PrivateFolder {
     }
 
     /// Where the index goes that [`GitOptions::aside`](super::GitOptions) has git use.
-    pub(super) fn index(&self) -> PathBuf {
-        self.path().join("index")
+    pub(super) fn index(&self) -> AsideIndex {
+        AsideIndex(self.path().join("index"))
+    }
+}
+
+/// The path of an index in a [`PrivateFolder`]. Only such a folder gives one out.
+#[derive(Debug, Clone)]
+pub(super) struct AsideIndex(PathBuf);
+
+impl AsideIndex {
+    pub(super) fn path(&self) -> &Path {
+        &self.0
     }
 }
 
@@ -62,8 +72,8 @@ mod tests {
                 let mode = path.metadata().unwrap().permissions().mode();
                 assert_eq!(mode & 0o777, 0o700);
             }
-            std::fs::write(folder.index(), "").unwrap();
-            assert_eq!(folder.index().parent(), Some(path.as_path()));
+            std::fs::write(folder.index().path(), "").unwrap();
+            assert_eq!(folder.index().path().parent(), Some(path.as_path()));
             drop(folder);
             assert!(!path.exists());
         }
