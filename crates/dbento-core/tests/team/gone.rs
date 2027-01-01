@@ -380,7 +380,7 @@ fn a_second_rename_after_the_copy_went_still_knows_the_rule() {
 }
 
 /// Commits the repository `rel` of its own into `w` and gives it to the team.
-fn repository(sb: &Sandbox, w: &Path, rel: &str) {
+pub(crate) fn repository(sb: &Sandbox, w: &Path, rel: &str) {
     let at = w.join(rel);
     fs::create_dir_all(&at).unwrap();
     sb.git(&at, &["init", "-q"]);

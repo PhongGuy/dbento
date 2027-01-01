@@ -23,7 +23,8 @@ use super::rules::hid_by;
 use super::run::git_fed;
 use super::scratch::private_folder;
 use super::shape::{
-    Spot, folders_of, held, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
+    Spot, folders_of, held, is_plain_file, missing_or_readable, on_disk, paths, pathspec_file,
+    refuse_swapped, spot, under,
 };
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
@@ -1231,15 +1232,109 @@ impl PrivateHold {
 /// calls may take together, as it runs on the UI thread.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
+/// Refuses to rename the folder `old` to `new` where one of its files, private ones included, would
+/// stand where commit `head` or the index has another: a save would send the one for the other, and no
+/// note could tell them apart. Case counts nowhere, as the disk of a teammate may ignore it. A file
+/// of the team's that goes back to where it was takes no other's place.
+fn refuse_to_take_a_place(
+    dir: &Path,
+    note: &Note,
+    head: Option<&str>,
+    (old, new): (&str, &str),
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    let index = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
+    let mut all: Vec<Vec<u8>> = paths(&index).map(<[u8]>::to_vec).collect();
+    if let Some(head) = head {
+        all.extend(
+            held(dir, head, &["queries/"], opts)?
+                .into_iter()
+                .map(|h| h.path),
+        );
+    }
+    let is_in = |path: &[u8], folder: &[u8]| folded(connection_folder(path)) == folder;
+    let (from, to) = (folded(old.as_bytes()), folded(new.as_bytes()));
+    let mut team: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for path in all {
+        // Where the two names differ in case alone, those of the folder itself move away.
+        if is_in(&path, &to) && connection_folder(&path) != old.as_bytes() {
+            team.insert(folded(&path), path);
+        }
+    }
+    if team.is_empty() {
+        return Ok(());
+    }
+
+    // What moves, by its path below the folder. The index may have that in another case than the disk.
+    let tracked = paths(&index).filter(|path| is_in(path, &from));
+    let mut moving: BTreeSet<&[u8]> = BTreeSet::new();
+    for path in tracked {
+        let rest = &path[connection_folder(path).len()..];
+        if spot(dir, &[old.as_bytes(), rest].concat())? != Spot::Missing {
+            moving.insert(rest);
+        }
+    }
+    let others = local(&["ls-files", "-z", "-o", "--", old], dir, opts)?;
+    let others = paths(&others).map(|path| path.strip_suffix(b"/").unwrap_or(path));
+    moving.extend(others.filter_map(|path| path.strip_prefix(old.as_bytes())));
+
+    let mut taken = BTreeSet::new();
+    // Git passes over a folder that it cannot list, so that may hold any file.
+    let mut is_known: BTreeMap<&[u8], bool> = BTreeMap::new();
+    for path in team.values() {
+        let root = connection_folder(path).len();
+        for (_, folder) in folders_of(path).skip(1) {
+            let rest = &folder[root..];
+            let is_known = is_known.entry(rest).or_insert_with(|| {
+                missing_or_readable(&on_disk(dir, &[old.as_bytes(), rest].concat()))
+            });
+            if !*is_known {
+                taken.insert(path);
+            }
+        }
+    }
+    for rest in moving {
+        let (at, to) = (
+            [old.as_bytes(), rest].concat(),
+            [new.as_bytes(), rest].concat(),
+        );
+        let home = note.moved.get(&at).filter(|moved| moved.is_gone);
+        if home.is_some_and(|moved| moved.from == to) {
+            continue;
+        }
+        // A file takes the place of a folder with all in it too, and the other way round.
+        let key = folded(&to);
+        let above = folders_of(&key).map(|(_, folder)| folder);
+        taken.extend(above.chain([&key[..]]).filter_map(|key| team.get(key)));
+        let inside = [&key[..], b"/"].concat();
+        let below = team.range(inside.clone()..);
+        taken.extend(
+            below
+                .take_while(|(key, _)| key.starts_with(&inside))
+                .map(|(_, path)| path),
+        );
+    }
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let taken = taken.into_iter().map(|path| String::from_utf8_lossy(path));
+    Err(SyncError::TakesPlace {
+        paths: taken.map(std::borrow::Cow::into_owned).collect(),
+        from: shown(old.as_bytes()),
+    })
+}
+
 /// Notes that what is private in `queries/<old>/` is so in `queries/<new>/` too, with the user's
 /// answers, and that the team's files there are the team's under the new name. The old entries stay, as
-/// nothing has moved yet.
+/// nothing has moved yet. Refuses, with nothing noted, where a file of a member who may write would
+/// take the place of one the team has.
 pub(crate) fn carry(
-    dir: &Path,
+    binding: &Binding,
     old: &str,
     new: &str,
     opts: &GitOptions,
 ) -> Result<PrivateHold, SyncError> {
+    let dir = binding.dir.as_path();
     let opts = &GitOptions {
         lock_wait: opts.lock_wait.min(RENAME_WAIT),
         timeout: opts.timeout.min(RENAME_WAIT),
@@ -1248,6 +1343,14 @@ pub(crate) fn carry(
     };
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
+    let head = rev(dir, "HEAD", opts)?;
+    match binding.role {
+        // What a reader has is never sent.
+        Role::Read => {}
+        Role::Write => {
+            refuse_to_take_a_place(dir, &book.note, head.as_deref(), (&old, &new), opts)?
+        }
+    }
     let from = folded(old.as_bytes());
     let before = book.note.clone();
     book.look_past(dir, old.as_bytes(), opts)?;
@@ -1265,7 +1368,6 @@ pub(crate) fn carry(
     }
     // The old rules say nothing of the new name, so what they alone hid is judged now.
     let free = sendable(dir, opts)?;
-    let head = rev(dir, "HEAD", opts)?;
     if let Some(head) = &head {
         // Nor can anyone tell later that a rule in the folder kept a copy here that is gone by now.
         let stuck = book.note.arrived(dir, head, &free, Those::All, opts)?.stuck;
