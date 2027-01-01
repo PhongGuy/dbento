@@ -1117,6 +1117,7 @@ fn an_edit_conflict_drops_no_row(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     enter_leaves_up(cx, o.win, "edit-banner-drop");
+    enter_leaves_up(cx, o.win, "edit-banner-reload");
     assert_eq!(m.read_with(cx, |m, _| m.edits().len()), 2);
 }
 
