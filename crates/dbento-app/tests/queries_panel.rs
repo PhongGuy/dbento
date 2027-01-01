@@ -134,7 +134,7 @@ impl Panel {
 #[test]
 fn queries_group_under_the_connection_their_folder_names() {
     let (_dir, ws) = folder(&FILES);
-    let all = ws.saved_queries().unwrap();
+    let all = ws.saved_queries().unwrap().queries;
     let told = |filter: &str| -> Vec<String> {
         lines(&ws, &all, filter)
             .into_iter()
@@ -628,4 +628,67 @@ fn the_pointer_leaves_the_highlight_as_it_is(cx: &mut TestAppContext) {
     assert_ne!(fills(cx, 2), plain, "a plain row answers the pointer");
     hover(cx, p.win, ("queries-row", 1usize));
     assert_eq!(fills(cx, 1), marked);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_read_is_told_over_the_rest_until_a_retry_reads_it(
+    cx: &mut TestAppContext,
+) {
+    let p = hidden(cx, &["queries/lite/a.sql", "queries/old/b.sql"]);
+    let Some(old) = support::Shut::new(p.dir.path().join("queries/old")) else {
+        return;
+    };
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql"]);
+    let note = "Could not read queries/old: Permission denied. Its queries are not listed.";
+    assert_eq!(label_of(cx, p.win, "queries-unread").as_deref(), Some(note));
+    click_id(cx, p.win, "queries-retry");
+    assert_eq!(p.reads(cx), 2);
+    assert!(present(cx, p.win, "queries-unread"), "it still fails");
+    p.type_in(cx, "zzz");
+    assert!(
+        present(cx, p.win, "queries-unread"),
+        "a filter hides no gap"
+    );
+    drop(old);
+    click_id(cx, p.win, "queries-retry");
+    assert!(!present(cx, p.win, "queries-unread"));
+    press(cx, p.win, "escape");
+    assert_eq!(p.lines(cx), ["[lite]", "a.sql", "[old]", "b.sql"]);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn an_empty_list_with_unreadable_folders_does_not_claim_there_are_no_queries(
+    cx: &mut TestAppContext,
+) {
+    let p = hidden(
+        cx,
+        &["queries/b/x.sql", "queries/a/x.sql", "queries/c/x.sql"],
+    );
+    let queries = p.dir.path().join("queries");
+    let Some(a) = support::Shut::new(queries.join("a")) else {
+        return;
+    };
+    let (b, c) = (
+        support::Shut::new(queries.join("b")),
+        support::Shut::new(queries.join("c")),
+    );
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    let note = |cx: &mut TestAppContext| label_of(cx, p.win, "queries-unread").unwrap();
+    assert_eq!(
+        note(cx),
+        "Could not read queries/a: Permission denied, and 2 more folders. \
+         Their queries are not listed."
+    );
+    assert!(!present(cx, p.win, "queries-empty"));
+    drop(c);
+    click_id(cx, p.win, "queries-retry");
+    assert_eq!(
+        note(cx),
+        "Could not read queries/a: Permission denied, and 1 more folder. \
+         Their queries are not listed."
+    );
+    drop((a, b));
 }

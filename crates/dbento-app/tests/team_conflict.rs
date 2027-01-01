@@ -585,6 +585,7 @@ fn open_a(cx: &mut TestAppContext, s: &TeamStarted) -> String {
     let q = ws
         .saved_queries()
         .unwrap()
+        .queries
         .into_iter()
         .find(|q| q.path() == std::path::Path::new(A))
         .unwrap();

@@ -1,7 +1,7 @@
 //! Whole-result export: one statement re-run read-only and streamed to a file that appears
 //! only once every row is written; any other end leaves the destination as it was.
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::support::{Cell, MANY, pg_fixture, run, sqlite_fixture};
@@ -11,6 +11,7 @@ use dbento_core::export::{
 };
 use dbento_core::{
     ExecuteError, LandError, Limits, ParamName, ParamValue, ParamValues, Session, SessionOptions,
+    TempRecords,
 };
 
 /// 2,000,000 rows: still streaming when a test cancels or drops the export.
@@ -116,6 +117,27 @@ async fn every_row_lands_in_the_file_and_the_first_batch_reports_progress() {
     assert!(temps(fx.dir.path()).is_empty(), "a temp file was left");
     writes_again(&mut s).await;
     assert_eq!(fx.count("SELECT count(*) FROM t WHERE a = 99"), 1);
+}
+
+#[tokio::test]
+async fn the_temp_file_is_on_record_only_while_the_export_runs() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("temp-files");
+    let on_record = || std::fs::read_dir(&dir).map_or(0, Iterator::count);
+    let during = AtomicUsize::new(0);
+    let tick = |_: ExportProgress| {
+        during.fetch_max(on_record(), Ordering::SeqCst);
+    };
+    let out = fx.dir.path().join("all.csv");
+    let job = csv(MANY, &out).with_temp_records(TempRecords::new(&dir));
+    export_statement(&mut s, job, &ExportCancel::new(), &tick)
+        .await
+        .unwrap();
+    assert_eq!(during.load(Ordering::SeqCst), 1);
+    assert_eq!(on_record(), 0);
+    assert!(out.exists());
 }
 
 #[tokio::test]

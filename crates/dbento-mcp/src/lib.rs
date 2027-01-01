@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dbento_core::{EnvTargets, SshEnv};
+use dbento_core::{EnvTargets, SshEnv, TempRecords};
 use rmcp::ServiceExt;
 
 pub use server::DbentoServer;
@@ -70,6 +70,7 @@ pub struct McpOptions {
     approval_progress: Duration,
     approved_step: Option<StepHook>,
     export_dir: Option<PathBuf>,
+    temp_records: Option<TempRecords>,
 }
 
 impl McpOptions {
@@ -92,6 +93,7 @@ impl McpOptions {
             approval_progress: Duration::from_secs(10),
             approved_step: None,
             export_dir: None,
+            temp_records: None,
         }
     }
 
@@ -188,6 +190,13 @@ impl McpOptions {
     /// `export_unavailable`.
     pub fn export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.export_dir = Some(dir.into());
+        self
+    }
+
+    /// Note the temporary file of every `export` in `records`, and remove what cut-off runs left
+    /// when the server starts; unset, neither happens.
+    pub fn temp_records(mut self, records: TempRecords) -> Self {
+        self.temp_records = Some(records);
         self
     }
 }

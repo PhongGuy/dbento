@@ -365,3 +365,46 @@ fn a_reload_keeps_the_recent_tables(cx: &mut TestAppContext) {
     assert!(added, "the changed file was installed");
     assert_eq!(recent(cx), before);
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_query_palette_opens_with_what_was_read_and_says_what_was_not(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let queries = o.fx.dir.path().join("queries");
+    for rel in ["lite/a.sql", "old/b.sql"] {
+        let file = queries.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "SELECT 1").unwrap();
+    }
+    let Some(_old) = support::Shut::new(queries.join("old")) else {
+        return;
+    };
+    let open = |cx: &mut TestAppContext, mode| {
+        let shell = o.shell.clone();
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.open_palette(mode, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    open(cx, Mode::All);
+    assert!(present(cx, o.win, "palette"));
+    assert!(
+        !present(cx, o.win, "notice"),
+        "a table search is not held up"
+    );
+    press(cx, &o, "escape");
+    open(cx, Mode::Queries);
+    assert_eq!(rows(cx, &o), ["lite/a.sql"]);
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("Could not read queries/old: Permission denied. Its queries are not listed.")
+    );
+    press(cx, &o, "escape");
+    std::fs::remove_file(queries.join("lite/a.sql")).unwrap();
+    open(cx, Mode::Queries);
+    assert_eq!(
+        label_of(cx, o.win, "palette-empty").as_deref(),
+        Some("Some query folders could not be read.")
+    );
+}

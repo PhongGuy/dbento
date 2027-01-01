@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::TempRecords;
+
 /// One object's address: a bucket and the raw key inside it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +232,8 @@ pub struct DownloadOptions {
     pub idle_timeout: Duration,
     /// Where the download reports its bytes, if anyone watches.
     pub progress: Option<DownloadProgress>,
+    /// Where the temporary file is noted, so a sweep can remove it if the download is cut off.
+    pub temp_records: Option<TempRecords>,
 }
 
 impl Default for DownloadOptions {
@@ -239,6 +243,7 @@ impl Default for DownloadOptions {
             force: false,
             idle_timeout: Duration::from_secs(60),
             progress: None,
+            temp_records: None,
         }
     }
 }
@@ -269,6 +274,13 @@ impl DownloadOptions {
     #[must_use]
     pub fn with_progress(mut self, p: DownloadProgress) -> Self {
         self.progress = Some(p);
+        self
+    }
+
+    /// Notes the temporary file in `records` while the download runs.
+    #[must_use]
+    pub fn with_temp_records(mut self, records: TempRecords) -> Self {
+        self.temp_records = Some(records);
         self
     }
 }

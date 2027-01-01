@@ -42,13 +42,15 @@ pub struct StatePaths {
     pub crashes: PathBuf,
     /// The folder of files the MCP `export` tool writes, one subfolder per workspace.
     pub mcp_exports: PathBuf,
+    /// The records of temporary files made in the user's folders, for [`crate::TempRecords`].
+    pub temp_records: PathBuf,
 }
 
 impl StatePaths {
     /// The platform locations: state, settings, keymap, team and AI policy under the config
     /// dir, history, drafts, approvals, team conflicts, SSH known hosts, environment secret
-    /// targets, the AI tuning log and crash reports under the data dir, MCP exports under the
-    /// cache dir, each in a `dbento` folder. `None` without a home directory.
+    /// targets, the AI tuning log, crash reports and temporary file records under the data dir, MCP
+    /// exports under the cache dir, each in a `dbento` folder. `None` without a home directory.
     pub fn platform() -> Option<StatePaths> {
         let config = dirs::config_dir()?.join("dbento");
         let data = dirs::data_dir()?.join("dbento");
@@ -68,6 +70,7 @@ impl StatePaths {
             ai_tuning: data.join("ai_tuning.jsonl"),
             crashes: data.join("crashes"),
             mcp_exports: cache.join("mcp-exports"),
+            temp_records: data.join("temp-files"),
         })
     }
 
@@ -88,6 +91,7 @@ impl StatePaths {
             ai_tuning: dir.join("ai_tuning.jsonl"),
             crashes: dir.join("crashes"),
             mcp_exports: dir.join("mcp-exports"),
+            temp_records: dir.join("temp-files"),
         }
     }
 

@@ -41,6 +41,8 @@ dbento-mcp = { path = "../dbento-mcp", default-features = false }
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+# Strips the Windows verbatim prefix from canonical paths a user sees.
+dunce.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true

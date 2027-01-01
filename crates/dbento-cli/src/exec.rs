@@ -22,6 +22,7 @@ use crate::interrupt::Interrupt;
 use crate::json::{JsonSink, hinted};
 use crate::output_file::{OutputFile, Unwritable};
 use crate::table::TableSink;
+use crate::temp_files::swept_records;
 
 /// Options shared by `query` and `run`.
 #[derive(clap::Args)]
@@ -184,7 +185,7 @@ pub(crate) async fn execute(
     let file = match args
         .output
         .as_deref()
-        .map(|path| OutputFile::create(path, args.force))
+        .map(|path| OutputFile::create(path, args.force, swept_records().as_ref()))
         .transpose()
     {
         Ok(file) => file,

@@ -31,6 +31,7 @@ mod team_folder;
 mod team_held_back;
 #[cfg(feature = "team")]
 mod team_left_out;
+mod temp_files;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;

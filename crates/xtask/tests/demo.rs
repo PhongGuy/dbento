@@ -87,7 +87,7 @@ fn the_demo_workspace_opens_with_its_colours_and_saved_queries() {
 
     // Every saved query belongs to a connection and compiles against the built database.
     let db = rusqlite::Connection::open(dir.join("shop.sqlite")).unwrap();
-    let saved = ws.saved_queries().unwrap();
+    let saved = ws.saved_queries().unwrap().queries;
     assert!(saved.len() >= 7, "{saved:?}");
     for q in saved {
         assert!(q.connection().is_some(), "{q:?}");

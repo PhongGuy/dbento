@@ -12,6 +12,7 @@ use crate::kinds::{
 };
 use crate::landing::{LandError, Landing, Over};
 use crate::login_field::{WITHHELD, refused_entry, refused_text};
+use crate::query_walk;
 use crate::spec::{ConnectionSpec, ProxySpec, SshSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -818,6 +819,26 @@ impl SavedQuery {
     }
 }
 
+/// The saved queries of a workspace, and what is missing from the list. Each is sorted by path.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedQueries {
+    /// Every saved query that was found.
+    pub queries: Vec<SavedQuery>,
+    /// The folders that could not be read in full: when any is here, `queries` is incomplete.
+    pub unread: Vec<UnreadFolder>,
+}
+
+/// A folder of saved queries that could not be read, or only in part.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadFolder {
+    /// The folder, relative to the workspace directory.
+    pub path: PathBuf,
+    /// Why, as a user reads it after a colon: no path, no error number and no full stop.
+    pub message: String,
+}
+
 /// The exact `dbento.toml` text `Workspace::init` writes.
 pub const TEMPLATE: &str = "\
 # Dbento workspace. Commit this file; passwords never go here.
@@ -1474,30 +1495,39 @@ impl Workspace {
         std::fs::create_dir_all(&queries).map_err(|e| io(&queries, e))
     }
 
-    /// Every `.sql`, `.js`, `.surql`, `.redis`, `.partiql` and `.s3` file under `queries/`,
-    /// sorted by path.
-    pub fn saved_queries(&self) -> Result<Vec<SavedQuery>, OpenError> {
+    /// Every `.sql`, `.js`, `.surql`, `.redis`, `.partiql` and `.s3` file under `queries/`, and
+    /// the folders below it that could not be read. No `queries/` folder is an empty list; one
+    /// that cannot be opened is an error.
+    pub fn saved_queries(&self) -> Result<SavedQueries, OpenError> {
         let root = self.dir.join("queries");
-        let mut found = Vec::new();
-        let walk =
-            std::fs::canonicalize(&root).and_then(|real| collect_queries(&root, &real, &mut found));
-        #[allow(
-            clippy::wildcard_enum_match_arm,
-            reason = "ErrorKind has too many variants to list; the rest share one arm"
-        )]
-        walk.or_else(|e| match e.kind() {
-            ErrorKind::NotFound => Ok(()),
-            _ => Err(OpenError::Io {
-                path: root.clone(),
-                message: e.to_string(),
-            }),
-        })?;
-        let mut queries: Vec<SavedQuery> = found
-            .into_iter()
-            .map(|file| self.bind(file.strip_prefix(&self.dir).unwrap_or(&file).to_path_buf()))
+        let walked = std::fs::canonicalize(&root)
+            .and_then(|real| query_walk::walk(&root, &real, &mut query_walk::read_dir));
+        let walked = match walked {
+            Ok(walked) => walked,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SavedQueries::default()),
+            Err(e) => {
+                return Err(OpenError::Io {
+                    path: root,
+                    message: e.to_string(),
+                });
+            }
+        };
+        let mut queries: Vec<SavedQuery> = walked
+            .files
+            .iter()
+            .map(|file| self.bind(self.shown(file)))
             .collect();
         queries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(queries)
+        let mut unread: Vec<UnreadFolder> = walked
+            .unread
+            .into_iter()
+            .map(|(folder, message)| UnreadFolder {
+                path: self.shown(&folder),
+                message,
+            })
+            .collect();
+        unread.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(SavedQueries { queries, unread })
     }
 
     /// The text of `q`.
@@ -1865,33 +1895,6 @@ impl Workspace {
         spec.buckets = raw.buckets;
         Some(spec)
     }
-}
-
-/// Recursively gathers `.sql`, `.js`, `.surql`, `.redis`, `.partiql` and `.s3` files below `dir`,
-/// skipping any whose real path leaves `root` (the canonical `queries/`) and dangling links.
-fn collect_queries(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_queries(&path, root, out)?;
-        } else if path.extension().is_some_and(|e| {
-            [
-                QueryLanguage::Sql,
-                QueryLanguage::MongoShell,
-                QueryLanguage::SurrealQl,
-                QueryLanguage::RedisCommands,
-                QueryLanguage::PartiQl,
-                QueryLanguage::S3Cmd,
-            ]
-            .iter()
-            .any(|l| e.eq_ignore_ascii_case(l.file_extension()))
-        }) && std::fs::canonicalize(&path).is_ok_and(|real| real.starts_with(root))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 /// Dotted path of the first key named `password` at any depth of `table`.

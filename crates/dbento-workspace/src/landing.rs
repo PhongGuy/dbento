@@ -2,13 +2,12 @@
 //! rename.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
-
 use crate::file_look;
+use crate::temp_records::{PREFIX, Step, Temp, TempRecords, step};
 
 /// Which existing files a [`Landing`] may replace. A database file never is, whatever this says.
 #[non_exhaustive]
@@ -178,7 +177,7 @@ pub struct Landing {
     #[cfg_attr(not(unix), allow(dead_code))]
     private: bool,
     folder: PathBuf,
-    tmp: NamedTempFile,
+    tmp: Temp,
 }
 
 impl Landing {
@@ -186,17 +185,35 @@ impl Landing {
     /// to is replaced. The new file keeps the old one's mode, owner and group as far as the
     /// system allows; a `private` one is owner-only instead.
     pub fn begin(dest: &Path, over: Over, private: bool) -> Result<Landing, LandError> {
-        Self::start(dest, over, true, private)
+        Self::start(dest, over, true, private, None)
+    }
+
+    /// Like [`begin`](Self::begin), and with `records` it notes the temporary file there before
+    /// making it, so a sweep can remove what a run that is cut off leaves. A note that cannot be
+    /// made is left out: Dbento's own folder is no reason to refuse the user's file.
+    pub fn begin_recorded(
+        dest: &Path,
+        over: Over,
+        private: bool,
+        records: Option<&TempRecords>,
+    ) -> Result<Landing, LandError> {
+        Self::start(dest, over, true, private, records)
     }
 
     /// Like [`begin`](Self::begin), but a link at `dest` is itself replaced, dangling or not,
     /// and the file it leads to is neither looked at nor changed.
     pub fn begin_unfollowed(dest: &Path, over: Over) -> Result<Landing, LandError> {
-        Self::start(dest, over, false, false)
+        Self::start(dest, over, false, false, None)
     }
 
-    fn start(dest: &Path, over: Over, follow: bool, private: bool) -> Result<Landing, LandError> {
-        let (landing, target) = Self::prepare(dest, over, follow, private)?;
+    fn start(
+        dest: &Path,
+        over: Over,
+        follow: bool,
+        private: bool,
+        records: Option<&TempRecords>,
+    ) -> Result<Landing, LandError> {
+        let (landing, target) = Self::prepare(dest, over, follow, private, records)?;
         // Before the first byte, so what is written is never more readable than the old file.
         landing.keep_attributes(&target)?;
         Ok(landing)
@@ -208,13 +225,14 @@ impl Landing {
         over: Over,
         follow: bool,
         private: bool,
+        records: Option<&TempRecords>,
     ) -> Result<(Landing, Target), LandError> {
         let target = check(dest, over, follow)?;
         let folder = folder_of(&target.path).to_owned();
         // Whoever opens the file while it is still open to all could read every later byte, so
         // one that takes over an old file's mode starts closed.
         let closed = private || target.old.is_some();
-        let tmp = temp_in(&folder, closed).map_err(|e| {
+        let tmp = temp_in(&folder, closed, records).map_err(|e| {
             let folder = folder.clone();
             if e.kind() == io::ErrorKind::NotFound {
                 return LandError::NoFolder { folder };
@@ -235,7 +253,7 @@ impl Landing {
 
     /// The temporary file, to write to.
     pub fn file(&self) -> &File {
-        self.tmp.as_file()
+        self.tmp.file()
     }
 
     /// The folder of the real target, for scratch files.
@@ -258,7 +276,7 @@ impl Landing {
             source,
         };
         // A sync can take long, so it comes before the check.
-        self.tmp.as_file().sync_all().map_err(io)?;
+        self.tmp.sync().map_err(io)?;
         let target = check(&self.given, self.over, self.follow)?;
         self.keep_attributes(&target)?;
         let moved = match fs::rename(&target.path, aside) {
@@ -277,25 +295,22 @@ impl Landing {
     }
 
     /// Like [`land`](Self::land), at another name in the same folder, which gets the same checks.
-    pub fn land_at(self, dest: &Path) -> Result<(), LandError> {
+    pub fn land_at(mut self, dest: &Path) -> Result<(), LandError> {
         let io = |source| LandError::Io {
             path: dest.to_owned(),
             source,
         };
         // A sync can take long, so it comes before the check, not between it and the rename.
-        self.tmp.as_file().sync_all().map_err(io)?;
+        self.tmp.finish().map_err(io)?;
         let target = check(dest, self.over, self.follow)?;
         self.keep_attributes(&target)?;
-        let landed = match self.over {
-            Over::Nothing => self.tmp.persist_noclobber(&target.path),
-            Over::Writable | Over::Anything => self.tmp.persist(&target.path),
-        };
-        landed.map(drop).map_err(|e| {
-            if self.over == Over::Nothing && e.error.kind() == io::ErrorKind::AlreadyExists {
+        let new = self.over == Over::Nothing;
+        self.tmp.persist(&target.path, !new).map_err(|e| {
+            if new && e.kind() == io::ErrorKind::AlreadyExists {
                 let path = dest.to_owned();
                 LandError::Exists { path }
             } else {
-                io(e.error)
+                io(e)
             }
         })
     }
@@ -307,7 +322,7 @@ impl Landing {
         let Some(old) = target.old.as_ref().filter(|_| !self.private) else {
             return Ok(());
         };
-        let file = self.tmp.as_file();
+        let file = self.tmp.file();
         let keep = || {
             let new = file.metadata()?;
             let same = (new.uid(), new.gid()) == (old.uid(), old.gid());
@@ -365,6 +380,7 @@ const DATABASE_EXTENSIONS: [&str; 5] = ["db", "db3", "sqlite", "sqlite3", "duckd
 
 /// The checks of [`Landing`], which make and change nothing.
 fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
+    let _ = step(Step::Check, dest);
     let given = || dest.to_owned();
     let io = |source| LandError::Io {
         path: given(),
@@ -549,7 +565,7 @@ fn base_of(path: &Path, end: &str) -> Option<PathBuf> {
 }
 
 /// The folder `path` is in, `.` for a bare name.
-fn folder_of(path: &Path) -> &Path {
+pub(crate) fn folder_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -557,21 +573,36 @@ fn folder_of(path: &Path) -> &Path {
 }
 
 /// A temporary file in `folder`, open to others as far as the umask lets a new file be, or only
-/// to its owner when `closed`.
-fn temp_in(folder: &Path, closed: bool) -> io::Result<NamedTempFile> {
+/// to its owner when `closed`, recorded in `records` when that is given and works.
+fn temp_in(folder: &Path, closed: bool, records: Option<&TempRecords>) -> io::Result<Temp> {
+    let mode = if closed { 0o600 } else { 0o666 };
+    // Whatever stops the recorded file, a longer name included, may not stop this one.
+    if let Some(tmp) = records.and_then(|r| r.make_in(folder, |path| open_new(path, mode))) {
+        return Ok(tmp);
+    }
     let mut builder = tempfile::Builder::new();
-    // The export folder's sweep and quota know a leftover by this prefix.
-    builder.prefix(".dbento-export-");
+    builder.prefix(PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if closed { 0o600 } else { 0o666 };
         builder.permissions(std::fs::Permissions::from_mode(mode));
     }
+    Ok(Temp::new(builder.tempfile_in(folder)?, None))
+}
+
+/// Makes the file at `path` just as `tempfile` does.
+fn open_new(path: &Path, mode: u32) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
     // Off Unix there is no mode to set: the file takes its folder's access list.
     #[cfg(not(unix))]
-    let _ = closed;
-    builder.tempfile_in(folder)
+    let _ = mode;
+    // FILE_ATTRIBUTE_TEMPORARY, which `tempfile` takes off again when the file lands.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x100);
+    options.open(path)
 }
 
 /// `e` without the temporary file's random path, which means nothing to the user.
@@ -613,11 +644,17 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_name_is_in_the_current_folder() {
+        assert_eq!(folder_of(Path::new("a.csv")), Path::new("."));
+        assert_eq!(folder_of(Path::new("b/a.csv")), Path::new("b"));
+    }
+
+    #[test]
     fn a_temporary_file_over_an_old_one_is_never_open_to_others() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a.csv");
         fs::write(&dest, "old").unwrap();
-        let (landing, _) = Landing::prepare(&dest, Over::Writable, true, false).unwrap();
+        let (landing, _) = Landing::prepare(&dest, Over::Writable, true, false, None).unwrap();
         let mode = landing.file().metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "before it has the old one's mode");
     }

@@ -5,15 +5,16 @@ mod folder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
+use dbento_core::ai_policy::{AiTuningPolicy, ExportPolicy, ReadPolicyError};
 use dbento_core::export::{
     ExportCancel, ExportCut, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
     ExportSummary, export_statement,
 };
 use dbento_core::{
-    Engine, ExecuteError, HistoryEntry, HistoryOutcome, HistorySource, statement_count,
+    Engine, ExecuteError, HistoryEntry, HistoryOutcome, HistorySource, Swept, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -261,13 +262,16 @@ pub(crate) async fn run(
     };
     let (kind, options) = format.writer();
     let sql = args.sql.clone();
-    let job = ExportJob::new(args.sql, kind, &path, options)
+    let mut job = ExportJob::new(args.sql, kind, &path, options)
         .no_clobber()
         .private()
         .with_caps(rows, policy.max_bytes().min(room))
         .cut_to(&cut)
         .refuse_categories(&REFUSED_CATEGORIES)
         .refuse_object_reads();
+    if let Some(records) = server.temp_records() {
+        job = job.with_temp_records(records.clone());
+    }
     let (started_at, started) = (SystemTime::now(), Instant::now());
     let cancel = ExportCancel::new();
     let work = export_statement(&mut opened.session, job, &cancel, &|_| {});
@@ -450,19 +454,29 @@ fn discard_if_cancelled<T>(
     }
 }
 
+/// Removes the temporary files of runs that were cut off, on a thread of its own that nobody has to
+/// wait for. What stays is told to nobody, since this server only talks to the AI's host, and so it
+/// is never confirmed as told: the app or the CLI still lists it.
+pub(crate) fn sweep_leftovers(options: &McpOptions) -> Option<JoinHandle<Swept>> {
+    let records = options.temp_records.clone()?;
+    let thread = std::thread::Builder::new().name("dbento-sweep".into());
+    thread.spawn(move || records.sweep()).ok()
+}
+
 /// Sweeps the default export folder of `root` as the server starts, when it already exists and
-/// passes the folder checks; creates nothing and never fails.
+/// passes the folder checks; creates nothing and never fails. A policy that cannot be read may
+/// keep the files longer or name another folder, so then the sweep waits for a later start.
 pub(crate) fn sweep_at_start(options: &McpOptions, root: &Path) {
     let Some(base) = options.export_dir.as_deref() else {
         return;
     };
-    let policy = options
-        .ai_policy
-        .as_deref()
-        .map_or_else(WorkspacePolicy::default, |path| {
-            AiTuningPolicy::load(path).workspace(root)
-        });
-    let export = policy.export();
+    let export = match options.ai_policy.as_deref() {
+        None => ExportPolicy::default(),
+        Some(path) => match certain(path, AiTuningPolicy::read_if_present(path), root) {
+            Some(export) => export,
+            None => return,
+        },
+    };
     if export.dir().is_some() {
         return;
     }
@@ -470,6 +484,38 @@ pub(crate) fn sweep_at_start(options: &McpOptions, root: &Path) {
         let keep = Duration::from_secs(export.keep_hours().saturating_mul(3600));
         folder::sweep(&folder, keep, SystemTime::now());
     }
+}
+
+/// The export settings `read` gives the workspace at `root`, or none when they are only a guess.
+/// `path` is looked at again after the read, so a file that turns up in between counts as unread.
+fn certain(
+    path: &Path,
+    read: Result<Option<AiTuningPolicy>, ReadPolicyError>,
+    root: &Path,
+) -> Option<ExportPolicy> {
+    let policy = match read {
+        Ok(Some(policy)) => policy,
+        Ok(None) if is_absent(path) => AiTuningPolicy::default(),
+        Ok(None) | Err(_) => return None,
+    };
+    let export = policy.workspace(root).export().clone();
+    (!export.is_malformed()).then_some(export)
+}
+
+/// Whether nothing is at `path`, with no link on the way that leads nowhere: behind one, the
+/// user's file may be on a disk that is not there now.
+fn is_absent(path: &Path) -> bool {
+    let mut levels: Vec<&Path> = path.ancestors().collect();
+    levels.retain(|level| !level.as_os_str().is_empty());
+    // From the top down, so that a link mended meanwhile shows the file at the end.
+    for level in levels.into_iter().rev() {
+        match std::fs::symlink_metadata(level) {
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+            Ok(found) if found.is_symlink() && std::fs::metadata(level).is_err() => return false,
+            Ok(_) => {}
+        }
+    }
+    false
 }
 
 /// The tool error for a failed export, worded for `engine` where the engine changes the advice.
@@ -567,7 +613,7 @@ fn refused(refusal: ExportRefusal, engine: Engine, sql: &str) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbento_core::{Landing, Over};
+    use dbento_core::{Landing, Over, TempRecords};
 
     #[test]
     fn a_stop_names_its_cause_and_a_write_error_names_the_folder() {
@@ -640,6 +686,51 @@ mod tests {
             failed.err().map(|e| e.code().to_owned()).as_deref(),
             Some("timeout")
         );
+    }
+
+    #[test]
+    fn the_leftovers_are_swept_on_a_thread_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap();
+        let left = place.join(".dbento-export-0123456789abcdef");
+        std::fs::write(&left, "x").unwrap();
+        let records = place.join("temp-files");
+        std::fs::create_dir(&records).unwrap();
+        let text = format!("dbento-temp 1 w\n{}\n", left.to_str().unwrap());
+        std::fs::write(records.join("0123456789abcdef.rec"), text).unwrap();
+        let options = McpOptions::new(&place).temp_records(TempRecords::new(&records));
+        // The thread's own result is the sweep's, so the sweep did not run in place.
+        let thread = sweep_leftovers(&options).expect("a thread");
+        assert_eq!(thread.join().unwrap().removed, 1);
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_policy_that_turned_up_after_the_read_is_no_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai_policy.json");
+        let missing = || certain(&path, Ok(None), dir.path());
+        assert_eq!(missing(), Some(ExportPolicy::default()));
+        std::fs::write(&path, "{\"v\": 1}").unwrap();
+        assert_eq!(missing(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_is_no_missing_policy_wherever_it_is_on_the_way() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, real) = (dir.path().join("config"), dir.path().join("real"));
+        let path = config.join("dbento/ai_policy.json");
+        let missing = || certain(&path, Ok(None), dir.path()).is_some();
+        assert!(missing(), "no folder at all");
+        symlink(&real, &config).unwrap();
+        assert!(!missing(), "a folder is a link to nowhere");
+        std::fs::create_dir(&real).unwrap();
+        assert!(missing(), "the link leads somewhere without the file");
+        std::fs::create_dir(real.join("dbento")).unwrap();
+        symlink(dir.path().join("gone"), &path).unwrap();
+        assert!(!missing(), "the file is a link to nowhere");
     }
 
     #[test]

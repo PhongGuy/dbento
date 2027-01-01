@@ -277,14 +277,19 @@ pub enum ReadPolicyError {
 }
 
 impl AiTuningPolicy {
+    /// Reads the policy at `path` as [`AiTuningPolicy::read`] does; `None` when there is no file,
+    /// or only a link that leads nowhere.
+    pub fn read_if_present(path: &Path) -> Result<Option<AiTuningPolicy>, ReadPolicyError> {
+        read_bytes(path)?
+            .map(|bytes| parse(path, &bytes))
+            .transpose()
+    }
+
     /// Reads the policy at `path`, following a symlink. A missing file is the empty policy;
     /// any other file that is not a usable version 1 policy is an error. Unknown fields are
     /// ignored.
     pub fn read(path: &Path) -> Result<AiTuningPolicy, ReadPolicyError> {
-        match read_bytes(path)? {
-            Some(bytes) => parse(path, &bytes),
-            None => Ok(AiTuningPolicy::default()),
-        }
+        AiTuningPolicy::read_if_present(path).map(Option::unwrap_or_default)
     }
 
     /// Reads the policy at `path`. A missing, unreadable, oversized, malformed or other-version
