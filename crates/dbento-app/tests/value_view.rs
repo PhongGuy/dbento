@@ -849,11 +849,11 @@ fn a_saved_value_keeps_the_old_files_mode() {
     std::fs::write(&old, "old").unwrap();
     for keeps in [0o640, 0o600] {
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(keeps)).unwrap();
-        save_bytes(&old, b"new").unwrap();
+        save_bytes(&old, b"new", None).unwrap();
         assert_eq!(std::fs::read(&old).unwrap(), b"new");
         assert_eq!(mode(&old), keeps, "{keeps:o}");
     }
-    save_bytes(&new, b"new").unwrap();
+    save_bytes(&new, b"new", None).unwrap();
     let plain = dir.path().join("plain.bin");
     std::fs::write(&plain, "").unwrap();
     assert_eq!(mode(&new), mode(&plain), "as any new file");
@@ -868,7 +868,7 @@ fn a_value_saved_in_a_folder_that_takes_no_file_names_the_folder() {
     std::fs::write(&p, "old").unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let probe = std::fs::write(dir.path().join("probe"), "");
-    let saved = save_bytes(&p, b"new");
+    let saved = save_bytes(&p, b"new", None);
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(probe.is_err(), "run this as a user, not root");
     let says = saved.unwrap_err().to_string();
@@ -887,7 +887,9 @@ fn a_value_that_fails_halfway_leaves_the_old_file_whole() {
     use std::os::unix::fs::PermissionsExt as _;
     const NAME: &str = "value_view::a_value_that_fails_halfway_leaves_the_old_file_whole";
     if let Some(p) = told() {
-        let says = save_bytes(&p, &vec![7; 1 << 20]).unwrap_err().to_string();
+        let says = save_bytes(&p, &vec![7; 1 << 20], None)
+            .unwrap_err()
+            .to_string();
         assert!(says.starts_with("cannot write value.bin: "), "{says}");
         return;
     }
@@ -914,7 +916,7 @@ fn two_values_saved_to_one_file_leave_one_of_them_whole() {
                 s.spawn(|| {
                     barrier.wait();
                     // Windows may deny the rename while the other save has the file open.
-                    match save_bytes(&p, v) {
+                    match save_bytes(&p, v, None) {
                         Err(LandError::Io { source, .. })
                             if cfg!(windows)
                                 && source.kind() == std::io::ErrorKind::PermissionDenied => {}

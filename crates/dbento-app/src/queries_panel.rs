@@ -6,16 +6,17 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dbento_core::{SavedQuery, Workspace};
+use dbento_core::{SavedQuery, UnreadFolder, Workspace};
+use gpui_kit::base::ObservedElement;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Escape, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
-    UniformListScrollHandle, Window, div, uniform_list,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    TestSupportExt, UniformListScrollHandle, Window, div, uniform_list,
 };
 
 use crate::keymap::{SaveQuery, all_keys_for, plus_keys};
@@ -74,6 +75,21 @@ pub fn lines(ws: &Workspace, queries: &[SavedQuery], filter: &str) -> Vec<Line> 
     lines
 }
 
+/// What to tell the user about the folders a list of saved queries leaves out: the first with
+/// its reason, then how many more. None when every folder was read.
+pub fn unread_note(unread: &[UnreadFolder]) -> Option<String> {
+    let (first, more) = unread.split_first()?;
+    let (more, whose) = match more.len() {
+        0 => (String::new(), "Its"),
+        1 => (", and 1 more folder".to_owned(), "Their"),
+        n => (format!(", and {n} more folders"), "Their"),
+    };
+    let (folder, why) = (first.path.display(), &first.message);
+    Some(format!(
+        "Could not read {folder}: {why}{more}. {whose} queries are not listed."
+    ))
+}
+
 /// What the panel asks its owner to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueriesPanelEvent {
@@ -92,6 +108,8 @@ pub struct QueriesPanel {
     filter: Entity<InputState>,
     // None until the first read ends, so the panel never claims there are no files too early.
     queries: Option<Vec<SavedQuery>>,
+    // Which folders the last good read left out, told over the list.
+    unread: Option<SharedString>,
     // Why the last read failed; it stands in place of the list until a read succeeds.
     error: Option<SharedString>,
     // What `queries` and the filter give, kept so a scroll does not group again.
@@ -133,6 +151,7 @@ impl QueriesPanel {
             workspace: ws,
             filter,
             queries: None,
+            unread: None,
             error: None,
             lines: Vec::new(),
             highlight: None,
@@ -196,8 +215,9 @@ impl QueriesPanel {
                     return panel.refresh(cx);
                 }
                 match read {
-                    Ok(queries) => {
-                        panel.queries = Some(queries);
+                    Ok(saved) => {
+                        panel.unread = unread_note(&saved.unread).map(Into::into);
+                        panel.queries = Some(saved.queries);
                         panel.error = None;
                     }
                     Err(e) => panel.error = Some(e.to_string().into()),
@@ -375,40 +395,46 @@ impl QueriesPanel {
             .collect()
     }
 
-    // What stands under the filter: why there is no list, or the list.
-    fn body(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let message = |id: &'static str, text: SharedString| {
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .aria_label(text.clone())
-                .test_support()
-                .px_3()
-                .py_2()
-                .text_sm()
-                .child(text)
-        };
-        if let Some(error) = &self.error {
-            let retry = ui::secondary(Button::new("queries-retry"))
-                .accessibility_id("queries-retry")
-                .xsmall()
-                .label("Retry")
-                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
-            let error = message("queries-error", error.clone())
+    // What a read could not give, with Retry: all of it, in place of the list, or some folders,
+    // over the list.
+    fn problem(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let told = match (&self.error, &self.unread) {
+            (Some(error), _) => message("queries-error", error.clone())
                 .role(Role::Alert)
-                .text_color(cx.theme().danger);
-            return Some(
-                div()
-                    .child(error)
-                    .child(div().flex().px_3().child(retry))
-                    .into_any_element(),
-            );
+                .text_color(theme.danger),
+            (None, Some(note)) => message("queries-unread", note.clone())
+                .role(Role::Status)
+                .text_color(theme.warning),
+            (None, None) => return None,
+        };
+        let retry = ui::secondary(Button::new("queries-retry"))
+            .accessibility_id("queries-retry")
+            .xsmall()
+            .label("Retry")
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+        let retry = div().flex().px_3().pb_2().child(retry);
+        Some(
+            div()
+                .flex_none()
+                .child(told)
+                .child(retry)
+                .into_any_element(),
+        )
+    }
+
+    // What stands under the filter: the list, or why it is empty.
+    fn body(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.error.is_some() {
+            return None;
         }
         let why: SharedString = match (&self.workspace, &self.queries) {
             (None, _) => {
                 "Saved queries belong to a workspace. This file was opened on its own.".into()
             }
             (Some(_), None) => return None,
+            // The note over the list already says why; there may well be queries.
+            (Some(_), Some(queries)) if queries.is_empty() && self.unread.is_some() => return None,
             (Some(_), Some(queries)) if queries.is_empty() => {
                 match all_keys_for(&SaveQuery, cx).first() {
                     Some(keys) => format!(
@@ -442,6 +468,18 @@ impl QueriesPanel {
     }
 }
 
+fn message(id: &'static str, text: SharedString) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .aria_label(text.clone())
+        .test_support()
+        .px_3()
+        .py_2()
+        .text_sm()
+        .child(text)
+}
+
 impl Render for QueriesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = ui::panel_header("Saved queries", cx).child(
@@ -453,7 +491,7 @@ impl Render for QueriesPanel {
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)));
-        let body = self.body(cx);
+        let (problem, body) = (self.problem(cx), self.body(cx));
         let theme = cx.theme();
         div()
             .id("queries-panel")
@@ -470,6 +508,7 @@ impl Render for QueriesPanel {
             .text_color(theme.sidebar_foreground)
             .child(header)
             .child(filter)
+            .children(problem)
             .children(body)
     }
 }

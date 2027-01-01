@@ -71,7 +71,11 @@ fn bound_queries_go_to_their_connection_folder_and_the_rest_to_queries() {
         std::fs::read(ws.path().join("queries/orders/reports/top.sql")).unwrap(),
         b"select 1;\n"
     );
-    let saved = Workspace::open(ws.path()).unwrap().saved_queries().unwrap();
+    let saved = Workspace::open(ws.path())
+        .unwrap()
+        .saved_queries()
+        .unwrap()
+        .queries;
     let bound: Vec<_> = saved.iter().filter_map(|s| s.connection()).collect();
     assert_eq!(bound, ["orders"]);
 }

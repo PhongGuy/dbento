@@ -55,7 +55,7 @@ fn saved_queries_are_bound_by_their_folder() {
     let dir = dir_with("dbento = 1\n[connections.prod]\nengine = \"sqlite\"\npath = \"p.db\"\n");
     let ws = Workspace::open(dir.path()).unwrap();
     assert!(
-        ws.saved_queries().unwrap().is_empty(),
+        ws.saved_queries().unwrap().queries.is_empty(),
         "no queries folder yet"
     );
     for path in [
@@ -72,6 +72,7 @@ fn saved_queries_are_bound_by_their_folder() {
     let found: Vec<(String, Option<String>)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|q| {
             (

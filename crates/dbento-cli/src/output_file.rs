@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use dbento_core::{LandError, Landing, Over, busy_hint};
+use dbento_core::{LandError, Landing, Over, TempRecords, busy_hint};
 
 use crate::Exit;
 
@@ -56,14 +56,19 @@ impl Drop for Pending {
 
 impl OutputFile {
     /// Checks `dest` and creates the temp file beside it. A symlink counts as existing; with
-    /// `force` the file behind it is replaced. A database never is.
-    pub(crate) fn create(dest: &Path, force: bool) -> Result<Self, Unwritable> {
+    /// `force` the file behind it is replaced. A database never is. The temp file is noted in
+    /// `records`, for a run that is killed.
+    pub(crate) fn create(
+        dest: &Path,
+        force: bool,
+        records: Option<&TempRecords>,
+    ) -> Result<Self, Unwritable> {
         let shown = dest.display().to_string();
         let over = if force { Over::Anything } else { Over::Nothing };
         // A refusal names the folder, which a bare file name would leave as ".".
         let target = std::path::absolute(dest)
             .map_err(|e| Unwritable::Usage(format!("cannot write {shown}: {e}")))?;
-        let landing = Landing::begin(&target, over, false).map_err(|e| {
+        let landing = Landing::begin_recorded(&target, over, false, records).map_err(|e| {
             if matches!(e, LandError::NotAFile { .. }) && dest.is_dir() {
                 return Unwritable::Usage(format!("{shown} is a folder"));
             }

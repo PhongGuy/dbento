@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dbento_core::{KeptWhy, TempRecords};
 use dbento_mcp::McpOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -24,6 +25,13 @@ impl ExportState {
     }
     pub(crate) fn exports(&self) -> PathBuf {
         self.dir.path().join("mcp-exports")
+    }
+    fn temp_records(&self) -> PathBuf {
+        self.dir.path().join("temp-files")
+    }
+    /// How many temporary files are on record.
+    fn on_record(&self) -> usize {
+        std::fs::read_dir(self.temp_records()).map_or(0, Iterator::count)
     }
     pub(crate) fn options(&self, o: McpOptions) -> McpOptions {
         o.ai_policy(self.policy_path()).export_dir(self.exports())
@@ -681,4 +689,222 @@ async fn the_answer_names_the_row_bound_and_max_rows_zero_is_refused() {
     let e = server.err("export", args).await;
     assert_eq!(e["code"], "invalid_value", "{e}");
     assert_eq!(state.names(server.root()), before, "nothing written");
+}
+
+#[tokio::test]
+async fn an_export_is_on_record_only_while_it_runs_in_either_folder() {
+    let state = ExportState::new();
+    let server = TestServer::sqlite_with("", "", |o| {
+        state
+            .options(o)
+            .temp_records(TempRecords::new(state.temp_records()))
+    })
+    .await;
+    let mine = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(mine.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut own = roomy();
+    own["dir"] = json!(mine.path().to_str().unwrap());
+    for (section, folder) in [
+        (roomy(), state.folder(server.root())),
+        (own, mine.path().to_path_buf()),
+    ] {
+        state.enable(server.root(), section);
+        let temps = || {
+            let entries = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+            entries
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".dbento-export-")
+                })
+                .count()
+        };
+        let handle = server.start_call("export", ex("lite", LONG)).await;
+        assert!(until(10, || temps() == 1).await, "no file in {folder:?}");
+        assert_eq!(state.on_record(), 1, "{folder:?}");
+        handle.cancel(None).await.expect("cancel sent");
+        assert!(
+            until(10, || temps() == 0 && state.on_record() == 0).await,
+            "left behind in {folder:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_server_removes_what_a_cut_off_export_left_when_it_starts() {
+    let state = ExportState::new();
+    let elsewhere = TempDir::new().unwrap();
+    let left = canonical(elsewhere.path()).join(".dbento-export-0123456789abcdef");
+    std::fs::write(&left, "{}\n").unwrap();
+    std::fs::create_dir(state.temp_records()).unwrap();
+    std::fs::write(
+        state.temp_records().join("0123456789abcdef.rec"),
+        format!("dbento-temp 1 w\n{}\n", left.to_str().unwrap()),
+    )
+    .unwrap();
+    let _server = TestServer::sqlite_with("", "", |o| {
+        o.temp_records(TempRecords::new(state.temp_records()))
+    })
+    .await;
+    assert!(
+        until(10, || !left.exists() && state.on_record() == 0).await,
+        "the leftover stays"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_leftover_is_still_there_to_tell_of_after_a_start() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    state.enable(server.root(), json!({"keep_hours": 168}));
+    let dir = state.temp_records();
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["0000000000000000.rec", "1111111111111111.rec"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    // The sweep takes the records as the folder lists them, so once the last is gone it has seen
+    // the first.
+    let listed: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let folder = canonical(&state.folder(server.root()));
+    let leftover = |random: &str, mark: char, record: &Path| {
+        let left = folder.join(format!(".dbento-export-{random}"));
+        std::fs::write(&left, "{}\n").unwrap();
+        let text = format!("dbento-temp 1 {mark}\n{}\n", left.to_str().unwrap());
+        std::fs::write(record, text).unwrap();
+        left
+    };
+    let finished = leftover("aaaaaaaaaaaaaaaa", 'f', &listed[0]);
+    let cut_off = leftover("bbbbbbbbbbbbbbbb", 'w', &listed[1]);
+    age(&finished, 30);
+    let again = dbento_mcp::DbentoServer::new(
+        state
+            .options(McpOptions::new(server.root()))
+            .temp_records(TempRecords::new(&dir)),
+        std::sync::Arc::new(dbento_core::MemoryStore::new()),
+    );
+    assert!(again.is_ok(), "the server starts");
+    assert!(
+        until(10, || !cut_off.exists() && !listed[1].exists()).await,
+        "the sweep never came to the last record"
+    );
+    // What the app or the CLI finds on its next sweep.
+    let kept = TempRecords::new(&dir).sweep().kept;
+    let [left] = &kept[..] else {
+        panic!("one leftover to tell of: {kept:?}");
+    };
+    assert_eq!(left.path, finished);
+    assert!(matches!(left.why, KeptWhy::Finished), "{left:?}");
+    assert!(finished.exists());
+}
+
+/// Starts another server on `server`'s workspace with an export file 30 hours old in its folder.
+/// Whether the file is still there.
+fn survives_a_start(state: &ExportState, server: &TestServer) -> bool {
+    let folder = state.folder(server.root());
+    let old = folder.join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 30);
+    let again = dbento_mcp::DbentoServer::new(
+        state.options(McpOptions::new(server.root())),
+        std::sync::Arc::new(dbento_core::MemoryStore::new()),
+    );
+    assert!(again.is_ok(), "the server starts");
+    old.exists()
+}
+
+/// A server whose default export folder is there, and no policy file.
+async fn exported_once(state: &ExportState) -> TestServer {
+    let server = serve(state, "", "").await;
+    state.enable(server.root(), json!({}));
+    server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    std::fs::remove_file(state.policy_path()).unwrap();
+    server
+}
+
+/// Policy files that say nothing certain about `root`.
+fn broken_policies(root: &Path) -> Vec<String> {
+    let entry = |v: u64, export: Value| {
+        let key = canonical(root).to_str().unwrap().to_owned();
+        json!({"v": v, "workspaces": {key: {"export": export}}}).to_string()
+    };
+    let on = json!({"enabled": true, "keep_hours": 168});
+    let whole = entry(1, on.clone());
+    vec![
+        whole[..whole.len() - 1].to_owned(),
+        String::new(),
+        entry(2, on),
+        entry(1, json!({"enabled": true, "keep_hours": "168"})),
+        entry(1, json!({"enabled": true, "keep_hours": -1})),
+        entry(1, json!([true])),
+    ]
+}
+
+#[tokio::test]
+async fn the_start_sweep_waits_when_the_policy_cannot_be_read() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    for text in broken_policies(server.root()) {
+        std::fs::write(state.policy_path(), &text).unwrap();
+        assert!(survives_a_start(&state, &server), "{text}");
+    }
+    std::fs::remove_file(state.policy_path()).unwrap();
+    std::fs::create_dir(state.policy_path()).unwrap();
+    assert!(survives_a_start(&state, &server), "a folder");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_start_sweep_waits_when_a_link_to_the_policy_leads_nowhere() {
+    use std::os::unix::fs::symlink;
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    let target = state.exports().with_file_name("dotfiles.json");
+    symlink(&target, state.policy_path()).unwrap();
+    assert!(survives_a_start(&state, &server), "the file is a link");
+    // Once the target is there the sweep goes by what it says.
+    std::fs::write(&target, "{\"v\": 1}").unwrap();
+    assert!(!survives_a_start(&state, &server));
+}
+
+#[tokio::test]
+async fn the_start_sweep_goes_by_the_defaults_when_the_policy_is_silent() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    assert!(!survives_a_start(&state, &server), "no file");
+    std::fs::write(state.policy_path(), "{\"v\": 1, \"workspaces\": {}}").unwrap();
+    assert!(!survives_a_start(&state, &server), "no workspace");
+    for export in [Value::Null, json!({}), json!({"keep_hours": null})] {
+        state.policy(server.root(), json!({"export": export}));
+        assert!(!survives_a_start(&state, &server), "{export}");
+    }
+    state.enable(server.root(), json!({"keep_hours": 48}));
+    assert!(survives_a_start(&state, &server), "the user's own hours");
+}
+
+#[tokio::test]
+async fn a_policy_that_cannot_be_read_answers_the_ai_as_no_policy_does_and_deletes_nothing() {
+    let state = ExportState::new();
+    let server = exported_once(&state).await;
+    let folder = state.folder(server.root());
+    let old = folder.join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 24 * 30);
+    let limits = server.ok("get_limits", json!({})).await;
+    let refused = server.err("export", ex("lite", "SELECT 1 AS a")).await;
+    assert_eq!(refused["code"], "export_off");
+    assert_eq!(limits["export"]["keep_hours"], 24);
+    for text in broken_policies(server.root()) {
+        std::fs::write(state.policy_path(), &text).unwrap();
+        assert_eq!(server.ok("get_limits", json!({})).await, limits, "{text}");
+        let e = server.err("export", ex("lite", "SELECT 1 AS a")).await;
+        assert_eq!(e, refused, "{text}");
+        assert!(old.exists(), "{text}");
+    }
 }
