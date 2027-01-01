@@ -62,7 +62,10 @@ fn squash_with(ready: &Sandbox, cancel_out: bool, act: &str, at: usize) -> usize
     let calls = read(sb.path(), "n").unwrap_or_default();
     let calls = calls.trim().parse().unwrap_or_default();
     let which = read(sb.path(), "which").unwrap_or_default();
-    let which = which.split("dbento-no-hooks").last().unwrap_or_default();
+    let which = which
+        .split("core.hooksPath=/dev/null")
+        .last()
+        .unwrap_or_default();
     let what = format!(
         "cancel out {cancel_out}, call {at}: {} got {squashed:?}",
         which.trim()

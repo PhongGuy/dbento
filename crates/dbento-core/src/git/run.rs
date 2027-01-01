@@ -2,19 +2,18 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::OnceLock;
+#[cfg(any(not(unix), test))]
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-use tempfile::TempDir;
 
 use super::{GitError, GitOptions, redact_token};
 use crate::outside::{self, OutsideError};
 
 /// Flags that keep every call from taking optional locks, reading pathspecs as globs, starting
 /// an fsmonitor daemon, running an `ext::` helper or writing symlinks, whatever the config says.
-/// `core.hooksPath` joins them per process, pointing at [`no_hooks`].
+/// `core.hooksPath` joins them per call, pointing at [`no_hooks`].
 const PREFIX: [&str; 8] = [
     "--no-optional-locks",
     "--literal-pathspecs",
@@ -86,7 +85,7 @@ pub(crate) fn git<S: AsRef<OsStr>>(
     spawn(&argv(args)?, cwd, limit, None, opts)
 }
 
-/// [`PREFIX`], the empty hooks folder and `args`.
+/// [`PREFIX`], the path without hooks and `args`.
 fn argv<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<OsString>, GitError> {
     let mut argv: Vec<OsString> = PREFIX.iter().map(OsString::from).collect();
     let mut hooks = OsString::from("core.hooksPath=");
@@ -149,18 +148,51 @@ pub(crate) fn command_line<S: AsRef<OsStr>>(args: &[S]) -> String {
     line
 }
 
-/// An empty private folder for `core.hooksPath`, made once per process, so no hook a clone
-/// planted (or a repo config points at) ever runs on this machine.
-fn no_hooks() -> Result<&'static Path, GitError> {
-    static NO_HOOKS: OnceLock<TempDir> = OnceLock::new();
-    if let Some(dir) = NO_HOOKS.get() {
-        return Ok(dir.path());
+/// Where `core.hooksPath` points, so that git runs no hook from a hooks folder: the repository's,
+/// a configured one or a template's. Nothing can be in a path that is no folder.
+#[cfg(unix)]
+fn no_hooks() -> std::io::Result<PathBuf> {
+    Ok(PathBuf::from("/dev/null"))
+}
+
+/// The same, where no such path is always there.
+#[cfg(not(unix))]
+fn no_hooks() -> std::io::Result<PathBuf> {
+    static NO_HOOKS: EmptyFolder = EmptyFolder(Mutex::new(None));
+    NO_HOOKS.path()
+}
+
+/// A folder in the user's temporary folder that is made when it is first asked for.
+#[cfg(any(not(unix), test))]
+struct EmptyFolder(Mutex<Option<tempfile::TempDir>>);
+
+#[cfg(any(not(unix), test))]
+impl EmptyFolder {
+    /// Its path. Each call looks whether it is still an empty folder and makes a new one if not.
+    fn path(&self) -> std::io::Result<PathBuf> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(folder) = &*held
+            && is_empty_folder(folder.path())
+        {
+            return Ok(folder.path().to_owned());
+        }
+        let made = tempfile::Builder::new()
+            .prefix("dbento-no-hooks")
+            .tempdir()?;
+        let path = made.path().to_owned();
+        // Dropping the old one would delete what is at its path by now.
+        std::mem::forget(held.replace(made));
+        Ok(path)
     }
-    let made = tempfile::Builder::new()
-        .prefix("dbento-no-hooks")
-        .tempdir()?;
-    // A racing thread's folder may win; the loser's is dropped and deleted.
-    Ok(NO_HOOKS.get_or_init(|| made).path())
+}
+
+/// Whether `path` is a folder, not a link to one, with nothing in it.
+#[cfg(any(not(unix), test))]
+fn is_empty_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        && path
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Run git with the built `argv` under the fixed environment until it exits, the limit passes or
@@ -217,4 +249,46 @@ fn tidy_stderr(bytes: &[u8]) -> String {
     let lines: Vec<&str> = text.trim().lines().collect();
     let kept = &lines[lines.len().saturating_sub(STDERR_LINES)..];
     redact_token(&kept.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_without_hooks_is_made_anew_once_it_is_gone_or_not_empty() {
+        let hooks = EmptyFolder(Mutex::new(None));
+        let first = hooks.path().unwrap();
+        assert_eq!(hooks.path().unwrap(), first, "one for all calls");
+
+        std::fs::remove_dir(&first).unwrap();
+        let second = hooks.path().unwrap();
+        assert!(second != first && is_empty_folder(&second));
+
+        let file = second.join("pre-commit");
+        std::fs::write(&file, "mine").unwrap();
+        let third = hooks.path().unwrap();
+        assert!(third != second && is_empty_folder(&third));
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine", "it was deleted");
+
+        std::fs::remove_dir_all(&second).unwrap();
+        drop(hooks);
+        assert!(!third.exists(), "the last one stays");
+    }
+
+    #[test]
+    fn a_file_is_no_empty_folder() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(!is_empty_folder(file.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_empty_folder_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("real"), &link).unwrap();
+        assert!(!is_empty_folder(&link));
+    }
 }
