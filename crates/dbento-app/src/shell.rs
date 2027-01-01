@@ -7046,7 +7046,7 @@ impl Shell {
                 let shell = shell.clone();
                 let muted = cx.theme().muted_foreground;
                 let (width, body_h, top) = settings_geometry(content_size(window));
-                confirm::frame(dialog, width, None, cx)
+                confirm::enter_closes(confirm::frame(dialog, width, None, cx))
                     .margin_top(top)
                     .on_close({
                         let view = view.clone();

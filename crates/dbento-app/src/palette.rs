@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use crate::catalog::CatalogQuery;
-use crate::confirm::frame;
+use crate::confirm::{enter_closes, frame};
 use crate::keymap::{self, chip_keys};
 use crate::link::LinkState;
 use crate::row_color::{RowLook, name_color, row_look, tint_on};
@@ -1149,7 +1149,7 @@ pub fn open(init: PaletteInit, mode: Mode, window: &mut Window, cx: &mut App) ->
     // dialog focuses its own handle on open, so the input takes focus after it.
     window.defer(cx, move |window, cx| {
         window.open_dialog(cx, move |dialog, _, cx| {
-            frame(dialog, px(640.), None, cx)
+            enter_closes(frame(dialog, px(640.), None, cx))
                 .margin_top(px(80.))
                 .child(view.clone())
         });

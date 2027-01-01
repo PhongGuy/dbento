@@ -105,6 +105,7 @@ mod derived_lifecycle;
 mod derived_pickers;
 mod derived_tabs;
 mod derived_tree;
+mod dialog_enter;
 mod disk_banner;
 mod disk_compare;
 mod disk_state;

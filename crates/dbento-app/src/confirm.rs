@@ -116,6 +116,9 @@ pub fn choice_keys(spec: &Ask, ix: usize) -> Option<&'static str> {
 /// padding and no close button, so callers lay out their own [`title_row`] and [`footer`].
 /// With `edge`, a 2 px top border in that colour replaces the kit's hairline. Callers set
 /// `margin_top`.
+///
+/// Enter that no control takes does nothing. A dialog that Enter answers sets its own `on_ok`
+/// after this; one with nothing to lose uses [`enter_closes`].
 pub fn frame(dialog: Dialog, width: Pixels, edge: Option<Hsla>, cx: &App) -> Dialog {
     let theme = cx.theme();
     // The kit centres the popup's box in the window and then rounds the offset to the requested
@@ -126,12 +129,20 @@ pub fn frame(dialog: Dialog, width: Pixels, edge: Option<Hsla>, cx: &App) -> Dia
         .w(width)
         .p_0()
         .close_button(false)
+        // The kit's default closes the dialog, and typed text or running work with it.
+        .on_ok(|_, _, _| false)
         .bg(theme.popover)
         .rounded(theme.radius_lg);
     match edge {
         Some(color) => dialog.border_0().border_t_2().border_color(color),
         None => dialog,
     }
+}
+
+/// Lets Enter close `dialog` where no control takes it: only for a dialog that holds no typed
+/// text, no running work and no answer that would be unsafe to skip.
+pub fn enter_closes(dialog: Dialog) -> Dialog {
+    dialog.on_ok(|_, _, _| true)
 }
 
 /// The frame of a dialog that asks for text, [`DIALOG_WIDTH`] wide: neutral, since asking
@@ -583,7 +594,7 @@ pub fn pick(
             let warning = (spec.tone == PickTone::Warning).then_some(cx.theme().warning);
             let glyph = warning.map(|color| (ui::Icons::TriangleAlert, color));
             let title = title_row(glyph, spec.title.clone(), cx);
-            frame(dialog, DIALOG_WIDTH, warning, cx)
+            enter_closes(frame(dialog, DIALOG_WIDTH, warning, cx))
                 .margin_top(dialog_top(window))
                 .child(
                     v_flex()
@@ -686,9 +697,9 @@ pub fn ask_retarget(
                     .text_sm()
                     .child(row.clone())
             });
-            // Enter and Escape both answer Cancel through the kit's default handlers, closing
-            // with nothing sent: allowing a new target takes a click.
-            frame(dialog, DIALOG_WIDTH, Some(danger), cx)
+            // Enter and Escape both answer Cancel, closing with nothing sent: allowing a new
+            // target takes a click.
+            enter_closes(frame(dialog, DIALOG_WIDTH, Some(danger), cx))
                 .margin_top(dialog_top(window))
                 .child(
                     v_flex()

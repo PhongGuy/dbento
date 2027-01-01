@@ -62,7 +62,8 @@ mod unix {
 
     use super::{ShellLinkAction, ShellLinkPaths};
     use crate::confirm::{
-        ChoiceStyle, DIALOG_WIDTH, capped, capped_top, footer, frame, title_row, with_keys,
+        ChoiceStyle, DIALOG_WIDTH, capped, capped_top, enter_closes, footer, frame, title_row,
+        with_keys,
     };
     use crate::scroll::ScrollArea as _;
     use crate::{theme, ui};
@@ -170,7 +171,7 @@ mod unix {
                 window.defer(cx, move |window, cx| handle.focus(window, cx));
             }
             let room = crate::shell::content_size(window).width - px(32.);
-            let frame = frame(dialog, DIALOG_WIDTH.min(room), None, cx);
+            let frame = enter_closes(frame(dialog, DIALOG_WIDTH.min(room), None, cx));
             let (report, close_focus) = (report.clone(), close_focus.clone());
             capped(frame, capped_top(window), window, move |column, _, cx| {
                 let close = with_keys(

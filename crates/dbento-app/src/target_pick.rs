@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 
 use crate::confirm::{
-    DIALOG_WIDTH, capped, capped_top, footer, frame, hidden_note, reveal_hidden, sql_box,
-    sql_preview, title_row,
+    DIALOG_WIDTH, capped, capped_top, enter_closes, footer, frame, hidden_note, reveal_hidden,
+    sql_box, sql_preview, title_row,
 };
 use crate::scroll::ScrollArea as _;
 use crate::ui;
@@ -62,7 +62,7 @@ pub fn pick_target(
         // Made once here: the builder runs every frame and must not rebuild the preview.
         let preview = (spec.preview.clone()).map(|text| (sql_preview(&text, window, cx), text));
         window.open_dialog(cx, move |dialog, window, cx| {
-            let frame = frame(dialog, DIALOG_WIDTH, None, cx);
+            let frame = enter_closes(frame(dialog, DIALOG_WIDTH, None, cx));
             let (spec, tx, preview) = (spec.clone(), tx.clone(), preview.clone());
             capped(frame, capped_top(window), window, move |column, _, cx| {
                 let theme = cx.theme();
