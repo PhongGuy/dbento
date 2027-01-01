@@ -721,18 +721,15 @@ pub(crate) fn in_use(path: &str, log: &str) -> String {
 }
 
 fn takes_place(paths: &[String], from: &str, by_sync: bool) -> String {
-    let (files, their) = if paths.len() == 1 {
-        ("a file", "its")
-    } else {
-        ("files", "their")
-    };
+    // A folder may stand in the way as well as a file.
+    let their = if paths.len() == 1 { "its" } else { "their" };
     let way = if by_sync {
         "Sync and answer what it asks, then rename again, or choose another name."
     } else {
         "Choose another name."
     };
     format!(
-        "The team still has {}, and {files} from {} would take {their} place. {way}",
+        "The team still has {}, and something from {} would take {their} place. {way}",
         few(paths),
         crate::display_key(from)
     )

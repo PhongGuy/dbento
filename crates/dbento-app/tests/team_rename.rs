@@ -146,8 +146,8 @@ fn refused_for_the_team_s(
     assert_eq!(
         label_of(cx, s.win, says).as_deref(),
         Some(
-            "Nothing was renamed. The team still has queries/next/private/own.sql, and a file from \
-             queries/lite/ would take its place. Sync and answer what it asks, then rename again, or \
+            "Nothing was renamed. The team still has queries/next/private/own.sql, and something \
+             from queries/lite/ would take its place. Sync and answer what it asks, then rename again, or \
              choose another name."
         ),
         "the refusal"

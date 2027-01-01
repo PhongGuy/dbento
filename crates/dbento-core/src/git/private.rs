@@ -1237,13 +1237,52 @@ const RENAME_WAIT: Duration = Duration::from_secs(2);
 fn standing<'a>(
     team: impl IntoIterator<Item = &'a Vec<u8>>,
     old: &[u8],
+    opts: &GitOptions,
     look: impl Fn(&[u8]) -> io::Result<Spot>,
-) -> Vec<&'a Vec<u8>> {
-    let is_there = |path: &&Vec<u8>| {
+) -> Result<Vec<&'a Vec<u8>>, SyncError> {
+    let mut there = Vec::new();
+    for path in team {
+        in_time(opts)?;
         let rest = &path[connection_folder(path).len()..];
-        !matches!(look(&[old, rest].concat()), Ok(Spot::Missing))
-    };
-    team.into_iter().filter(is_there).collect()
+        if !matches!(look(&[old, rest].concat()), Ok(Spot::Missing)) {
+            there.push(path);
+        }
+    }
+    Ok(there)
+}
+
+/// Those of `team` that the folder `old` of `dir` may have a file for that git passes over, as it
+/// cannot list what is there.
+fn unlisted<'a>(
+    dir: &Path,
+    team: impl IntoIterator<Item = &'a Vec<u8>>,
+    old: &[u8],
+    opts: &GitOptions,
+) -> Result<Vec<&'a Vec<u8>>, SyncError> {
+    let (mut may_be, mut is_known) = (Vec::new(), BTreeMap::new());
+    for path in team {
+        in_time(opts)?;
+        let root = connection_folder(path).len();
+        let mut all = true;
+        for (_, folder) in folders_of(path).skip(1) {
+            let rest = &folder[root..];
+            all &= *is_known
+                .entry(rest)
+                .or_insert_with(|| missing_or_readable(&on_disk(dir, &[old, rest].concat())));
+        }
+        if !all {
+            may_be.push(path);
+        }
+    }
+    Ok(may_be)
+}
+
+/// Fails once the time for all of it is up, as a git call does: looks at a slow disk take time too.
+fn in_time(opts: &GitOptions) -> Result<(), SyncError> {
+    match opts.deadline {
+        Some(end) if Instant::now() >= end => Err(GitError::Timeout(opts.timeout).into()),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses to rename the folder `old` to `new` where one of its files, private ones included, would
@@ -1284,6 +1323,7 @@ fn refuse_to_take_a_place(
     let tracked = paths(&index).filter(|path| is_in(path, &from));
     let mut moving: BTreeSet<&[u8]> = BTreeSet::new();
     for path in tracked {
+        in_time(opts)?;
         let rest = &path[connection_folder(path).len()..];
         if spot(dir, &[old.as_bytes(), rest].concat())? != Spot::Missing {
             moving.insert(rest);
@@ -1293,28 +1333,15 @@ fn refuse_to_take_a_place(
     let others = paths(&others).map(|path| path.strip_suffix(b"/").unwrap_or(path));
     moving.extend(others.filter_map(|path| path.strip_prefix(old.as_bytes())));
 
-    let mut taken = BTreeSet::new();
-    // Git passes over a folder that it cannot list, so that may hold any file.
-    let mut is_known: BTreeMap<&[u8], bool> = BTreeMap::new();
-    for path in team.values() {
-        let root = connection_folder(path).len();
-        for (_, folder) in folders_of(path).skip(1) {
-            let rest = &folder[root..];
-            let is_known = is_known.entry(rest).or_insert_with(|| {
-                missing_or_readable(&on_disk(dir, &[old.as_bytes(), rest].concat()))
-            });
-            if !*is_known {
-                taken.insert(path);
-            }
-        }
-    }
+    let unlisted = unlisted(dir, team.values(), old.as_bytes(), opts)?;
+    let mut taken: BTreeSet<&Vec<u8>> = unlisted.into_iter().collect();
     let goes_home = |rest: &[u8]| {
         let moved = note.moved.get(&[old.as_bytes(), rest].concat());
         let to = [new.as_bytes(), rest].concat();
         moved.is_some_and(|moved| moved.is_gone && moved.from == to)
     };
-    let standing = standing(team.values(), old.as_bytes(), |path| spot(dir, path));
-    let standing = standing.into_iter();
+    let standing = standing(team.values(), old.as_bytes(), opts, |path| spot(dir, path));
+    let standing = standing?.into_iter();
     taken.extend(standing.filter(|path| !goes_home(&path[connection_folder(path).len()..])));
     for rest in moving {
         if goes_home(rest) {
@@ -2142,10 +2169,33 @@ mod tests {
             let is_there = there.contains(&as_one(path));
             Ok(if is_there { Spot::File } else { Spot::Missing })
         };
-        let found = standing(&team, b"queries/b", look);
+        let opts = GitOptions::new();
+        let found = standing(&team, b"queries/b", &opts, look).unwrap();
         assert_eq!(found, team[..3].iter().collect::<Vec<_>>());
         let denied = |_: &[u8]| Err(io::ErrorKind::PermissionDenied.into());
-        assert_eq!(standing(&team, b"queries/b", denied).len(), team.len());
+        let found = standing(&team, b"queries/b", &opts, denied).unwrap();
+        assert_eq!(found.len(), team.len());
+    }
+
+    #[test]
+    fn a_look_for_what_stands_in_a_place_fails_once_the_time_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = [b"queries/a/q.sql".to_vec()];
+        for late in [false, true] {
+            let opts = GitOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(if late { 0 } else { 3600 })),
+                ..GitOptions::new()
+            };
+            let missing = |_: &[u8]| Ok(Spot::Missing);
+            for got in [
+                standing(&team, b"queries/b", &opts, missing),
+                unlisted(dir.path(), &team, b"queries/b", &opts),
+            ] {
+                let is_late = matches!(got, Err(SyncError::Git(GitError::Timeout(_))));
+                assert_eq!(is_late, late, "{got:?}");
+                assert!(late || got.unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

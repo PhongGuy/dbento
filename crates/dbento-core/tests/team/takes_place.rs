@@ -343,7 +343,7 @@ fn a_reader_is_refused_and_told_to_choose_another_name() {
     let said = try_rename(&sb, &w, &state, ("b", "a")).unwrap_err();
     assert_eq!(
         said.to_string(),
-        "The team still has queries/a/q.sql, and a file from queries/b/ would take its place. \
+        "The team still has queries/a/q.sql, and something from queries/b/ would take its place. \
          Choose another name."
     );
     // Another name is a way out, and so is the way back.
@@ -368,6 +368,10 @@ fn a_file_that_moved_from_elsewhere_does_not_go_home_to_another_s_place() {
 fn a_folder_does_not_stand_in_its_own_way_when_only_its_case_changes() {
     let sb = Sandbox::new();
     let w = two(&sb, "*.tmp\n", &[A, B]);
+    // Such a rename is refused before this where the disk takes the two for one.
+    if w.join("queries/A").exists() {
+        return;
+    }
     rename_from(&sb, &w, "a", "A");
     assert_eq!(read(&w, "queries/A/q.sql"), Some(text(A)));
 }
@@ -404,7 +408,7 @@ fn the_refusal_names_the_team_s_files_and_says_what_to_do() {
     };
     assert_eq!(
         said(&sb),
-        "The team still has queries/a/1, and a file from queries/b/ would take its place. Sync and \
+        "The team still has queries/a/1, and something from queries/b/ would take its place. Sync and \
          answer what it asks, then rename again, or choose another name."
     );
     for n in 2..5 {
@@ -413,7 +417,7 @@ fn the_refusal_names_the_team_s_files_and_says_what_to_do() {
     let said = said(&sb);
     assert!(
         said.starts_with("The team still has queries/a/1, ")
-            && said.contains(", and files from queries/b/ would take their place. Sync and "),
+            && said.contains(", and something from queries/b/ would take their place. Sync and "),
         "{said}"
     );
 }
