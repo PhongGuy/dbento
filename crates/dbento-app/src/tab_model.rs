@@ -1021,7 +1021,7 @@ pub struct TabModel {
     kept: Vec<KeptRow>,
     /// Loaded rows whose change came back a conflict in the last rejected save.
     conflicts: Vec<GridRow>,
-    /// What `drop_conflicts` unstaged, until its save is applied.
+    /// What `drop_conflicts` unstaged, until the database answered its save.
     unstaged: Option<Unstaged>,
     /// The conflicting rows' reload in flight; dropping it abandons the read.
     reload_task: Option<Task<()>>,
@@ -1102,6 +1102,8 @@ struct Unstarted {
 /// The staged edits and the last save's conflicts as they stood before the conflicts were dropped.
 struct Unstaged {
     edits: StagedEdits,
+    /// What was left staged to save.
+    rest: StagedEdits,
     history: EditHistory,
     banner: Option<String>,
     conflicts: Vec<GridRow>,
@@ -4497,9 +4499,7 @@ impl TabModel {
         ) {
             return false;
         }
-        if self.save == SaveState::Stopping {
-            self.restage();
-        }
+        self.restage();
         self.save_task = None;
         if let Some(applied) = self.applied.take() {
             tokio_bridge::spawn(cx, applied.rollback()).detach();
@@ -4561,6 +4561,7 @@ impl TabModel {
         // The save may have to wait for a stream or a count to end, and be refused by then.
         self.unstaged = Some(Unstaged {
             edits: self.edits.clone(),
+            rest: StagedEdits::default(),
             history: self.edit_history.clone(),
             banner: self.banner.take(),
             conflicts: self.conflicts.clone(),
@@ -4575,13 +4576,18 @@ impl TabModel {
             }
         });
         self.save(cx);
+        // Taken once the save has cleared the marks of the last one.
+        if let Some(was) = &mut self.unstaged {
+            was.rest = self.edits.clone();
+        }
         cx.notify();
         true
     }
 
     // Puts back what `drop_conflicts` unstaged for a save that ended before anything was applied.
+    // Edits dropped since, with their rows or by the user, stay dropped.
     fn restage(&mut self) {
-        if let Some(was) = self.unstaged.take() {
+        if let Some(was) = self.unstaged.take().filter(|was| was.rest == self.edits) {
             self.edits = was.edits;
             self.edit_history = was.history;
             self.banner = was.banner;
@@ -4911,7 +4917,6 @@ impl TabModel {
                 return;
             }
         };
-        self.unstaged = None;
         // Settled now: a reconnect before the save lands may change what the file says.
         let production = self.is_production();
         let mut title = staged::prompt_title(state.target().relation());
@@ -4979,6 +4984,13 @@ impl TabModel {
         cx: &mut Context<Self>,
     ) {
         self.save = SaveState::Idle;
+        // A batch that was applied or rejected is a new answer; any other end left nothing behind,
+        // and its words go over the banner put back.
+        if matches!(result, Ok(Ok(_) | Err(Ok(ApplyError::Rejected { .. })))) {
+            self.unstaged = None;
+        } else {
+            self.restage();
+        }
         match result {
             // Nobody is left to answer a closed tab's prompt, so its transaction ends here.
             Ok(Ok(applied)) if self.closed => {

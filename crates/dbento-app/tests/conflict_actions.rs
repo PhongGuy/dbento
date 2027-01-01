@@ -717,6 +717,75 @@ fn a_rest_that_was_not_saved_keeps_the_conflict(cx: &mut TestAppContext) {
     }
 }
 
+/// A save of the rest that never reached the database leaves the conflict as it was, beside why.
+#[gpui_kit::test]
+fn a_rest_that_did_not_connect_keeps_the_conflict(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = rejected(cx, &fx);
+    let now = |m: &TabModel| (m.edits().clone(), m.conflicts().to_vec());
+    let before = m.read_with(cx, |m, _| now(m));
+    assert_eq!((before.0.len(), before.1.len()), (2, 1));
+    let (file, away) = (
+        fx.dir.path().join("data/app.db"),
+        fx.dir.path().join("away.db"),
+    );
+    std::fs::rename(&file, &away).unwrap();
+    assert!(m.update(cx, |m, cx| m.drop_conflicts(cx)), "starts");
+    wait_idle(cx, &m);
+    m.read_with(cx, |m, _| {
+        let banner = m.edit_banner().expect("says why");
+        assert!(banner.starts_with("Nothing was committed"), "{banner}");
+        assert!(!banner.contains("onflict"), "{banner}");
+        assert_eq!(now(m), before);
+    });
+    std::fs::rename(&away, &file).unwrap();
+    // A rejection is a new answer: only what it names conflicts now.
+    exec(&fx, "DELETE FROM t WHERE id = 2");
+    assert!(m.update(cx, |m, cx| m.drop_conflicts(cx)), "starts again");
+    wait_idle(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.edits().len(), 1);
+        assert_eq!(m.conflicts(), &[GridRow::Loaded(1)]);
+    });
+}
+
+/// Edits the user discarded while that save was on its way stay discarded when it fails.
+#[gpui_kit::test]
+fn edits_discarded_during_a_failing_rest_stay_gone(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = rejected(cx, &fx);
+    let ws = elsewhere(&fx);
+    std::fs::remove_file(fx.dir.path().join("data/app.db")).unwrap();
+    // The next table waits on this lock, so the save fails while the discarding run still loads.
+    let lock = rusqlite::Connection::open(fx.dir.path().join("data/b.db")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    m.update(cx, |m, cx| {
+        assert!(m.drop_conflicts(cx), "starts");
+        assert_eq!(m.save_state(), SaveState::Applying);
+        drop(m.reconnect(ws, cx));
+        let sql = m.browse().unwrap().sql().to_owned();
+        assert!(!m.request_run(sql, cx), "asks first");
+        let id = m.discard_question().unwrap().id;
+        assert!(m.answer_discard(id, true, cx).is_some(), "discards");
+        assert_eq!(m.edits().len(), 0);
+    });
+    wait_idle(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert!(m.target_pending().is_some(), "still loading");
+        assert_eq!(m.edits().len(), 0, "stay gone");
+    });
+    lock.execute_batch("ROLLBACK").unwrap();
+    wait_real(cx, "the table", |cx| {
+        m.read_with(cx, |m, _| {
+            m.target_pending().is_none() && !m.running() && m.editable()
+        })
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!((m.edits().len(), m.conflicts().len()), (0, 0));
+        assert!(m.discard_question().is_none());
+    });
+}
+
 #[gpui_kit::test]
 fn a_reload_that_lands_on_outlived_rows_changes_nothing(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
