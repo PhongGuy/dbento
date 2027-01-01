@@ -1,4 +1,4 @@
-//! The temporary folders git work happens in. What lies in one tells of the workspace's files,
+//! The folders git work happens in, or puts a copy in. What lies in one tells of the workspace's files,
 //! private ones too, so nobody but the user may look into it.
 
 use std::io;
@@ -7,21 +7,31 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// A new folder that on Unix nobody else can list or enter, from the moment it is there. Elsewhere
-/// it goes by the permissions of the user's temporary folder. It is deleted when dropped.
+/// it goes by the permissions of the folder it is in. It is deleted when dropped.
 pub(super) struct PrivateFolder(TempDir);
 
 impl PrivateFolder {
-    /// One whose name starts with `prefix`.
+    /// One in the user's temporary folder whose name starts with `prefix`.
     pub(super) fn named(prefix: &str) -> io::Result<PrivateFolder> {
+        PrivateFolder::within(&std::env::temp_dir(), prefix)
+    }
+
+    /// One in `parent` whose name starts with `prefix`.
+    pub(super) fn within(parent: &Path, prefix: &str) -> io::Result<PrivateFolder> {
         let mut folder = tempfile::Builder::new();
         folder.prefix(prefix);
         #[cfg(unix)]
         folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        folder.tempdir().map(PrivateFolder)
+        folder.tempdir_in(parent).map(PrivateFolder)
     }
 
     pub(super) fn path(&self) -> &Path {
         self.0.path()
+    }
+
+    /// Leaves it there for good and returns its path.
+    pub(super) fn keep(self) -> PathBuf {
+        self.0.keep()
     }
 
     /// Where the index goes that [`GitOptions::aside`](super::GitOptions) has git use.

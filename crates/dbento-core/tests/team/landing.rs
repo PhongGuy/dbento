@@ -824,6 +824,49 @@ mod unix {
         both_edits_conflict(&sb, &w, &synced(&sb, &w));
     }
 
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn nobody_else_can_read_what_an_undo_kept() {
+        let name = "nobody_else_can_read_what_an_undo_kept";
+        crate::support::alone_with_umask("022", module_path!(), name, || {
+            let sb = Sandbox::new();
+            let w = half_landed(&sb);
+            let (paths, kept) = put_back(sync(&sb, &w, &landing(&sb, HALF), Role::Write));
+            let files = paths.iter().map(|rel| mode(&kept.join(rel)));
+            let files: Vec<u32> = files.collect();
+            assert_eq!(
+                (mode(&kept), files),
+                (0o700, vec![0o600; CUT.len()]),
+                "the folder and the files in it"
+            );
+        });
+    }
+
+    #[test]
+    fn a_sync_closes_what_earlier_undos_left_open_and_deletes_none_of_it() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let sb = Sandbox::new();
+        sb.origin();
+        let w = sb.clone_as("w");
+        let (all, other) = (w.join(".git/dbento-kept"), sb.path().join("other"));
+        write(&all, "pull-old/queries/a.sql", "typed\n");
+        write(&all, "mine/a.sql", "mine\n");
+        fs::create_dir(&other).unwrap();
+        for open in [&all.join("pull-old"), &all.join("mine"), &other] {
+            fs::set_permissions(open, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(&other, all.join("pull-link")).unwrap();
+        synced(&sb, &w);
+        let text = read(&all, "pull-old/queries/a.sql");
+        assert_eq!(text.as_deref(), Some("typed\n"), "it was deleted");
+        let modes = [&all.join("pull-old"), &all.join("mine"), &other].map(|at| mode(at));
+        assert_eq!(modes, [0o700, 0o755, 0o755], "only Dbento's own are closed");
+    }
+
     /// A git whose landing runs `half`, and which from then on fails every call like `step`.
     fn broken(sb: &Sandbox, half: &str, step: &str) -> GitOptions {
         sb.wrapped(&format!(

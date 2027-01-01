@@ -5,6 +5,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::land::close_kept;
 use super::{CancelFlag, GitError, GitOptions, SyncError, run};
 use crate::team::finish_moves;
 
@@ -27,11 +28,13 @@ impl RepoLock {
 /// Take the lock of the repository holding `dir`, retrying for up to the options' lock wait.
 /// Another holder for the whole wait is `Busy`, and a cancel ends the wait. Any other failure is
 /// an error, never an unlocked go-ahead. First it puts back the files that a stopped settling of a
-/// conflict had taken out of the workspace `dir`, before anybody takes them for deleted.
+/// conflict had taken out of the workspace `dir`, before anybody takes them for deleted, and closes
+/// to others what an older version kept.
 pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
     let git_dir = git_dir(dir, opts)?;
     let file = hold(&git_dir.join("dbento-team.lock"), opts)?;
     finish_moves(dir, &git_dir)?;
+    close_kept(&git_dir);
     Ok(RepoLock {
         _file: file,
         git_dir,

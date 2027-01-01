@@ -7,8 +7,6 @@ use std::fs;
 use std::io::{self, BufRead as _, BufReader};
 use std::path::Path;
 
-use tempfile::TempDir;
-
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
 use super::scratch::{PrivateFolder, private_folder};
@@ -23,6 +21,8 @@ use crate::team::Binding;
 const JOURNAL: &str = "refs/worktree/dbento-landing";
 /// The folder in the git dir for what an undo replaced.
 const KEPT: &str = "dbento-kept";
+/// How the name of each folder in it starts.
+const KEPT_ONE: &str = "pull-";
 
 /// What a commit holds at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,7 +329,7 @@ fn put_back(
     }
     let way = WayBack {
         judged: &judged,
-        kept: kept.as_ref().map(TempDir::path),
+        kept: kept.as_ref().map(PrivateFolder::path),
         sparse: &sparse,
     };
     let (Restored { edited, stayed }, stopped) = match restore(dir, from, &changes, &way, opts) {
@@ -477,21 +477,50 @@ fn likeness(path: &Path, whole: &Path) -> io::Result<Likeness> {
 }
 
 /// Copies the files `paths` into a new folder in the git dir, each at its own path there. The
-/// folder goes again unless the caller keeps it.
-fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<TempDir, SyncError> {
+/// folder goes again unless the caller keeps it. Both are the owner's alone: a file may hold what
+/// others were never to read.
+fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<PrivateFolder, SyncError> {
     let all = git_dir(dir, opts)?.join(KEPT);
     fs::create_dir_all(&all)?;
-    let kept = tempfile::Builder::new().prefix("pull-").tempdir_in(all)?;
+    let kept = PrivateFolder::within(&all, KEPT_ONE)?;
     for path in paths {
         let to = on_disk(kept.path(), path);
         if let Some(folder) = to.parent() {
             fs::create_dir_all(folder)?;
         }
-        let mut copy = fs::File::create(to)?;
+        let mut copy = fs::File::options();
+        copy.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut copy, 0o600);
+        let mut copy = copy.open(to)?;
         io::copy(&mut Look::regular(&on_disk(dir, path))?, &mut copy)?;
         copy.sync_all()?;
     }
     Ok(kept)
+}
+
+/// Closes the folders in `git_dir` that an older Dbento's [`keep_aside`] left open to others. They
+/// stay, as one may hold the only copy of a text. One that cannot be closed is another user's.
+pub(super) fn close_kept(git_dir: &Path) {
+    #[cfg(unix)]
+    for entry in fs::read_dir(git_dir.join(KEPT))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ours = entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(KEPT_ONE.as_bytes());
+        // This does not follow a link.
+        let Ok(meta) = entry.metadata() else { continue };
+        if ours && meta.is_dir() && meta.permissions().mode() & 0o077 != 0 {
+            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = git_dir;
 }
 
 /// What [`restore`] goes by besides the changes.
