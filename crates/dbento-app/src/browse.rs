@@ -14,11 +14,12 @@ pub struct BrowseState {
     browse: Browse,
     sql: String,
     foreign_keys: Vec<ForeignKey>,
-    borrowed: bool,
+    described_under: Option<u64>,
 }
 
 impl BrowseState {
-    /// The state for `browse` on `target`; fails when `browse_sql` refuses the filter.
+    /// The state for `browse` on `target`, taken as described under its tab's first settings;
+    /// fails when `browse_sql` refuses the filter.
     pub fn new(target: EditTarget, browse: Browse) -> Result<Self, BrowseError> {
         let sql = browse_sql(&target, &browse)?;
         Ok(Self {
@@ -26,7 +27,7 @@ impl BrowseState {
             browse,
             sql,
             foreign_keys: Vec::new(),
-            borrowed: false,
+            described_under: Some(0),
         })
     }
 
@@ -38,15 +39,19 @@ impl BrowseState {
         }
     }
 
-    /// This state with its target marked as described under settings that are not the connection's
-    /// own, so it reads the keys of no later session; the other builders keep the mark.
-    pub fn with_borrowed_settings(self, borrowed: bool) -> Self {
-        Self { borrowed, ..self }
+    /// This state with its target described under the tab's settings of this generation, or None
+    /// for a session that SET had changed; the other builders keep it.
+    pub fn with_described_under(self, described_under: Option<u64>) -> Self {
+        Self {
+            described_under,
+            ..self
+        }
     }
 
-    /// Whether the target was described under settings that are not the connection's own.
-    pub fn borrowed_settings(&self) -> bool {
-        self.borrowed
+    /// Whether the target was described under the connection's own settings of generation `now`,
+    /// so that it reads keys as they are printed now.
+    pub fn fits_settings(&self, now: u64) -> bool {
+        self.described_under == Some(now)
     }
 
     /// The table's foreign keys in both directions, as read with its target.
@@ -97,7 +102,7 @@ impl BrowseState {
         change(&mut browse);
         Self::new(self.target.clone(), browse).map(|s| {
             s.with_foreign_keys(self.foreign_keys.clone())
-                .with_borrowed_settings(self.borrowed)
+                .with_described_under(self.described_under)
         })
     }
 

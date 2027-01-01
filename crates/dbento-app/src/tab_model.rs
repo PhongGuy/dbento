@@ -132,8 +132,9 @@ const LOAD_DISCONNECTED: &str = "disconnected before the table loaded";
 const LOAD_STOPPED: &str = "stopped before the table loaded";
 const LOAD_FENCED: &str = "the connection changed before the table loaded";
 
-// A described table and its foreign keys, or why there is no description.
-type Landed = Result<(EditTarget, Vec<ForeignKey>), NotLanded>;
+// A described table, its foreign keys and the settings generation it was described under, or why
+// there is no description.
+type Landed = Result<(EditTarget, Vec<ForeignKey>, Option<u64>), NotLanded>;
 
 /// Why a table has no description.
 enum NotLanded {
@@ -933,9 +934,9 @@ pub struct TabModel {
     known_sql: Option<KnownSql>,
     /// A landed description (or why there is none), waiting for `flush_browse` to act on it.
     target_landed: Option<(RelationRef, Landed)>,
-    /// The landed description came from a session whose settings were changed, or from a
-    /// connection since changed.
-    landed_borrowed: bool,
+    /// Counts the connection's settings; each description carries the count it was made under, so
+    /// one held aside over a change is known as outlived wherever it comes back from.
+    settings_gen: u64,
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     /// Why the last filter was refused.
@@ -1247,7 +1248,7 @@ impl TabModel {
             deferred_target: None,
             known_sql: None,
             target_landed: None,
-            landed_borrowed: false,
+            settings_gen: 0,
             not_editable: None,
             refusal: None,
             drafts: HashMap::new(),
@@ -1952,8 +1953,7 @@ impl TabModel {
             if writes {
                 self.say_rows_behind();
             }
-            self.landed_borrowed = true;
-            self.browse = (self.browse.take()).map(|s| s.with_borrowed_settings(true));
+            self.settings_gen += 1;
         }
         // A failure that waited for the retired run's end has nothing left to wait for.
         self.flush_browse(cx);
@@ -2771,8 +2771,8 @@ impl TabModel {
                 foreign_keys,
             } if self.target_pending.as_ref() == Some(&rel) => {
                 self.target_pending = None;
-                let landed = result.map(|t| (t, foreign_keys));
-                self.landed_borrowed = self.settings_changed;
+                let under = (!self.settings_changed).then_some(self.settings_gen);
+                let landed = result.map(|t| (t, foreign_keys, under));
                 self.target_landed = Some((rel, landed.map_err(NotLanded::Failed)));
             }
             Event::ExportProgress { export_id, rows } => {
@@ -5236,20 +5236,22 @@ impl TabModel {
         let state = match &landed {
             Err(e) => Err(Refusal::from(e.why().to_owned())),
             // The columns are asked first: `browse_sql` would name an unknown sort before them.
-            Ok((target, keys)) => Refusal::of_misfits(target, &browse.columns).and_then(|()| {
-                BrowseState::new(target.clone(), browse.clone())
-                    .map(|s| {
-                        s.with_foreign_keys(keys.clone())
-                            .with_borrowed_settings(self.landed_borrowed)
-                    })
-                    .map_err(|e| {
-                        bad_sort = matches!(
-                            e,
-                            BrowseError::UnknownSort { .. } | BrowseError::Unsortable { .. }
-                        );
-                        Refusal::from(e.to_string())
-                    })
-            }),
+            Ok((target, keys, under)) => {
+                Refusal::of_misfits(target, &browse.columns).and_then(|()| {
+                    BrowseState::new(target.clone(), browse.clone())
+                        .map(|s| {
+                            s.with_foreign_keys(keys.clone())
+                                .with_described_under(*under)
+                        })
+                        .map_err(|e| {
+                            bad_sort = matches!(
+                                e,
+                                BrowseError::UnknownSort { .. } | BrowseError::Unsortable { .. }
+                            );
+                            Refusal::from(e.to_string())
+                        })
+                })
+            }
         };
         let edited = self.holds_rows();
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
@@ -5417,7 +5419,7 @@ impl TabModel {
             // Another table on its way is not given up for this one.
             && !self.leaves_browse()
             && (self.browse.as_ref())
-                .is_some_and(|s| s.borrowed_settings() && s.sql().trim() == text.trim())
+                .is_some_and(|s| !s.fits_settings(self.settings_gen) && s.sql().trim() == text.trim())
     }
 
     // Describes the browsed table again with the same filters and sort; its browse run says why

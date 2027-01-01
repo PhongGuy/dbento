@@ -1,7 +1,7 @@
 //! The same rows on Postgres, MySQL and MariaDB: blocks whose end moves keys, and databases that
 //! print a key in their own way.
 use super::*;
-use dbento_app::tab_model::Discard;
+use dbento_app::tab_model::{Discard, ParamAsk};
 use tokio::runtime::Handle;
 
 /// Loads the table in a block that swapped its keys, ends the block either way, and saves an edit
@@ -232,4 +232,92 @@ fn a_table_that_waited_over_a_reconnect_saves_its_own_row(cx: &mut TestAppContex
     try_save(cx, &m);
     let typed = "SELECT coalesce(string_agg(name, ','), '') FROM u WHERE note = 'typed'";
     assert_eq!(pg_count(&rt, &b, typed), "first");
+}
+
+/// A tab on `t` that asks for the values of a filter's placeholders, as the app does.
+fn asking_tab(cx: &mut TestAppContext, spec: RunnerSpec) -> Entity<TabModel> {
+    let m = cx.new(|_| TabModel::new(spec));
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &BrowseEvent, cx| {
+            if let BrowseEvent::Run(sql) = e {
+                let found = dbento_core::placeholders(dbento_core::Engine::Postgres, sql).unwrap();
+                let sql = sql.clone();
+                m.update(cx, |m, cx| {
+                    if found.is_empty() {
+                        m.run(sql, cx);
+                    } else {
+                        let ask = ParamAsk {
+                            sql,
+                            start: 0,
+                            placeholders: found,
+                        };
+                        m.ask_params(ask, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| {
+        m.load_target(RelationRef::new("public", "t"), cx)
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    m
+}
+/// Runs the table of the second database and saves an edit of its first row there.
+fn saves_in_the_second(
+    cx: &mut TestAppContext,
+    rt: &Handle,
+    m: &Entity<TabModel>,
+    dbs: [&PgDb; 2],
+) {
+    run_table(cx, m);
+    assert_eq!(name(cx, m, 0).as_deref(), Some("first"), "the rows");
+    stage(cx, m);
+    try_save(cx, m);
+    let typed = dbs.map(|db| pg_typed(rt, db));
+    assert_eq!(typed, [String::new(), "first".into()], "[before, now]");
+}
+
+/// A filter whose values were asked for and not given puts back the browse before it, which was
+/// described for the connection before.
+#[gpui_kit::test]
+fn a_filter_given_up_after_a_reconnect_saves_its_own_row(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let ([a, b], _dir, other, ws) = moves_to_dmy(cx, &rt, DATES);
+    let m = asking_tab(cx, other.read_with(cx, |m, _| m.spec().clone()));
+    assert!(m.update(cx, |m, cx| m.apply_filter("name <> $1", cx)));
+    cx.run_until_parked();
+    assert!(m.read_with(cx, |m, _| m.params_ask().is_some()), "asks");
+    reconnect(cx, &m, ws);
+    m.update(cx, |m, cx| m.answer_params(None, cx));
+    saves_in_the_second(cx, &rt, &m, [&a, &b]);
+}
+
+/// So does a filter that waited on a table which then did not open.
+#[gpui_kit::test]
+fn a_filter_lost_with_a_table_over_a_reconnect_saves_its_own_row(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let ([a, b], _dir, m, ws) = moves_to_dmy(cx, &rt, DATES);
+    let admin = rt.block_on(b.admin());
+    let does = |sql: &str| rt.block_on(admin.batch_execute(sql)).unwrap();
+    does("ALTER TABLE t RENAME TO gone");
+    m.update(cx, |m, cx| {
+        let hop = Browse::new(Some("id IS NOT NULL".into()), None);
+        m.load_target_browse(RelationRef::new("public", "t"), hop, cx);
+        m.stay_if_unfound();
+        assert!(m.apply_filter("name <> 'x'", cx), "changes the filter");
+    });
+    m.update(cx, |m, cx| drop(m.reconnect(ws, cx)));
+    wait_real(cx, "the failure", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.target_pending().is_none())
+    });
+    does("ALTER TABLE gone RENAME TO t");
+    saves_in_the_second(cx, &rt, &m, [&a, &b]);
 }
