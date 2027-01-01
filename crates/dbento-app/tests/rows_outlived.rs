@@ -6,7 +6,7 @@ use crate::support::{
     value_of, wait_idle, wait_prompt, wait_real, wait_real_or,
 };
 use dbento_app::browse::BrowseEvent;
-use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd};
+use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, SETTINGS_LOST, StatementEnd};
 use dbento_app::tab_model::{
     ROWS_FROM_BLOCK, ROWS_FROM_OLD_SETTINGS, ROWS_SAVE_UNKNOWN, SaveState, TabModel,
 };
@@ -14,7 +14,7 @@ use dbento_app::txn::{
     COMMIT_UNCONFIRMED, IDLE_ROLLED_BACK, ROWS_IN_OPEN_TXN, SAVE_IN_TXN, TXN_TICK, TxnOutcome,
     lost_text,
 };
-use dbento_core::{CellRef, RelationRef, TxnState, Workspace};
+use dbento_core::{Browse, CellRef, RelationRef, TxnState, Workspace};
 use dbento_testkit::{MyDb, PgDb};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
@@ -40,7 +40,9 @@ fn name(cx: &mut TestAppContext, m: &Entity<TabModel>, row: u64) -> Option<Strin
 fn run(cx: &mut TestAppContext, m: &Entity<TabModel>, sql: &str) {
     m.update(cx, |m, cx| m.run(sql.to_owned(), cx));
     wait_real(cx, "the run", |cx| {
-        m.read_with(cx, |m, _| !m.running() && m.read_only().is_some())
+        m.read_with(cx, |m, _| {
+            !m.running() && m.target_pending().is_none() && m.read_only().is_some()
+        })
     });
 }
 /// Runs the browsed table's own SQL again.
@@ -86,9 +88,12 @@ fn saves_after_a_run(cx: &mut TestAppContext, m: &Entity<TabModel>) {
         "the commit went through"
     );
 }
-/// A tab on `spec` with `rel` loaded and editable.
-fn browse_on(cx: &mut TestAppContext, spec: RunnerSpec, rel: RelationRef) -> Entity<TabModel> {
-    let m = cx.new(|_| TabModel::new(spec));
+/// A tab on `spec` that runs what its browse asks for, with nothing loaded.
+fn tab_on(cx: &mut TestAppContext, spec: RunnerSpec) -> Entity<TabModel> {
+    tuned_tab(cx, spec, RunnerTuning::default())
+}
+fn tuned_tab(cx: &mut TestAppContext, spec: RunnerSpec, t: RunnerTuning) -> Entity<TabModel> {
+    let m = cx.new(|_| TabModel::with_tuning(spec, t));
     cx.update(|cx| {
         cx.subscribe(&m, |m, e: &BrowseEvent, cx| {
             if let BrowseEvent::Run(sql) = e {
@@ -98,10 +103,41 @@ fn browse_on(cx: &mut TestAppContext, spec: RunnerSpec, rel: RelationRef) -> Ent
         })
         .detach();
     });
+    m
+}
+/// A tab on `spec` with `rel` loaded and editable.
+fn browse_on(cx: &mut TestAppContext, spec: RunnerSpec, rel: RelationRef) -> Entity<TabModel> {
+    let m = tab_on(cx, spec);
     m.update(cx, |m, cx| m.load_target(rel, cx));
     wait_real(cx, "an editable browse", |cx| {
         m.read_with(cx, |m, _| m.editable() && !m.running())
     });
+    m
+}
+/// A tab that runs `set`, opens `rel` under it, runs `back` if any, and reconnects.
+fn opened_under(
+    cx: &mut TestAppContext,
+    spec: RunnerSpec,
+    rel: RelationRef,
+    set: &str,
+    back: Option<&str>,
+) -> Entity<TabModel> {
+    let m = tab_on(cx, spec);
+    run(cx, &m, set);
+    m.update(cx, |m, cx| m.load_target(rel, cx));
+    wait_real(cx, "the table", |cx| {
+        m.read_with(cx, |m, _| m.browse_result() && !m.running())
+    });
+    if let Some(back) = back {
+        run(cx, &m, back);
+        run_table(cx, &m);
+    }
+    // A session that ran SET takes no edit while it lives, set back or not.
+    assert!(!m.read_with(cx, |m, _| m.editable()), "{set}, {back:?}");
+    let ws = m.read_with(cx, |m, _| Arc::clone(&m.spec().workspace));
+    reconnect(cx, &m, ws);
+    // The first run only says that the settings are gone.
+    run_table(cx, &m);
     m
 }
 /// Saves and commits if Save lets it, so that a count tells where the edit went.
@@ -340,6 +376,26 @@ fn a_late_word_on_an_earlier_block_leaves_saving_on(cx: &mut TestAppContext) {
     stage(cx, &m);
     assert!(m.read_with(cx, |m, _| m.can_save()));
     assert_eq!(said(cx, &m), None);
+}
+
+/// The same for rows loaded in that block: the run asked for since is not theirs.
+#[gpui_kit::test]
+fn a_late_commit_of_the_rows_block_leaves_the_next_run_saveable(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    run(cx, &m, "BEGIN");
+    run_table(cx, &m);
+    let sql = m.read_with(cx, |m, _| m.browse().unwrap().sql().to_owned());
+    let done = m.update(cx, |m, cx| {
+        let done = m.end_txn(true, cx).expect("commits");
+        m.run(sql, cx);
+        done
+    });
+    wait_real(cx, "the run", |cx| {
+        !done.is_empty() && m.read_with(cx, |m, _| !m.running() && m.editable())
+    });
+    stage(cx, &m);
+    assert!(m.read_with(cx, |m, _| m.can_save()));
 }
 
 #[gpui_kit::test]
@@ -849,4 +905,358 @@ fn rows_read_in_a_changed_time_zone_take_no_save_after_it_is_gone(cx: &mut TestA
             "{what}"
         );
     }
+}
+
+/// A table opened under SET is described again once that session is gone, so its keys are not read
+/// by settings its rows were not printed with.
+#[gpui_kit::test]
+fn a_table_opened_under_another_time_zone_saves_its_own_row_after_it_is_gone(
+    cx: &mut TestAppContext,
+) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let mut wrong = Vec::new();
+    for db in my_servers(&rt) {
+        let (_dir, spec) = my_spec(&db, "");
+        let m = tab_on(cx, spec.clone());
+        my_run(
+            cx,
+            &m,
+            "SET time_zone = '+00:00'; \
+             CREATE TABLE t(id timestamp NOT NULL DEFAULT '2024-01-01 00:00:00' PRIMARY KEY, \
+                name varchar(9), note varchar(9)); \
+             INSERT INTO t VALUES ('2024-01-01 10:00:00', 'first', 'n'), \
+                ('2024-01-01 11:00:00', 'second', 'n')",
+        );
+        for back in [None, Some("SET time_zone = '+00:00'")] {
+            let rel = RelationRef::new(db.database(), "t");
+            let m = opened_under(cx, spec.clone(), rel, "SET time_zone = '-01:00'", back);
+            saves_after_a_run(cx, &m);
+            assert_eq!(said(cx, &m), None, "nothing to tell");
+            let typed = "SELECT group_concat(name) FROM t WHERE note = 'typed'";
+            let row = rt.block_on(db.scalar(typed)).unwrap();
+            if row != "first" {
+                wrong.push(format!("{:?}, back {back:?}: {row}", db.flavor()));
+            }
+            let other = tab_on(cx, spec.clone());
+            my_run(cx, &other, "UPDATE t SET note = 'n' WHERE note = 'typed'");
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+const DATES: &str = "CREATE TABLE t(id date PRIMARY KEY, name text, note text); \
+    INSERT INTO t VALUES ('2024-01-02', 'first', 'n'), ('2024-02-01', 'second', 'n');";
+
+fn pg_typed(rt: &tokio::runtime::Handle, db: &PgDb) -> String {
+    let typed = "SELECT coalesce(string_agg(name, ','), '') FROM t WHERE note = 'typed'";
+    pg_count(rt, db, typed)
+}
+
+/// The same on Postgres, whose database prints dates in a style that DateStyle's order decides.
+#[gpui_kit::test]
+fn a_table_opened_under_another_date_style_saves_its_own_row_after_it_is_gone(
+    cx: &mut TestAppContext,
+) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(pg_spec(""));
+    let client = rt.block_on(db.admin());
+    let style = format!(
+        "{DATES} ALTER DATABASE \"{}\" SET DateStyle = 'SQL, MDY';",
+        db.database()
+    );
+    rt.block_on(client.batch_execute(&style)).unwrap();
+    let mut wrong = Vec::new();
+    for back in [None, Some("SET DateStyle = 'SQL, MDY'")] {
+        let rel = RelationRef::new("public", "t");
+        let m = opened_under(cx, spec.clone(), rel, "SET DateStyle = 'SQL, DMY'", back);
+        saves_after_a_run(cx, &m);
+        assert_eq!(said(cx, &m), None, "nothing to tell");
+        let row = pg_typed(&rt, &db);
+        if row != "first" {
+            wrong.push(format!("back {back:?}: {row}"));
+        }
+        rt.block_on(client.batch_execute("UPDATE t SET note = 'n'"))
+            .unwrap();
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Postgres prints a timestamptz with its offset, so a time zone alone never moves a key.
+#[gpui_kit::test]
+fn a_timestamptz_key_names_its_row_in_any_time_zone(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(pg_spec(""));
+    let setup = "CREATE TABLE t(id timestamptz PRIMARY KEY, name text, note text); \
+        INSERT INTO t VALUES ('2024-01-01 10:00+00', 'first', 'n'), \
+            ('2024-01-01 11:00+00', 'second', 'n');";
+    rt.block_on(async { db.admin().await.batch_execute(setup).await.unwrap() });
+    let rel = RelationRef::new("public", "t");
+    let m = opened_under(cx, spec, rel, "SET TIME ZONE 'Asia/Tokyo'", None);
+    saves_after_a_run(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+/// Another database may print its keys in another way, so its table is described for itself.
+#[gpui_kit::test]
+fn a_database_with_its_own_date_style_saves_its_own_row(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (a, dir, m) = pg_ready(cx, &rt, DATES, "t");
+    let b = rt.block_on(dbento_testkit::pg_db_at(&a.server_url()));
+    let setup = format!(
+        "{DATES} ALTER DATABASE \"{}\" SET DateStyle = 'SQL, DMY';",
+        b.database()
+    );
+    rt.block_on(async { b.admin().await.batch_execute(&setup).await.unwrap() });
+    let toml = format!("dbento = 1\n{}", b.connection_toml("pg", ""));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Arc::new(Workspace::open(dir.path()).unwrap());
+    reconnect(cx, &m, ws);
+    saves_after_a_run(cx, &m);
+    assert_eq!(said(cx, &m), None, "nothing to tell");
+    assert_eq!(
+        (pg_typed(&rt, &a), pg_typed(&rt, &b)),
+        ("".into(), "first".into())
+    );
+}
+
+/// With nothing SET, the run after a reconnect is the table's own at once.
+#[gpui_kit::test]
+fn a_reconnect_with_the_same_settings_describes_nothing_again(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    reconnect(cx, &m, Arc::clone(&fx.ws));
+    let sql = m.read_with(cx, |m, _| m.browse().unwrap().sql().to_owned());
+    m.update(cx, |m, cx| {
+        m.run(sql, cx);
+        assert!(m.running() && m.target_pending().is_none(), "runs at once");
+    });
+    saves_after_a_run(cx, &m);
+    assert_eq!(value_of(&fx, "t", "note", 1), "typed");
+}
+
+/// Describing the table again can be stopped, and can fail; either way the tab keeps its table and
+/// the next run tries again.
+#[gpui_kit::test]
+fn a_describe_that_did_not_finish_is_tried_by_the_next_run(cx: &mut TestAppContext) {
+    for stopped in [true, false] {
+        let fx = fixture(T, "");
+        let m = ready(cx, &fx, "t");
+        // A stopped load with a filter waits with it for the next run, as any other does.
+        let filter = Browse::new((!stopped).then(|| "id < 9".into()), None);
+        m.update(cx, |m, cx| {
+            m.load_target_browse(RelationRef::new("main", "t"), filter, cx)
+        });
+        wait_real(cx, "the filtered rows", |cx| {
+            m.read_with(cx, |m, _| {
+                m.editable()
+                    && !m.running()
+                    && m.target_pending().is_none()
+                    && m.browse().unwrap().sql().contains("id < 9") != stopped
+            })
+        });
+        let b = moved(&fx, if stopped { T } else { "CREATE TABLE other(id)" });
+        reconnect(cx, &m, b);
+        let sql = m.read_with(cx, |m, _| m.browse().unwrap().sql().to_owned());
+        m.update(cx, |m, cx| {
+            m.run(sql.clone(), cx);
+            assert!(m.target_pending().is_some(), "describes first");
+            if stopped {
+                m.cancel();
+                m.flush_browse(cx);
+            }
+        });
+        wait_real(cx, "its end", |cx| {
+            m.read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+        });
+        let says = said(cx, &m).unwrap_or_default();
+        assert_eq!(says.starts_with("t did not open"), !stopped, "{says}");
+        m.read_with(cx, |m, _| {
+            assert_eq!(m.browse().map(|b| b.sql()), Some(sql.as_str()), "stays");
+            assert!(!m.can_save());
+        });
+        if !stopped {
+            rusqlite::Connection::open(fx.dir.path().join("data/b.db"))
+                .unwrap()
+                .execute_batch(T)
+                .unwrap();
+        }
+        saves_after_a_run(cx, &m);
+        assert_eq!((fx.count(TYPED), count_b(&fx, TYPED)), (0, 1));
+    }
+}
+
+/// A tab on two of `rel`'s rows, read to their cap under `set`.
+fn capped_under(
+    cx: &mut TestAppContext,
+    spec: RunnerSpec,
+    rel: RelationRef,
+    set: &str,
+) -> Entity<TabModel> {
+    let tuning = RunnerTuning {
+        park_at_cap: Duration::from_millis(300),
+        ..RunnerTuning::default()
+    };
+    let m = tuned_tab(cx, spec, tuning);
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(2));
+        m.load_target(rel, cx);
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    run(cx, &m, set);
+    run_table(cx, &m);
+    assert!(!m.read_with(cx, |m, _| m.editable()), "{set}: changed");
+    m
+}
+/// Saves the first row's edit if the tab takes one.
+fn try_edit(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    if m.update(cx, |m, cx| m.stage_cell(0, 2, "typed", cx)) {
+        try_save(cx, m);
+    }
+}
+/// Asks for more rows, which the lost session's settings refuse, and edits the ones shown.
+fn refused_more(cx: &mut TestAppContext, m: &Entity<TabModel>, what: &str) {
+    // The result parks at its cap first, and MySQL hears of its lost session only by asking.
+    wait_real(cx, what, |cx| {
+        let refused = said(cx, m).as_deref() == Some(SETTINGS_LOST);
+        m.update(cx, |m, cx| {
+            if !refused && !m.running() {
+                m.continue_browse(cx);
+            }
+            refused && !m.running()
+        })
+    });
+    assert_eq!(name(cx, m, 0).as_deref(), Some("first"), "{what}: stays");
+    try_edit(cx, m);
+}
+fn end_sessions(rt: &tokio::runtime::Handle, db: &PgDb) {
+    let end = "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity \
+               WHERE application_name = 'dbento' AND datname = current_database()";
+    assert_ne!(pg_count(rt, db, end), "0", "a session to end");
+}
+
+const MANY_DATES: &str = "INSERT INTO t VALUES ('2024-03-20', 'third', 'n'), \
+    ('2024-03-21', 'fourth', 'n');";
+
+/// The server ends the changed session, and the next batch of rows is refused for it.
+#[gpui_kit::test]
+fn rows_of_a_date_style_lost_before_more_were_fetched_take_no_save(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(pg_spec(""));
+    let setup = format!("{DATES} {MANY_DATES}");
+    rt.block_on(async { db.admin().await.batch_execute(&setup).await.unwrap() });
+    let rel = RelationRef::new("public", "t");
+    let m = capped_under(cx, spec, rel, "SET DateStyle = 'SQL, DMY'");
+    end_sessions(&rt, &db);
+    refused_more(cx, &m, "postgres");
+    assert_eq!(pg_typed(&rt, &db), "", "another row");
+    refuses(cx, &m, ROWS_FROM_OLD_SETTINGS, "postgres");
+    saves_after_a_run(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+#[gpui_kit::test]
+fn rows_of_a_time_zone_lost_before_more_were_fetched_take_no_save(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    for db in my_servers(&rt) {
+        let what = format!("{:?}", db.flavor());
+        let (_dir, spec) = my_spec(&db, "");
+        for sql in [
+            "CREATE TABLE t(id timestamp NOT NULL DEFAULT '2024-01-01 00:00:00' PRIMARY KEY, \
+                name varchar(9), note varchar(9))",
+            "INSERT INTO t VALUES ('2024-01-01 10:00:00', 'first', 'n'), \
+                ('2024-01-01 11:00:00', 'second', 'n'), ('2024-01-01 12:00:00', 'third', 'n'), \
+                ('2024-01-01 13:00:00', 'fourth', 'n')",
+        ] {
+            rt.block_on(db.scalar(sql));
+        }
+        let rel = RelationRef::new(db.database(), "t");
+        let m = capped_under(cx, spec, rel, "SET time_zone = '+01:00'");
+        let ids = "SELECT group_concat(id) FROM information_schema.processlist \
+                   WHERE db = database() AND id <> connection_id()";
+        let ids = rt.block_on(db.scalar(ids)).expect("a session to end");
+        for id in ids.split(',') {
+            rt.block_on(db.scalar(&format!("KILL {id}")));
+        }
+        refused_more(cx, &m, &what);
+        let typed = "SELECT coalesce(group_concat(name), '') FROM t WHERE note = 'typed'";
+        let typed = || rt.block_on(db.scalar(typed)).unwrap();
+        assert_eq!(typed(), "", "{what}: another row");
+        refuses(cx, &m, ROWS_FROM_OLD_SETTINGS, &what);
+        saves_after_a_run(cx, &m);
+        assert_eq!(typed(), "first", "{what}");
+    }
+}
+
+/// Opening another table gets a new session without a word of the old one's settings; when that
+/// table is not there, the rows shown stay, and they are the old session's.
+#[gpui_kit::test]
+fn rows_of_a_lost_session_take_no_save_when_another_table_does_not_open(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, m) = pg_ready(cx, &rt, DATES, "t");
+    run(cx, &m, "SET DateStyle = 'SQL, DMY'");
+    run_table(cx, &m);
+    end_sessions(&rt, &db);
+    m.update(cx, |m, cx| {
+        m.load_target(RelationRef::new("public", "gone"), cx);
+        m.stay_if_unfound();
+    });
+    wait_real(cx, "the answer", |cx| {
+        m.read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+    });
+    assert_eq!(
+        m.read_with(cx, |m, _| m
+            .browse()
+            .unwrap()
+            .target()
+            .relation()
+            .name()
+            .to_owned()),
+        "t"
+    );
+    try_edit(cx, &m);
+    assert!(
+        matches!(pg_typed(&rt, &db).as_str(), "" | "first"),
+        "another row"
+    );
+    saves_after_a_run(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+/// The runner that held the changed session ended by itself.
+#[gpui_kit::test]
+fn rows_of_a_changed_session_whose_runner_stopped_take_no_save(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, m) = pg_ready(cx, &rt, DATES, "t");
+    run(cx, &m, "SET DateStyle = 'SQL, DMY'");
+    run_table(cx, &m);
+    let ws = m.update(cx, |m, _| {
+        let message = "gone".to_owned();
+        m.apply(Event::Stopped { message });
+        Arc::clone(&m.spec().workspace)
+    });
+    reconnect(cx, &m, ws);
+    try_edit(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "", "another row");
+    refuses(cx, &m, ROWS_FROM_OLD_SETTINGS, "stopped");
+    run_table(cx, &m);
+    saves_after_a_run(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "first");
 }

@@ -14,6 +14,7 @@ pub struct BrowseState {
     browse: Browse,
     sql: String,
     foreign_keys: Vec<ForeignKey>,
+    borrowed: bool,
 }
 
 impl BrowseState {
@@ -25,6 +26,7 @@ impl BrowseState {
             browse,
             sql,
             foreign_keys: Vec::new(),
+            borrowed: false,
         })
     }
 
@@ -34,6 +36,17 @@ impl BrowseState {
             foreign_keys: keys,
             ..self
         }
+    }
+
+    /// This state with its target marked as described under settings that are not the connection's
+    /// own, so it reads the keys of no later session; the other builders keep the mark.
+    pub fn with_borrowed_settings(self, borrowed: bool) -> Self {
+        Self { borrowed, ..self }
+    }
+
+    /// Whether the target was described under settings that are not the connection's own.
+    pub fn borrowed_settings(&self) -> bool {
+        self.borrowed
     }
 
     /// The table's foreign keys in both directions, as read with its target.
@@ -82,8 +95,10 @@ impl BrowseState {
     fn rebuilt(&self, change: impl FnOnce(&mut Browse)) -> Result<Self, BrowseError> {
         let mut browse = self.browse.clone();
         change(&mut browse);
-        Self::new(self.target.clone(), browse)
-            .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
+        Self::new(self.target.clone(), browse).map(|s| {
+            s.with_foreign_keys(self.foreign_keys.clone())
+                .with_borrowed_settings(self.borrowed)
+        })
     }
 
     /// Some(descending) when sorted by `column`.

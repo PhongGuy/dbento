@@ -175,7 +175,7 @@ pub const ROWS_FROM_BLOCK: &str = "These rows were loaded in a transaction that 
 
 /// Why rows take no save after a reconnect to other settings.
 pub const ROWS_FROM_OLD_SETTINGS: &str = "These rows came from the connection's earlier settings. \
-    Saving is off so no edit lands in the wrong database; copy what you typed, then run the table \
+    Saving is off so no edit lands in the wrong place; copy what you typed, then run the table \
     again.";
 
 /// What the rows shown have outlived, so that their keys may name other rows by now.
@@ -201,6 +201,15 @@ impl Behind {
             Behind::Connection => ROWS_FROM_OLD_SETTINGS,
         }
     }
+}
+
+/// Why the browsed table is being described again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    /// Its columns changed; the run that follows says so.
+    Columns,
+    /// It was described under settings its next rows will not have; nothing to tell.
+    Settings,
 }
 
 /// How long after the runner's own word on an overdue Stop the tab does without it.
@@ -924,6 +933,9 @@ pub struct TabModel {
     known_sql: Option<KnownSql>,
     /// A landed description (or why there is none), waiting for `flush_browse` to act on it.
     target_landed: Option<(RelationRef, Landed)>,
+    /// The landed description came from a session whose settings were changed, or from a
+    /// connection since changed.
+    landed_borrowed: bool,
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     /// Why the last filter was refused.
@@ -1019,8 +1031,8 @@ pub struct TabModel {
     stale: bool,
     /// The user stopped the reload of a stale browse, so only the next run loads it again.
     reload_stopped: bool,
-    /// The next run is the fresh load a column change asked for, so it says so.
-    announce_fresh: bool,
+    /// The next run is the fresh load this asked for.
+    reload: Option<Reload>,
     /// The Redis key this tab shows the value of, read page by page into result 0.
     key_view: Option<KeyView>,
     /// The value page in flight; dropping it drops its answer.
@@ -1224,6 +1236,7 @@ impl TabModel {
             deferred_target: None,
             known_sql: None,
             target_landed: None,
+            landed_borrowed: false,
             not_editable: None,
             refusal: None,
             drafts: HashMap::new(),
@@ -1272,7 +1285,7 @@ impl TabModel {
             column_views: HashMap::new(),
             stale: false,
             reload_stopped: false,
-            announce_fresh: false,
+            reload: None,
             key_view: None,
             key_task: None,
             object_view: None,
@@ -1400,9 +1413,14 @@ impl TabModel {
             cx.notify();
             return false;
         }
-        // Re-running a browse whose table changed shape describes the table afresh first, so
-        // the run that follows edits against the table's current columns.
-        if self.stale && self.browse.is_some() {
+        // Re-running a browse whose table changed shape, or was described under other settings than
+        // this run's, describes the table afresh first: the edits that follow go by it.
+        let reload = if self.stale && self.browse.is_some() {
+            Some(Reload::Columns)
+        } else {
+            self.outlived_target(text).then_some(Reload::Settings)
+        };
+        if let Some(why) = reload {
             self.edits.clear();
             self.edit_history.clear();
             self.banner = None;
@@ -1411,7 +1429,7 @@ impl TabModel {
             self.kept_next = kept_next;
             self.count_next = count_next;
             self.keep_next = keep_next;
-            self.fresh_load(cx);
+            self.fresh_load(why, cx);
             return false;
         }
         // The tab's text would show the table without the filter still being loaded, or another
@@ -1476,7 +1494,8 @@ impl TabModel {
         self.stop_asked = false;
         self.stop_sent = None;
         self.dropped = None;
-        self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
+        let columns = self.reload.take() == Some(Reload::Columns);
+        self.notice = columns.then(|| COLUMNS_RELOADED.into());
         self.stale = false;
         self.behind = None;
         self.rows_in_block = false;
@@ -1633,7 +1652,7 @@ impl TabModel {
         } else {
             self.target_browse = Browse::default();
             // A browse that was being reloaded for its changed columns still shows the old ones.
-            self.stale |= std::mem::take(&mut self.announce_fresh);
+            self.stale |= self.reload.take() == Some(Reload::Columns);
         }
     }
 
@@ -1840,7 +1859,8 @@ impl TabModel {
     }
 
     // Rows began to arrive. Judged now, not when the run was asked for: an earlier run's report
-    // may have been on its way then, and Dbento's own BEGIN is reported only later.
+    // may have been on its way then, and Dbento's own BEGIN, which `manual` stands for, is
+    // reported only later.
     fn note_block(&mut self) {
         self.rows_in_block |= self.txn.open() || self.manual;
     }
@@ -1914,6 +1934,8 @@ impl TabModel {
         let same = (old.zip(workspace.connection(name))).is_some_and(|(a, b)| a.same_session(&b));
         if !same {
             self.behind = Some(Behind::Connection);
+            self.landed_borrowed = true;
+            self.browse = (self.browse.take()).map(|s| s.with_borrowed_settings(true));
         }
         // A failure that waited for the retired run's end has nothing left to wait for.
         self.flush_browse(cx);
@@ -2056,7 +2078,7 @@ impl TabModel {
             self.not_editable = None;
             self.refusal = None;
             self.stale = false;
-            self.announce_fresh = false;
+            self.reload = None;
         }
         cx.notify();
         true
@@ -2312,7 +2334,7 @@ impl TabModel {
             // The runner already refused this run for the session it lost, so the tab does not
             // refuse the next one again.
             Event::SettingsLost { run_id } if run_id == self.run_id => {
-                self.settings_changed = false;
+                self.settings_end();
                 self.notice = Some(runner::SETTINGS_LOST.into());
             }
             // A run-wide notice, since the result it follows may not be the one shown.
@@ -2499,6 +2521,7 @@ impl TabModel {
             Event::StatementStarted {
                 run_id, columns, ..
             } if run_id == self.run_id && self.append.is_some() => {
+                // Should rows ever be added inside a block, the whole result is taken for its own.
                 self.note_block();
                 let loaded = self.results.first().map(|r| r.store.columns());
                 if !loaded.is_some_and(|l| same_columns(l, &columns))
@@ -2731,6 +2754,7 @@ impl TabModel {
             } if self.target_pending.as_ref() == Some(&rel) => {
                 self.target_pending = None;
                 let landed = result.map(|t| (t, foreign_keys));
+                self.landed_borrowed = self.settings_changed;
                 self.target_landed = Some((rel, landed.map_err(NotLanded::Failed)));
             }
             Event::ExportProgress { export_id, rows } => {
@@ -3525,7 +3549,7 @@ impl TabModel {
         self.edits.clear();
         self.edit_history.clear();
         self.stale = false;
-        self.announce_fresh = false;
+        self.reload = None;
         self.count_next = None;
         self.keep_next = false;
         self.apply_held(cx);
@@ -5138,7 +5162,10 @@ impl TabModel {
             // The columns are asked first: `browse_sql` would name an unknown sort before them.
             Ok((target, keys)) => Refusal::of_misfits(target, &browse.columns).and_then(|()| {
                 BrowseState::new(target.clone(), browse.clone())
-                    .map(|s| s.with_foreign_keys(keys.clone()))
+                    .map(|s| {
+                        s.with_foreign_keys(keys.clone())
+                            .with_borrowed_settings(self.landed_borrowed)
+                    })
                     .map_err(|e| {
                         bad_sort = matches!(
                             e,
@@ -5192,7 +5219,7 @@ impl TabModel {
             }
             Err(refusal) if filtered(&browse) => {
                 let filter = browse.filter.clone().unwrap_or_default();
-                self.announce_fresh = false;
+                self.reload = None;
                 self.stale = false;
                 if let Some(s) = self.browse.take() {
                     let on = s.target().relation().clone();
@@ -5209,7 +5236,7 @@ impl TabModel {
                 self.refuse_filter(&filter, refusal, cx);
             }
             Err(refusal) => {
-                self.announce_fresh = false;
+                self.reload = None;
                 self.stale = false;
                 // The plain result is no browse and has no filter fields.
                 self.browse = None;
@@ -5236,7 +5263,8 @@ impl TabModel {
         self.not_editable = self.browse.as_ref().and_then(not_editable_reason);
         self.target_landed = None;
         self.target_browse = Browse::default();
-        let reloading = std::mem::take(&mut self.announce_fresh);
+        let reload = self.reload.take();
+        let reloading = reload == Some(Reload::Columns);
         self.stale |= reloading;
         cx.emit(BrowseEvent::Stayed);
         let mut hint = None;
@@ -5247,6 +5275,8 @@ impl TabModel {
                 hint = self.behind.map(Behind::why);
             }
         } else if self.behind.is_some()
+            // That run would only describe the table once more, against a Stop or a failure.
+            && reload != Some(Reload::Settings)
             && self.runner.is_some()
             && let Some(state) = self.browse.clone()
         {
@@ -5300,20 +5330,34 @@ impl TabModel {
             // A closed table loads again only when the user runs it.
             && !self.results.first().is_some_and(|r| r.closed)
         {
-            self.fresh_load(cx);
+            self.fresh_load(Reload::Columns, cx);
         }
     }
 
-    // Describes the browsed table again with the same filters and sort; its browse run says why.
-    fn fresh_load(&mut self, cx: &mut Context<Self>) {
+    // Whether running `text` would load rows that the browsed table's description does not fit: it
+    // was made under settings that are gone. While they last, nothing is editable anyway.
+    fn outlived_target(&self, text: &str) -> bool {
+        !self.settings_changed
+            // Another table on its way is not given up for this one.
+            && !self.leaves_browse()
+            && (self.browse.as_ref())
+                .is_some_and(|s| s.borrowed_settings() && s.sql().trim() == text.trim())
+    }
+
+    // Describes the browsed table again with the same filters and sort; its browse run says why
+    // when the columns changed.
+    fn fresh_load(&mut self, why: Reload, cx: &mut Context<Self>) {
         let (Some(state), Some(browse)) = (&self.browse, self.browse_settings()) else {
             return;
         };
         let rel = state.target().relation().clone();
         self.stale = false;
         self.reload_stopped = false;
-        self.announce_fresh = true;
+        self.reload = Some(why);
         self.load_target_browse(rel, browse, cx);
+        // The table may be out of reach for now, which takes it from the tab no more than a failed
+        // run does.
+        self.stays_if_unfound = why == Reload::Settings;
     }
 
     /// Records this tab's ended statements into `log`.
