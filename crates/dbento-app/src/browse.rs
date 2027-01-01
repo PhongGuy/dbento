@@ -14,10 +14,12 @@ pub struct BrowseState {
     browse: Browse,
     sql: String,
     foreign_keys: Vec<ForeignKey>,
+    described_under: Option<u64>,
 }
 
 impl BrowseState {
-    /// The state for `browse` on `target`; fails when `browse_sql` refuses the filter.
+    /// The state for `browse` on `target`, taken as described under its tab's first settings;
+    /// fails when `browse_sql` refuses the filter.
     pub fn new(target: EditTarget, browse: Browse) -> Result<Self, BrowseError> {
         let sql = browse_sql(&target, &browse)?;
         Ok(Self {
@@ -25,6 +27,7 @@ impl BrowseState {
             browse,
             sql,
             foreign_keys: Vec::new(),
+            described_under: Some(0),
         })
     }
 
@@ -34,6 +37,21 @@ impl BrowseState {
             foreign_keys: keys,
             ..self
         }
+    }
+
+    /// This state with its target described under the tab's settings of this generation, or None
+    /// for a session that SET had changed; the other builders keep it.
+    pub fn with_described_under(self, described_under: Option<u64>) -> Self {
+        Self {
+            described_under,
+            ..self
+        }
+    }
+
+    /// Whether the target was described under the connection's own settings of generation `now`,
+    /// so that it reads keys as they are printed now.
+    pub fn fits_settings(&self, now: u64) -> bool {
+        self.described_under == Some(now)
     }
 
     /// The table's foreign keys in both directions, as read with its target.
@@ -82,8 +100,10 @@ impl BrowseState {
     fn rebuilt(&self, change: impl FnOnce(&mut Browse)) -> Result<Self, BrowseError> {
         let mut browse = self.browse.clone();
         change(&mut browse);
-        Self::new(self.target.clone(), browse)
-            .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
+        Self::new(self.target.clone(), browse).map(|s| {
+            s.with_foreign_keys(self.foreign_keys.clone())
+                .with_described_under(self.described_under)
+        })
     }
 
     /// Some(descending) when sorted by `column`.

@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use super::{Fence, SaveState, TabModel, fence_text};
 use crate::runner::Command;
 use crate::txn::{
-    self, IDLE_ROLLED_BACK, IdleStep, MODE_TXN_OPEN, SAVE_IN_TXN, TXN_TICK, TabTxn, TxnClock,
-    TxnOutcome, TxnReport, lost_text,
+    self, IDLE_ROLLED_BACK, IdleStep, MODE_TXN_OPEN, ROWS_IN_OPEN_TXN, SAVE_IN_TXN, TXN_TICK,
+    TabTxn, TxnClock, TxnOutcome, TxnReport, lost_text,
 };
 
 impl TabModel {
@@ -201,8 +201,8 @@ impl TabModel {
     /// says what was lost, and with `kept` what may have stayed.
     pub(super) fn txn_lost(&mut self, statements: u64, kept: Option<&str>) {
         self.txn.lost(statements, kept);
-        self.block_ended(true);
         self.notice = Some(lost_text(statements, kept));
+        self.block_ended(true);
     }
 
     /// A manual run stopped before statement `stmt` because its transaction had ended; the
@@ -225,6 +225,8 @@ impl TabModel {
     pub(super) fn txn_failed(&mut self, message: String) {
         self.txn.end_failed(message.clone());
         self.notice = Some(message);
+        // Told after the block's end, it must not hide what that did to the rows.
+        self.say_rows_behind();
     }
 
     /// The session went away without the runner saying so: an open transaction is lost, a
@@ -239,13 +241,12 @@ impl TabModel {
         self.txn_ticker = None;
     }
 
-    /// Refuses Save while a transaction is open, saying why; the staged edits stay.
-    pub(super) fn save_refused_in_txn(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.txn.open() {
-            return false;
-        }
-        self.banner = Some(SAVE_IN_TXN.into());
-        cx.notify();
-        true
+    /// Why Save waits for the open transaction; ending it does not help rows it loaded itself.
+    pub(super) fn txn_refusal(&self) -> Option<&'static str> {
+        self.txn.open().then_some(if self.rows_in_block {
+            ROWS_IN_OPEN_TXN
+        } else {
+            SAVE_IN_TXN
+        })
     }
 }

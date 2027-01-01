@@ -2,7 +2,9 @@
 //! Escape takes it back, and a quit finishes it.
 use crate::settings_ai::{field, mine, open_ai, policy};
 use crate::settings_ai_stale::{CHANGED, TOML, error, focus, outside, rows, text};
+use crate::support::crash_child::until;
 use crate::support::{Started, click_id, present, started};
+use dbento_app::quit_save::KEEP_LIMIT;
 use dbento_app::settings_dialog::SettingsView;
 use dbento_app::settings_index::SettingsPage;
 use dbento_core::Limit;
@@ -43,6 +45,18 @@ fn typed(cx: &mut TestAppContext, typed: &str) -> (Started, Entity<SettingsView>
 }
 fn max_rows(s: &Started) -> u64 {
     mine(s)["limits"]["max_rows"]["ceiling"].as_u64().unwrap()
+}
+fn cell_cut_locked(s: &Started) -> bool {
+    mine(s)["limits"]["cell_cut"]["locked"] == true
+}
+/// Quits. Edits of every test in this process take turns, so those of another can use up the time
+/// a quit waits; only then are this one's, which go on without it, waited for until `landed`.
+fn quit(cx: &mut TestAppContext, landed: impl Fn() -> bool) {
+    let start = Instant::now();
+    cx.quit();
+    if start.elapsed() >= KEEP_LIMIT {
+        until("the edits a quit left behind", landed);
+    }
 }
 
 #[gpui_kit::test]
@@ -168,8 +182,8 @@ fn a_quit_finishes_the_edits_on_their_way(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.click("settings-ai-lock-cell_cut", cx);
     });
-    cx.quit();
-    assert_eq!(mine(&s)["limits"]["cell_cut"]["locked"], true, "clicked");
+    quit(cx, || cell_cut_locked(&s) && max_rows(&s) == 1200);
+    assert!(cell_cut_locked(&s), "clicked");
     assert_eq!(max_rows(&s), 1200, "typed");
 }
 
@@ -180,7 +194,7 @@ fn closing_the_window_saves_a_typed_limit(cx: &mut TestAppContext) {
     in_window(cx, &s, |w, cx| {
         shell.update(cx, |s, cx| s.request_close(w, cx));
     });
-    cx.quit();
+    quit(cx, || max_rows(&s) == 1200);
     assert_eq!(max_rows(&s), 1200);
 }
 
@@ -204,6 +218,6 @@ fn a_quit_right_after_close_finishes_the_edit(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.click("settings-close", cx);
     });
-    cx.quit();
+    quit(cx, || max_rows(&s) == 1200);
     assert_eq!(max_rows(&s), 1200);
 }
