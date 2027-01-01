@@ -15,6 +15,7 @@ fn request(o: &Opened, run: bool) -> HandOver {
         config: o.fx.ws.connection("lite").unwrap().into_owned(),
         sql: SQL.into(),
         run,
+        reads_only: false,
     }
 }
 /// The answer, and whether `accepted` was called.

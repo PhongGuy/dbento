@@ -8,6 +8,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 mod a11y_ids;
+mod add_to_query;
 mod add_to_workspace;
 mod ai_check;
 mod ai_hide;
@@ -308,6 +309,7 @@ mod row_color;
 mod row_counts;
 mod row_limit;
 mod row_view;
+mod rows_outlived;
 mod run_keys;
 mod run_split;
 mod run_target;

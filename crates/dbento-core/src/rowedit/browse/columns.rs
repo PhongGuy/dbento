@@ -18,9 +18,11 @@ use crate::rowedit::{EditColumn, EditTarget};
 
 mod dates;
 mod literal;
+mod result;
 #[cfg(test)]
 mod tests;
 use literal::{Number, SqlLiteral, address, bool_word, not_finite, uuid};
+pub(crate) use result::{ResultRefusal, result_condition};
 
 /// The most digits MySQL reads in a decimal; it takes a longer literal for another number.
 const MYSQL_DIGITS: usize = 65;
@@ -375,17 +377,20 @@ pub(super) fn condition(
         .column(filter.column())
         .ok_or_else(|| BrowseError::UnknownFilter { column: name() })?;
     parse_column_filter(filter.text())
-        .and_then(|test| test.map(|t| written(tail, column, t)).transpose())
+        .and_then(|test| {
+            let term = quote_ident(tail.engine(), column.name());
+            test.map(|t| written(tail, column, &term, t)).transpose()
+        })
         .map_err(|reason| BrowseError::ColumnFilter {
             column: name(),
             reason,
         })
 }
 
-fn written(tail: Tail, column: &EditColumn, test: ColumnTest) -> Result<String, Bad> {
+/// The condition `test` asks of `term`, the SQL that names `column` in the statement.
+fn written(tail: Tail, column: &EditColumn, term: &str, test: ColumnTest) -> Result<String, Bad> {
     let engine = tail.engine();
     let kind = Kind::of(engine, column);
-    let name = quote_ident(engine, column.name());
     // Postgres calls a composite of NULL fields NULL and one with some of them not `NOT NULL`. Only
     // the DISTINCT form asks about the value itself, and it needs no operator of the type.
     let (null, not_null) = if engine == Engine::Postgres && kind == Kind::Other {
@@ -394,19 +399,19 @@ fn written(tail: Tail, column: &EditColumn, test: ColumnTest) -> Result<String, 
         ("IS NULL", "IS NOT NULL")
     };
     match test {
-        ColumnTest::IsNull => Ok(format!("{name} {null}")),
-        ColumnTest::NotNull => Ok(format!("{name} {not_null}")),
-        ColumnTest::Cmp(op, value) => compare(tail, &kind, column, op, &value),
+        ColumnTest::IsNull => Ok(format!("{term} {null}")),
+        ColumnTest::NotNull => Ok(format!("{term} {not_null}")),
+        ColumnTest::Cmp(op, value) => compare(tail, &kind, column, term, op, &value),
         ColumnTest::Contains(value) if kind.plain_equals(engine) => {
             // A SQLite number column may hold `abc`, but only `=abc` asks for it.
             if kind == Kind::LiteNumber && Number::read(&value).is_none() {
                 return Err(Bad::NotANumber);
             }
-            compare(tail, &kind, column, CmpOp::Eq, &value)
+            compare(tail, &kind, column, term, CmpOp::Eq, &value)
         }
         ColumnTest::Contains(value) => {
             kind.searchable(&value)?;
-            Ok(search(tail, &kind, &name, &value))
+            Ok(search(tail, &kind, term, &value))
         }
     }
 }
@@ -415,14 +420,14 @@ fn compare(
     tail: Tail,
     kind: &Kind,
     column: &EditColumn,
+    term: &str,
     op: CmpOp,
     value: &str,
 ) -> Result<String, Bad> {
-    let name = quote_ident(tail.engine(), column.name());
     let literal = kind.literal(tail, op, value)?;
     // As a FLOAT, since the bare number is a decimal or a double that no FLOAT equals.
     if tail.engine() == Engine::Mysql && *kind == (Kind::Float { single: true }) {
-        return Ok(format!("{name} {} CAST({literal} AS FLOAT)", op.sql()));
+        return Ok(format!("{term} {} CAST({literal} AS FLOAT)", op.sql()));
     }
     // Without an affinity a column may hold 5, '5' and '+5', and the text may be the one typed.
     if *kind == Kind::LiteLoose
@@ -437,7 +442,7 @@ fn compare(
             .chain(texts)
             .map(|l| l.to_string())
             .collect();
-        return Ok(format!("{name} {word} ({})", held.join(", ")));
+        return Ok(format!("{term} {word} ({})", held.join(", ")));
     }
     // One time has many spellings, `09:30` and `09:30:00.0` among them, and all lie between the
     // shortest and the longest.
@@ -452,24 +457,24 @@ fn compare(
         // A stored time follows a space or a `T`, which order apart, so both sides are read with a
         // space. A bound without a time, which a day has only for `<` and `>=`, orders rightly
         // against either and leaves the column to its index.
-        let term = if bound.contains(' ') {
+        let ordered = if bound.contains(' ') {
             // `replace` would turn a stored number into text, which orders among the dates.
             format!(
-                "CASE typeof({name}) WHEN 'text' THEN replace({name}, 'T', ' ') ELSE {name} END"
+                "CASE typeof({term}) WHEN 'text' THEN replace({term}, 'T', ' ') ELSE {term} END"
             )
         } else {
-            name
+            term.to_owned()
         };
-        return Ok(format!("{term} {} {literal}", op.sql()));
+        return Ok(format!("{ordered} {} {literal}", op.sql()));
     }
     // Postgres has no operator for a domain over an enum, so the column is read as the enum. The
     // cast type is a name the server quoted itself.
-    let term = if matches!(kind, Kind::Enum(_)) {
-        format!("{name}::{}", column.cast_type())
+    let read = if matches!(kind, Kind::Enum(_)) {
+        format!("{term}::{}", column.cast_type())
     } else {
-        name
+        term.to_owned()
     };
-    Ok(format!("{term} {} {literal}", op.sql()))
+    Ok(format!("{read} {} {literal}", op.sql()))
 }
 
 /// The case-insensitive search over the text the grid shows for the column.

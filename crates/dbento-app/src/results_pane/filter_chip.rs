@@ -1,14 +1,23 @@
-//! The buttons beside a browse's filters: the ones that take filters away, and the one that hides
-//! the filter row.
+//! The buttons beside a browse's filters: the ones that take filters away, the one that adds them
+//! to the query, and the one that hides the filter row.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
-    App, ClickEvent, Context, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
+    App, ClickEvent, Context, Div, EventEmitter, Focusable as _, ParentElement as _, Styled as _,
+    Window, div, px,
 };
 
-use super::{ResultView, ResultsPane};
+use super::{ResultView, ResultsPane, keyed_tip};
+use crate::ddl_handover::HandOver;
 use crate::{settings_store, theme, ui};
+
+/// A request from a result's footer to open its query with the column filters in it in a new tab.
+pub struct AddToQuery(pub HandOver);
+
+impl EventEmitter<AddToQuery> for ResultsPane {}
+
+const ADD_TIP: &str = "Add to query: opens a new tab with this query and the column filters as conditions. Nothing runs. The grid's sort is not included.";
 
 /// "2 column filters".
 pub fn filters_text(n: usize) -> String {
@@ -45,23 +54,47 @@ impl ResultsPane {
         })
     }
 
-    /// The same chip for the filters over the loaded rows of result `stmt`; None while its rows
-    /// follow none. A WHERE bar with a chip of its own may show beside it.
+    /// The same chip for the filters over the loaded rows of result `stmt`, after the button that
+    /// adds them to the query where the engine allows it; None while its rows follow none. A
+    /// WHERE bar with a chip of its own may show beside it.
     pub(super) fn loaded_filters_chip(
         &self,
         stmt: usize,
         short: bool,
         cx: &Context<Self>,
-    ) -> Option<Button> {
+    ) -> Option<Div> {
         let m = self.model.read(cx);
         let store = &m.results().get(stmt)?.store;
         store.is_filtered().then(|| {
             let n = store.column_filters().count();
             let chip = filters_chip("loaded-filters-clear", n, short, cx);
-            chip.on_click(
+            let clear = chip.on_click(
                 cx.listener(move |this, e, window, cx| this.clear_loaded(stmt, e, window, cx)),
-            )
+            );
+            let add = m.offers_add_to_query(stmt).then(|| {
+                let id = "loaded-filters-add";
+                let color = theme::affordance(cx);
+                let button = ui::tool_button(id, ui::Icons::FileCode, "Add to query", color)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.add_loaded_to_query(stmt, window, cx);
+                    }));
+                // The kit button's own tooltip does not wrap a text this long.
+                keyed_tip(id, ADD_TIP, None, ui::accessibility_id(button, id))
+            });
+            let row = div().flex().flex_none().items_center().gap_1();
+            row.children(add).child(clear)
         })
+    }
+
+    /// Asks for a new tab with result `stmt`'s query and its filters, or warns why not.
+    fn add_loaded_to_query(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.model.read(cx).add_to_query(stmt) {
+            Ok(req) => cx.emit(AddToQuery(req)),
+            Err(why) => {
+                let (text, kind) = (why.to_string(), ui::NoticeKind::Warning);
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        }
     }
 
     /// Shows every loaded row of result `stmt` again and empties the open field.
