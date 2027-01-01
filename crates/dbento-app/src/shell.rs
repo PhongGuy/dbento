@@ -16,16 +16,16 @@ use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ColumnFilter,
     ConnectionSpec, Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind,
-    FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, MASK_VERSION,
-    ObjectKey, ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow, QueryFileError,
-    QueryLanguage, RelationKind, RelationRef, SavedQuery, Secret, SecretError, SecretKey,
-    ServerUrl, SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem,
-    WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
-    bind_ca, bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
-    move_secret, plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca,
-    read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var, seen_text, sniff,
-    suggested_file_name, team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key,
-    write_text_atomic,
+    FileOpenError, FolderPath, FolderSyncError, GrantState, HiddenColumn, HostKey, LogoutError,
+    MASK_VERSION, ObjectKey, ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow,
+    QueryFileError, QueryLanguage, RelationKind, RelationRef, SavedQuery, Secret, SecretError,
+    SecretKey, ServerUrl, SessionOptions, Sort, SyncError, Verdict, WatchEvent, Workspace,
+    WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow,
+    apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key, file_session_dir,
+    file_workspace, move_secret, plan_edit, probe_writable, proxy_follow, proxy_secret_for,
+    read_ca, read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var, seen_text,
+    sniff, suggested_file_name, team_carry_private, team_logout, tls_key_is_encrypted,
+    trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -1328,6 +1328,10 @@ impl Shell {
         }
         self.save_layout(window, cx);
         self.flush_saved();
+        // Now, so the wait for the sessions covers it and a failure can still be shown.
+        if let Some(settings) = settings_store::store(cx) {
+            settings.update(cx, |s, cx| s.flush(cx));
+        }
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
@@ -10140,6 +10144,11 @@ fn hold_private(plan: &EditPlan, cx: &gpui_kit::App) -> Result<PrivateHold, Stri
     };
     let hold = team_carry_private(hooks.paths(), plan, hooks.git_options());
     hold.map_err(|e| {
+        // These say themselves what to do.
+        if let FolderSyncError::Sync(SyncError::TakesPlace { .. } | SyncError::SlowCheck { .. }) = e
+        {
+            return format!("Nothing was renamed. {e}");
+        }
         format!(
             "Nothing was renamed, as Dbento could not note which saved queries stay on this \
              machine. Settle this, then rename again: {e}"

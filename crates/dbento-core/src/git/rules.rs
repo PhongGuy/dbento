@@ -8,6 +8,7 @@ use std::io;
 use std::path::Path;
 
 use super::commit::{WORKSPACE_PATHS, local};
+use super::scratch::private_folder;
 use super::shape::{Left, folders_of, is_empty_id, is_plain_file, left, on_disk, paths};
 use super::{GitOptions, SyncError};
 
@@ -147,7 +148,7 @@ impl OldRules {
             })
         })?;
         // By an index that holds nothing, every file is a new one.
-        let aside = &opts.aside(scratch.path().join("index"));
+        let aside = &opts.aside(&scratch);
         let mut at = OsString::from("--work-tree=");
         at.push(&tree);
         let list = ["ls-files", "-z", "--others", "--exclude-standard"];
@@ -156,14 +157,6 @@ impl OldRules {
         let out = local(&list, dir, aside)?;
         Ok(paths(&out).map(<[u8]>::to_vec).collect())
     }
-}
-
-/// A new folder for rules or files of the workspace, which nobody but the user may read.
-pub(super) fn private_folder() -> io::Result<tempfile::TempDir> {
-    let mut folder = tempfile::Builder::new();
-    #[cfg(unix)]
-    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    folder.tempdir()
 }
 
 /// Makes an empty file in the folder `tree` for each of `files`, and on the way to them each

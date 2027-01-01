@@ -15,6 +15,7 @@ mod rebase;
 mod refusal;
 mod rules;
 pub(crate) mod run;
+mod scratch;
 mod shape;
 mod way;
 
@@ -44,6 +45,7 @@ pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
+use scratch::{AsideIndex, PrivateFolder};
 pub(crate) use shape::{folders_of, on_disk};
 pub(crate) use way::few;
 
@@ -57,7 +59,7 @@ pub struct GitOptions {
     lock_wait: Duration,
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
-    index: Option<PathBuf>,
+    index: Option<AsideIndex>,
     /// When every call has to be over, whatever its own limit.
     deadline: Option<Instant>,
     /// The files a sync may delete or empty for the whole team.
@@ -169,10 +171,10 @@ impl GitOptions {
         self
     }
 
-    /// The same options for calls that work on the index file `index` and leave the real one be.
-    fn aside(&self, index: PathBuf) -> GitOptions {
+    /// The same options for calls that work on the index in `folder` and leave the real one be.
+    fn aside(&self, folder: &PrivateFolder) -> GitOptions {
         GitOptions {
-            index: Some(index),
+            index: Some(folder.index()),
             ..self.clone()
         }
     }
@@ -357,6 +359,33 @@ pub enum SyncError {
         path: PathBuf,
         /// What is wrong with it.
         why: NoteTrouble,
+    },
+    /// A rename would put a file of this machine where the team still has another, and a sync would send
+    /// the one for the other. Nothing was renamed or noted.
+    #[error("{}", takes_place(paths, from, *by_sync))]
+    TakesPlace {
+        /// The team's files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+        /// The folder to rename in the same form, with a `/` at its end.
+        from: String,
+        /// Whether a sync can settle it, which one of a member who only reads cannot.
+        by_sync: bool,
+    },
+    /// The time for a rename was up before it was known whether the files go back to the team's own
+    /// places. Nothing was renamed or noted, and another try takes as long.
+    #[error(
+        "The check whether {} still has what the team has in {} took too long. {}",
+        crate::display_key(from),
+        crate::display_key(to),
+        way_out(*by_sync)
+    )]
+    SlowCheck {
+        /// The folder to rename relative to the workspace, `/`-separated, with a `/` at its end.
+        from: String,
+        /// Its new name in the same form.
+        to: String,
+        /// Whether a sync can settle it, which one of a member who only reads cannot.
+        by_sync: bool,
     },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
@@ -704,6 +733,26 @@ pub(crate) fn in_use(path: &str, log: &str) -> String {
     format!(
         "The team changed {path}, and yours is in use ({log}). Close it, move both files out of \
          the folder, then sync again."
+    )
+}
+
+/// What ends the refusal of a rename.
+fn way_out(by_sync: bool) -> &'static str {
+    if by_sync {
+        "Sync and answer what it asks, then rename again, or choose another name."
+    } else {
+        "You can only read the team's files, so a sync may not settle this. Choose another name."
+    }
+}
+
+fn takes_place(paths: &[String], from: &str, by_sync: bool) -> String {
+    // A folder may stand in the way as well as a file.
+    let their = if paths.len() == 1 { "its" } else { "their" };
+    let way = way_out(by_sync);
+    format!(
+        "The team still has {}, and something from {} would take {their} place. {way}",
+        few(paths),
+        crate::display_key(from)
     )
 }
 

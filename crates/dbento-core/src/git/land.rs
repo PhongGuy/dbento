@@ -7,11 +7,9 @@ use std::fs;
 use std::io::{self, BufRead as _, BufReader};
 use std::path::Path;
 
-use tempfile::TempDir;
-
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
-use super::rules::private_folder;
+use super::scratch::{PrivateFolder, private_folder};
 use super::shape::{Spot, folders_of, is_empty_id, on_disk, paths, pathspec_file, spot, under};
 use super::way::{Spots, flags, refusal};
 use super::{GitError, GitOptions, SyncError, run};
@@ -23,6 +21,8 @@ use crate::team::Binding;
 const JOURNAL: &str = "refs/worktree/dbento-landing";
 /// The folder in the git dir for what an undo replaced.
 const KEPT: &str = "dbento-kept";
+/// How the name of each folder in it starts.
+const KEPT_ONE: &str = "pull-";
 
 /// What a commit holds at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,7 +329,7 @@ fn put_back(
     }
     let way = WayBack {
         judged: &judged,
-        kept: kept.as_ref().map(TempDir::path),
+        kept: kept.as_ref().map(PrivateFolder::path),
         sparse: &sparse,
     };
     let (Restored { edited, stayed }, stopped) = match restore(dir, from, &changes, &way, opts) {
@@ -362,7 +362,7 @@ struct Judged<'a> {
     /// The files that are whole as the landing's start has them.
     back: HashSet<&'a [u8]>,
     /// The files as the landing's target has them, each at its own path in this folder.
-    theirs: TempDir,
+    theirs: PrivateFolder,
     /// Those of `git_wrote` that are only the start of either side's: git was stopped in the
     /// middle, or the user shortened the file.
     unsure: Vec<&'a [u8]>,
@@ -392,7 +392,8 @@ fn judge<'a>(
     let (mut git_wrote, mut back, mut unsure) = (HashSet::new(), HashSet::new(), Vec::new());
     for c in files {
         let path = c.path.as_slice();
-        let like = |side: &TempDir| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
+        let like =
+            |side: &PrivateFolder| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
         let as_theirs = like(&theirs)?;
         if as_theirs != Likeness::Whole {
             let as_mine = like(&mine)?;
@@ -422,14 +423,14 @@ fn written(
     commit: &str,
     paths: Vec<&[u8]>,
     opts: &GitOptions,
-) -> Result<TempDir, SyncError> {
+) -> Result<PrivateFolder, SyncError> {
     let files = private_folder()?;
     // An empty list would mean every path.
     if paths.is_empty() {
         return Ok(files);
     }
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     local(&["read-tree", commit], dir, aside)?;
     let mut there = OsString::from("--work-tree=");
     there.push(files.path());
@@ -476,21 +477,71 @@ fn likeness(path: &Path, whole: &Path) -> io::Result<Likeness> {
 }
 
 /// Copies the files `paths` into a new folder in the git dir, each at its own path there. The
-/// folder goes again unless the caller keeps it.
-fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<TempDir, SyncError> {
+/// folder goes again unless the caller keeps it. Both are the owner's alone: a file may hold what
+/// others were never to read.
+fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<PrivateFolder, SyncError> {
     let all = git_dir(dir, opts)?.join(KEPT);
     fs::create_dir_all(&all)?;
-    let kept = tempfile::Builder::new().prefix("pull-").tempdir_in(all)?;
+    let kept = PrivateFolder::within(&all, KEPT_ONE)?;
     for path in paths {
         let to = on_disk(kept.path(), path);
         if let Some(folder) = to.parent() {
             fs::create_dir_all(folder)?;
         }
-        let mut copy = fs::File::create(to)?;
+        let mut copy = fs::File::options();
+        copy.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut copy, 0o600);
+        let mut copy = copy.open(to)?;
         io::copy(&mut Look::regular(&on_disk(dir, path))?, &mut copy)?;
         copy.sync_all()?;
     }
     Ok(kept)
+}
+
+/// Closes the folders in `git_dir` that an older Dbento's [`keep_aside`] left open to others. They
+/// stay, as one may hold the only copy of a text. What cannot be closed stops nobody.
+pub(super) fn close_kept(git_dir: &Path) {
+    #[cfg(unix)]
+    let _ = close_open_ones(&git_dir.join(KEPT));
+    #[cfg(not(unix))]
+    let _ = git_dir;
+}
+
+/// Each folder in `all` is looked at and closed through one handle, and no link is followed, not
+/// even one that takes a folder's place meanwhile.
+#[cfg(unix)]
+fn close_open_ones(all: &Path) -> io::Result<()> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let mut folder = fs::File::options();
+    folder.read(true);
+    folder.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let all = folder.open(all)?;
+    let me = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for entry in Dir::read_from(&all)? {
+        let entry = entry?;
+        if !is_kept(entry.file_name().to_bytes()) {
+            continue;
+        }
+        let Ok(one) = openat(&all, entry.file_name(), flags, Mode::empty()) else {
+            continue;
+        };
+        let one = fs::File::from(one);
+        let meta = one.metadata()?;
+        if meta.uid() == me && meta.mode() & 0o077 != 0 {
+            let _ = one.set_permissions(fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Whether [`keep_aside`] gives its folders names like `name`: six letters or digits at the end.
+#[cfg(unix)]
+fn is_kept(name: &[u8]) -> bool {
+    name.strip_prefix(KEPT_ONE.as_bytes())
+        .is_some_and(|end| end.len() == 6 && end.iter().all(u8::is_ascii_alphanumeric))
 }
 
 /// What [`restore`] goes by besides the changes.
@@ -596,4 +647,19 @@ fn drop_empty_folders(dir: &Path, path: &[u8], changes: &[Change]) -> Result<(),
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_folder_is_known_by_the_name_it_is_given() {
+        let all = tempfile::tempdir().unwrap();
+        for _ in 0..50 {
+            let one = PrivateFolder::within(all.path(), KEPT_ONE).unwrap();
+            let name = one.path().file_name().unwrap();
+            assert!(is_kept(name.as_encoded_bytes()), "{name:?}");
+        }
+    }
 }

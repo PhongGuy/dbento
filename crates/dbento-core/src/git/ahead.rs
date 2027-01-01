@@ -68,9 +68,9 @@ pub(super) fn without_older<'a>(
     opts: &GitOptions,
 ) -> Result<Vec<&'a [u8]>, SyncError> {
     for h in held {
-        if let Some(id) = &h.commit
+        if h.is_repository()
             && named.contains(&h.path.as_slice())
-            && !goes(dir, &h.path, id, opts)?
+            && !goes(dir, &h.path, &h.id, opts)?
         {
             named.retain(|path| *path != h.path);
         }

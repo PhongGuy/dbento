@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use super::base::{Renamed, hold_renamed};
 use super::commit::{
     WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
@@ -21,8 +22,10 @@ use super::left_out::{
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
+use super::scratch::private_folder;
 use super::shape::{
-    Spot, folders_of, held, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
+    Held, Spot, folders_of, held, is_plain_file, missing_or_readable, on_disk, paths,
+    pathspec_file, refuse_swapped, spot, under,
 };
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
@@ -1084,8 +1087,8 @@ fn take_out(
     };
     let below = below_saves(binding, head, opts)?;
     let parent = below.as_deref().unwrap_or(head);
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     local(&["read-tree", head], dir, aside)?;
     remove(aside)?;
     let tree = local(&["write-tree"], dir, aside)?;
@@ -1230,15 +1233,196 @@ impl PrivateHold {
 /// calls may take together, as it runs on the UI thread.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
+/// Those of `team` in whose place something from the folder `old` would stand, as `look` finds it: the
+/// disk alone knows which names it takes for one. What cannot be looked at may be there.
+fn standing<'a>(
+    team: impl IntoIterator<Item = &'a Vec<u8>>,
+    old: &[u8],
+    opts: &GitOptions,
+    look: impl Fn(&[u8]) -> io::Result<Spot>,
+) -> Result<Vec<&'a Vec<u8>>, SyncError> {
+    let mut there = Vec::new();
+    for path in team {
+        in_time(opts)?;
+        let rest = &path[connection_folder(path).len()..];
+        if !matches!(look(&[old, rest].concat()), Ok(Spot::Missing)) {
+            there.push(path);
+        }
+    }
+    Ok(there)
+}
+
+/// Those of `team` that the folder `old` of `dir` may have a file for that git passes over, as it
+/// cannot list what is there.
+fn unlisted<'a>(
+    dir: &Path,
+    team: impl IntoIterator<Item = &'a Vec<u8>>,
+    old: &[u8],
+    opts: &GitOptions,
+) -> Result<Vec<&'a Vec<u8>>, SyncError> {
+    let (mut may_be, mut is_known) = (Vec::new(), BTreeMap::new());
+    for path in team {
+        in_time(opts)?;
+        let root = connection_folder(path).len();
+        let mut all = true;
+        for (_, folder) in folders_of(path).skip(1) {
+            let rest = &folder[root..];
+            all &= *is_known
+                .entry(rest)
+                .or_insert_with(|| missing_or_readable(&on_disk(dir, &[old, rest].concat())));
+        }
+        if !all {
+            may_be.push(path);
+        }
+    }
+    Ok(may_be)
+}
+
+/// Fails once the time for all of it is up, as a git call does: looks at a slow disk take time too.
+fn in_time(opts: &GitOptions) -> Result<(), SyncError> {
+    match opts.deadline {
+        Some(end) if Instant::now() >= end => Err(GitError::Timeout(opts.timeout).into()),
+        _ => Ok(()),
+    }
+}
+
+/// The new names of those of `moved` that are still what the last commit, which has `saved`, holds at
+/// the old one: a file of the very text, or a folder for a repository, as a save takes no unrelated
+/// one. The note alone proves nothing, as any file may be at such a new name by now.
+fn unchanged(
+    dir: &Path,
+    moved: &BTreeMap<Vec<u8>, Moved>,
+    saved: &[Held],
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    let saved: BTreeMap<&Vec<u8>, &Held> = saved.iter().map(|held| (&held.path, held)).collect();
+    let (mut same, mut texts) = (BTreeSet::new(), Vec::new());
+    for (at, moved) in moved {
+        in_time(opts)?;
+        match saved.get(&moved.from) {
+            Some(held) if held.is_repository() => {
+                if matches!(spot(dir, at), Ok(Spot::Folder)) {
+                    same.insert(at.clone());
+                }
+            }
+            Some(held) if held.is_file() && is_plain_file(dir, at) => texts.push(Renamed {
+                at,
+                to: &held.path,
+                id: &held.id,
+            }),
+            _ => {}
+        }
+    }
+    let hold = hold_renamed(dir, &texts, opts)?;
+    let hold = texts.iter().zip(hold).filter(|(_, holds)| *holds);
+    same.extend(hold.map(|(text, _)| text.at.to_vec()));
+    Ok(same)
+}
+
+/// Refuses to rename the folder `old` to `new` where one of its files, private ones included, would
+/// stand where commit `head` or the index has another: a save would send the one for the other, and no
+/// note could tell them apart. Case counts nowhere, as the disk of a teammate may ignore it. A file
+/// of the team's that goes back to where it was takes no other's place while it is [`unchanged`].
+fn refuse_to_take_a_place(
+    dir: &Path,
+    note: &Note,
+    head: Option<&str>,
+    (old, new): (&str, &str),
+    role: Role,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    let index = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
+    let saved = match head {
+        Some(head) => held(dir, head, &["queries/"], opts)?,
+        None => Vec::new(),
+    };
+    let all = paths(&index).chain(saved.iter().map(|h| h.path.as_slice()));
+    let is_in = |path: &[u8], folder: &[u8]| folded(connection_folder(path)) == folder;
+    let (from, to) = (folded(old.as_bytes()), folded(new.as_bytes()));
+    let mut team: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for path in all {
+        // Where the two names differ in case alone, those of the folder itself move away.
+        if is_in(path, &to) && connection_folder(path) != old.as_bytes() {
+            team.insert(folded(path), path.to_vec());
+        }
+    }
+    if team.is_empty() {
+        return Ok(());
+    }
+
+    // What moves, by its path below the folder. The index may have that in another case than the disk.
+    let tracked = paths(&index).filter(|path| is_in(path, &from));
+    let mut moving: BTreeSet<&[u8]> = BTreeSet::new();
+    for path in tracked {
+        in_time(opts)?;
+        let rest = &path[connection_folder(path).len()..];
+        if spot(dir, &[old.as_bytes(), rest].concat())? != Spot::Missing {
+            moving.insert(rest);
+        }
+    }
+    let others = local(&["ls-files", "-z", "-o", "--", old], dir, opts)?;
+    let others = paths(&others).map(|path| path.strip_suffix(b"/").unwrap_or(path));
+    moving.extend(others.filter_map(|path| path.strip_prefix(old.as_bytes())));
+
+    let unlisted = unlisted(dir, team.values(), old.as_bytes(), opts)?;
+    let mut taken: BTreeSet<&Vec<u8>> = unlisted.into_iter().collect();
+    let mut back = note.moved.clone();
+    back.retain(|at, moved| {
+        let rest = at.strip_prefix(old.as_bytes());
+        moved.is_gone && rest.is_some_and(|rest| moved.from == [new.as_bytes(), rest].concat())
+    });
+    let home = unchanged(dir, &back, &saved, opts);
+    if let Err(SyncError::Git(GitError::Timeout(_))) = home {
+        return Err(SyncError::SlowCheck {
+            from: shown(old.as_bytes()),
+            to: shown(new.as_bytes()),
+            by_sync: role == Role::Write,
+        });
+    }
+    let home = home?;
+    let goes_home = |rest: &[u8]| home.contains(&[old.as_bytes(), rest].concat());
+    let standing = standing(team.values(), old.as_bytes(), opts, |path| spot(dir, path));
+    let standing = standing?.into_iter();
+    taken.extend(standing.filter(|path| !goes_home(&path[connection_folder(path).len()..])));
+    for rest in moving {
+        if goes_home(rest) {
+            continue;
+        }
+        let to = [new.as_bytes(), rest].concat();
+        // A file takes the place of a folder with all in it too, and the other way round.
+        let key = folded(&to);
+        let above = folders_of(&key).map(|(_, folder)| folder);
+        taken.extend(above.chain([&key[..]]).filter_map(|key| team.get(key)));
+        let inside = [&key[..], b"/"].concat();
+        let below = team.range(inside.clone()..);
+        taken.extend(
+            below
+                .take_while(|(key, _)| key.starts_with(&inside))
+                .map(|(_, path)| path),
+        );
+    }
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let taken = taken.into_iter().map(|path| String::from_utf8_lossy(path));
+    Err(SyncError::TakesPlace {
+        paths: taken.map(std::borrow::Cow::into_owned).collect(),
+        from: shown(old.as_bytes()),
+        by_sync: role == Role::Write,
+    })
+}
+
 /// Notes that what is private in `queries/<old>/` is so in `queries/<new>/` too, with the user's
 /// answers, and that the team's files there are the team's under the new name. The old entries stay, as
-/// nothing has moved yet.
+/// nothing has moved yet. Refuses, with nothing noted, where a file would take the place of one the team
+/// has.
 pub(crate) fn carry(
-    dir: &Path,
+    binding: &Binding,
     old: &str,
     new: &str,
     opts: &GitOptions,
 ) -> Result<PrivateHold, SyncError> {
+    let dir = binding.dir.as_path();
     let opts = &GitOptions {
         lock_wait: opts.lock_wait.min(RENAME_WAIT),
         timeout: opts.timeout.min(RENAME_WAIT),
@@ -1247,6 +1431,10 @@ pub(crate) fn carry(
     };
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
+    let head = rev(dir, "HEAD", opts)?;
+    // A reader sends nothing, but may be allowed to write later.
+    let (names, role) = ((&*old, &*new), binding.role);
+    refuse_to_take_a_place(dir, &book.note, head.as_deref(), names, role, opts)?;
     let from = folded(old.as_bytes());
     let before = book.note.clone();
     book.look_past(dir, old.as_bytes(), opts)?;
@@ -1264,7 +1452,6 @@ pub(crate) fn carry(
     }
     // The old rules say nothing of the new name, so what they alone hid is judged now.
     let free = sendable(dir, opts)?;
-    let head = rev(dir, "HEAD", opts)?;
     if let Some(head) = &head {
         // Nor can anyone tell later that a rule in the folder kept a copy here that is gone by now.
         let stuck = book.note.arrived(dir, head, &free, Those::All, opts)?.stuck;
@@ -1557,12 +1744,39 @@ impl Notebook {
         })?;
         let on_disk = load(&path)?;
         let note = on_disk.clone().on(dir)?;
-        Ok(Notebook {
+        let mut book = Notebook {
             path,
             on_disk,
             note,
             _lock: lock,
-        })
+        };
+        book.end_unseen(dir, opts)?;
+        Ok(book)
+    }
+
+    /// Ends each move that the rename itself did not see come, where a rule hides what is at the new
+    /// name by now and it has another text than the team's file: that one is the user's own.
+    fn end_unseen(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+        let seen =
+            |to: &Vec<u8>, m: &Moved| (self.on_disk.kept.get(&m.from)).is_some_and(|k| k.to == *to);
+        let mut new = self.note.moved.clone();
+        new.retain(|to, moved| moved.is_gone && !seen(to, moved) && is_plain_file(dir, to));
+        let hidden = hidden(dir, new.keys().map(Vec::as_slice), opts)?;
+        new.retain(|to, _| hidden.contains_key(to));
+        if new.is_empty() {
+            return Ok(());
+        }
+        if let Some(head) = rev(dir, "HEAD", opts)? {
+            let saved = held(dir, &head, &["queries/"], opts)?;
+            let same = unchanged(dir, &new, &saved, opts)?;
+            new.retain(|to, _| !same.contains(to));
+            for (to, moved) in new {
+                self.note.moved.remove(&to);
+                self.note.add(&to);
+                self.note.kept.insert(moved.from, Kept { to, sure: true });
+            }
+        }
+        Ok(())
     }
 
     /// [`Note::arrived`], and notes which of the copies a rule keeps here.
@@ -1997,6 +2211,59 @@ mod tests {
         fs::create_dir(at("old")).unwrap();
         let gone = look(&come);
         assert!(gone.moved.is_empty() && gone.has_left(old));
+    }
+
+    /// As macOS and Windows look a name up, which git's list of the folder says nothing of.
+    #[test]
+    fn a_disk_that_takes_two_names_for_one_finds_what_stands_in_a_place() {
+        let as_one = |path: &[u8]| {
+            let path = String::from_utf8(path.to_vec()).unwrap();
+            path.to_lowercase().replace("e\u{301}", "\u{e9}")
+        };
+        let team = [
+            "queries/a/q.sql",
+            "queries/a/e\u{301}.sql",
+            "queries/A/sub/R.sql",
+            "queries/a/other.sql",
+        ]
+        .map(|path| path.as_bytes().to_vec());
+        let there = [
+            "queries/B/Q.sql",
+            "queries/B/\u{e9}.sql",
+            "queries/B/Sub/r.sql",
+        ]
+        .map(|path| as_one(path.as_bytes()));
+        let look = |path: &[u8]| {
+            let is_there = there.contains(&as_one(path));
+            Ok(if is_there { Spot::File } else { Spot::Missing })
+        };
+        let opts = GitOptions::new();
+        let found = standing(&team, b"queries/b", &opts, look).unwrap();
+        assert_eq!(found, team[..3].iter().collect::<Vec<_>>());
+        let denied = |_: &[u8]| Err(io::ErrorKind::PermissionDenied.into());
+        let found = standing(&team, b"queries/b", &opts, denied).unwrap();
+        assert_eq!(found.len(), team.len());
+    }
+
+    #[test]
+    fn a_look_for_what_stands_in_a_place_fails_once_the_time_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = [b"queries/a/q.sql".to_vec()];
+        for late in [false, true] {
+            let opts = GitOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(if late { 0 } else { 3600 })),
+                ..GitOptions::new()
+            };
+            let missing = |_: &[u8]| Ok(Spot::Missing);
+            for got in [
+                standing(&team, b"queries/b", &opts, missing),
+                unlisted(dir.path(), &team, b"queries/b", &opts),
+            ] {
+                let is_late = matches!(got, Err(SyncError::Git(GitError::Timeout(_))));
+                assert_eq!(is_late, late, "{got:?}");
+                assert!(late || got.unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

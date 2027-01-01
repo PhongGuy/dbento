@@ -18,8 +18,8 @@ use crate::quit_save::{Job, report};
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::Aftermath;
 
-// How long a quit waits for the history's locks: the state is written after it, and a quit has a
-// second for all of it.
+// How long a quit waits for the history's locks: the state and the settings are written after it,
+// and the end of a session leaves little time for all of it.
 const QUIT_WAIT: Duration = Duration::from_millis(250);
 
 /// The history file as the app uses it, opened lazily on the first write or read.

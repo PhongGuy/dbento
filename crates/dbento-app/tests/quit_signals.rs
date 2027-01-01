@@ -295,3 +295,58 @@ fn a_real_close_installs_an_armed_release_and_restarts() {
     let expected = (Some(0), new, Some("restart".to_owned()));
     assert_eq!(armed_until(&[]), expected);
 }
+
+/// Changes a setting, puts a FIFO where `settings.json` was and closes the window.
+#[test]
+fn child_that_closes_over_a_slow_settings_file() {
+    let Some(dir) = child_dir("child_that_closes_over_a_slow_settings_file") else {
+        return;
+    };
+    let settings = AppPaths::in_dir(&dir.join("state")).settings;
+    app_until_a_signal(&dir.clone(), async move |win, shell, cx| {
+        cx.update(|cx| {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+        cx.update_window(win, |_, w, cx| {
+            let store = dbento_app::settings_store::store(cx).unwrap();
+            store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 15));
+            let _ = std::fs::remove_file(&settings);
+            let made = Command::new("mkfifo").arg(&settings).status();
+            assert!(made.unwrap().success());
+            std::fs::write(dir.join("ready"), "").unwrap();
+            shell.update(cx, |s, cx| s.close_unasked(w, cx));
+        })
+        .unwrap();
+    });
+}
+
+// Longer than the end of a session would wait, so the limit must be a closed window's.
+#[test]
+fn a_closed_window_leaves_a_slow_disk_time_to_save() {
+    let slow = Duration::from_millis(2500);
+    assert!(quit_save::SESSION_LIMIT < slow && slow < quit_save::CLOSED_LIMIT);
+    let dir = prepared();
+    let name = "child_that_closes_over_a_slow_settings_file";
+    let mut child = spawn_child_of("quit_signals", name, dir.path());
+    wait_ready(dir.path());
+    let settings = AppPaths::in_dir(&dir.path().join("state")).settings;
+    // Opening a FIFO waits for its reader, which then waits until the disk "answers".
+    let fifo = settings.clone();
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut disk = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+        std::thread::sleep(slow);
+        let _ = disk.write_all(b"{}");
+    });
+    let (status, out) = finish(&mut child, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "{out}");
+    let kind = std::fs::metadata(&settings).unwrap().file_type();
+    assert!(kind.is_file(), "the setting was lost: {out}");
+    let saved = std::fs::read_to_string(&settings).unwrap();
+    assert!(saved.contains("15"), "{saved}");
+}
