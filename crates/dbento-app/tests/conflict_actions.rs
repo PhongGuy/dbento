@@ -7,13 +7,18 @@ use crate::support::{
 use dbento_app::results_pane::ResultsPane;
 use dbento_app::runner::{Event, RunnerTuning};
 use dbento_app::staged::{Fresh, GridRow, fresh_text, was_fresh_text};
-use dbento_app::tab_model::{COLUMNS_BLOCKED, ROWS_FROM_BLOCK, ROWS_FROM_OLD_SETTINGS, TabModel};
+use dbento_app::tab_model::{
+    COLUMNS_BLOCKED, ROWS_FROM_BLOCK, ROWS_FROM_OLD_SETTINGS, SaveState, TabModel,
+};
 use dbento_app::txn::{ROWS_IN_OPEN_TXN, SAVE_IN_TXN};
 use dbento_core::{
     CellRef, Change, EditValue, RelationKind, RowKey, SortValue, TxnState, Workspace,
 };
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, Focusable as _, TestAppContext};
+use gpui_kit::{
+    AppContext as _, ElementId, Entity, Focusable as _, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext,
+};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -523,6 +528,14 @@ fn transaction(cx: &mut TestAppContext, m: &Entity<TabModel>, state: TxnState) {
 }
 /// Reconnects to a copy of the table in another file, where id 1 is a row of its own.
 pub(crate) fn reconnect_elsewhere(cx: &mut TestAppContext, fx: &Fx, m: &Entity<TabModel>) {
+    let ws = elsewhere(fx);
+    drop(m.update(cx, |m, cx| m.reconnect(ws, cx)));
+    wait_real(cx, "the new session", |cx| {
+        m.read_with(cx, |m, _| m.read_only().is_some())
+    });
+}
+/// The workspace with its connection moved to that other file.
+fn elsewhere(fx: &Fx) -> Arc<Workspace> {
     rusqlite::Connection::open(fx.dir.path().join("data/b.db"))
         .unwrap()
         .execute_batch(T)
@@ -531,11 +544,7 @@ pub(crate) fn reconnect_elsewhere(cx: &mut TestAppContext, fx: &Fx, m: &Entity<T
     let text = std::fs::read_to_string(&toml).unwrap();
     assert!(text.contains("data/app.db"), "{text}");
     std::fs::write(&toml, text.replace("data/app.db", "data/b.db")).unwrap();
-    let ws = Arc::new(Workspace::open(fx.dir.path()).unwrap());
-    drop(m.update(cx, |m, cx| m.reconnect(ws, cx)));
-    wait_real(cx, "the new session", |cx| {
-        m.read_with(cx, |m, _| m.read_only().is_some())
-    });
+    Arc::new(Workspace::open(fx.dir.path()).unwrap())
 }
 /// The rest cannot be saved because of `why`, so neither the edits nor the conflict go.
 fn drops_nothing(cx: &mut TestAppContext, m: &Entity<TabModel>, why: &str) {
@@ -592,26 +601,33 @@ fn rows_of_other_settings_drop_and_reload_no_conflict(cx: &mut TestAppContext) {
     reloads_nothing(cx, &m, ROWS_FROM_OLD_SETTINGS);
 }
 
-/// A page read inside a transaction makes the whole result one of that transaction.
-#[gpui_kit::test]
-fn rows_of_a_block_drop_and_reload_no_conflict(cx: &mut TestAppContext) {
-    let fx = fixture(T, "");
+/// `rejected` over the first `rows` rows of a table that holds more, its stream closed.
+fn rejected_page(cx: &mut TestAppContext, fx: &Fx, rows: u64) -> Entity<TabModel> {
     let tuning = RunnerTuning {
         park_at_cap: Duration::from_millis(300),
         ..RunnerTuning::default()
     };
-    let m = browsing(cx, &fx, "t", tuning, "");
-    m.update(cx, |m, _| m.set_max_rows(Some(2)));
+    let m = browsing(cx, fx, "t", tuning, "");
+    m.update(cx, |m, _| m.set_max_rows(Some(rows)));
     wait_real(cx, "the first page", |cx| {
         m.read_with(cx, |m, _| m.editable() && m.continuation().is_some())
     });
-    reject(cx, &fx, &m);
+    reject(cx, fx, &m);
+    m
+}
+
+/// A page read inside a transaction makes the whole result one of that transaction.
+#[gpui_kit::test]
+fn rows_of_a_block_drop_and_reload_no_conflict(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = rejected_page(cx, &fx, 2);
     transaction(cx, &m, TxnState::Open);
     assert!(m.update(cx, |m, cx| m.continue_browse(cx)), "one page more");
     wait_real(cx, "the last page", |cx| {
         m.read_with(cx, |m, _| !m.running() && m.results()[0].store.rows() == 3)
     });
     drops_nothing(cx, &m, ROWS_IN_OPEN_TXN);
+    reloads_nothing(cx, &m, ROWS_IN_OPEN_TXN);
     transaction(cx, &m, TxnState::Idle);
     drops_nothing(cx, &m, ROWS_FROM_BLOCK);
     reloads_nothing(cx, &m, ROWS_FROM_BLOCK);
@@ -647,4 +663,142 @@ fn the_banner_says_why_the_rest_cannot_be_saved(cx: &mut TestAppContext) {
     click(cx, &o, "edit-banner-reload");
     assert!(!m.read_with(cx, |m, _| m.reloading()));
     assert_eq!(now(cx), before, "both are off");
+}
+
+#[gpui_kit::test]
+fn a_loading_page_drops_no_conflict(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = rejected_page(cx, &fx, 2);
+    m.update(cx, |m, cx| {
+        assert!(m.continue_browse(cx), "one page more");
+        assert!(!m.can_drop_conflicts(), "the page loads");
+        assert!(!m.drop_conflicts(cx), "the page loads");
+        assert_eq!((m.edits().len(), m.conflicts().len()), (2, 1));
+    });
+}
+
+/// "Save the rest" first waits for a stream that still reads. What comes up by then refuses the
+/// save, or calls it off, and the conflict is as it was.
+#[gpui_kit::test]
+fn a_rest_that_was_not_saved_keeps_the_conflict(cx: &mut TestAppContext) {
+    const MANY: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
+        WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+        INSERT INTO t SELECT x, 'v' FROM r;";
+    for refused in [true, false] {
+        let fx = fixture(MANY, "");
+        let m = rejected_page(cx, &fx, 1_000);
+        assert!(m.update(cx, |m, cx| m.continue_browse(cx)), "a page more");
+        wait_real(cx, "the second park", |cx| {
+            m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+        });
+        let now = |m: &TabModel| {
+            let banner = m.edit_banner().map(str::to_owned);
+            (m.edits().clone(), m.conflicts().to_vec(), banner)
+        };
+        let before = m.read_with(cx, |m, _| now(m));
+        assert_eq!((before.0.len(), before.1.len()), (2, 1), "{refused}");
+        let ws = elsewhere(&fx);
+        m.update(cx, |m, cx| {
+            assert!(m.drop_conflicts(cx), "{refused}: the save starts");
+            assert_eq!(m.save_state(), SaveState::Stopping, "{refused}");
+            if refused {
+                drop(m.reconnect(ws, cx));
+            } else {
+                drop(m.disconnect(cx));
+            }
+        });
+        wait_idle(cx, &m);
+        m.update(cx, |m, cx| {
+            assert_eq!(now(m), before, "{refused}");
+            assert!(m.undo(cx), "{refused}");
+            assert_eq!(m.edits().len(), 1, "{refused}: undo takes the last edit");
+        });
+        assert_eq!(fx.count("SELECT count(*) FROM t WHERE name <> 'v'"), 0);
+    }
+}
+
+#[gpui_kit::test]
+fn a_reload_that_lands_on_outlived_rows_changes_nothing(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = rejected(cx, &fx);
+    wait_unlocked(cx, &fx);
+    exec(&fx, "INSERT INTO t VALUES (1, 'other')");
+    let before = m.read_with(cx, |m, _| m.edits().clone());
+    assert!(m.update(cx, |m, cx| m.reload_conflicts(cx)), "reloads");
+    reconnect_elsewhere(cx, &fx, &m);
+    wait_real(cx, "the reload", |cx| {
+        m.read_with(cx, |m, _| !m.reloading())
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.edits(), &before, "the edit keeps its base");
+        assert_eq!(m.fresh_at(GridRow::Loaded(0), 1), None);
+        assert_eq!(m.notice(), Some(ROWS_FROM_OLD_SETTINGS));
+    });
+}
+
+/// Presses the button as last drawn, with no frame between, so that only the button itself can
+/// turn the click down.
+fn press_as_drawn(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    id: &'static str,
+    then: impl FnOnce(&mut gpui_kit::App),
+) {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        let position = w.find(id).bounds().center();
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let hover = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        };
+        w.dispatch_event(hover.to_platform_input(), cx);
+        w.render_frame(cx);
+        then(cx);
+        let down = MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        w.dispatch_event(down.to_platform_input(), cx);
+        let up = MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        w.dispatch_event(up.to_platform_input(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_button_itself_is_off_while_the_rest_cannot_be_saved(cx: &mut TestAppContext) {
+    for open in [true, false] {
+        let o = launched(cx, T, "");
+        o.open_relation(cx, "t", RelationKind::Table);
+        o.wait_browse(cx, "SELECT *\nFROM main.t\nORDER BY id ASC");
+        let m = o.model(cx);
+        reject(cx, &o.fx, &m);
+        if open {
+            transaction(cx, &m, TxnState::Open);
+        }
+        // The model would take the click by then; the view has not heard of it.
+        press_as_drawn(cx, &o, "edit-banner-drop", |cx| {
+            m.update(cx, |m, _| {
+                m.apply(Event::Transaction {
+                    state: TxnState::Idle,
+                    statements: 0,
+                    since: None,
+                });
+                assert!(m.can_drop_conflicts(), "open: {open}");
+            })
+        });
+        let left = m.read_with(cx, |m, _| m.conflicts().len());
+        assert_eq!(left, usize::from(open), "open: {open}");
+    }
 }

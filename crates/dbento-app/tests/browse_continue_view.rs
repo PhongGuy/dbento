@@ -682,3 +682,21 @@ fn a_menu_open_over_the_next_page_acts_on_its_own_cell(cx: &mut TestAppContext) 
         assert_eq!(m.edits().cell(1, 1), Some(&EditValue::Null));
     });
 }
+
+/// A page is a run of its own, so afterwards the run's id is ahead of the run that brought the rows.
+#[gpui_kit::test]
+fn a_result_picked_after_a_page_is_shown(cx: &mut TestAppContext) {
+    let o = expired_big(cx, None);
+    click_id(cx, o.win, "fetch-next");
+    wait_real(cx, "the second thousand", |cx| loaded(cx, &o) == 2_000);
+    o.run(cx, "SELECT 11 AS a; SELECT 22 AS a");
+    wait_real(cx, "both results", |cx| {
+        o.model(cx)
+            .read_with(cx, |m, _| !m.running() && m.results().len() == 2)
+    });
+    for ix in [1, 0] {
+        click_id(cx, o.win, ("statement-result", ix));
+        let at = pane(cx, &o).read_with(cx, |p, cx| (p.displayed(cx), p.subject(cx)));
+        assert_eq!(at, (Some(ix), Some(ix)));
+    }
+}

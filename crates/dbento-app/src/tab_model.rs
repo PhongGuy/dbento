@@ -1020,6 +1020,8 @@ pub struct TabModel {
     kept: Vec<KeptRow>,
     /// Loaded rows whose change came back a conflict in the last rejected save.
     conflicts: Vec<GridRow>,
+    /// What `drop_conflicts` unstaged, until its save is applied.
+    unstaged: Option<Unstaged>,
     /// The conflicting rows' reload in flight; dropping it abandons the read.
     reload_task: Option<Task<()>>,
     /// What the last reload of the conflicting rows found.
@@ -1094,6 +1096,15 @@ struct Unstarted {
     before: Option<BrowseState>,
     /// The texts typed in its filter fields, by column name.
     typed: HashMap<String, String>,
+}
+
+/// The staged edits and the last save's conflicts as they stood before the conflicts were dropped.
+struct Unstaged {
+    edits: StagedEdits,
+    history: EditHistory,
+    banner: Option<String>,
+    conflicts: Vec<GridRow>,
+    fresh: Option<FreshRows>,
 }
 
 /// The conflicting rows as a reload read them, by loaded row.
@@ -1280,6 +1291,7 @@ impl TabModel {
             kept_check: Vec::new(),
             kept: Vec::new(),
             conflicts: Vec::new(),
+            unstaged: None,
             reload_task: None,
             fresh: None,
             column_views: HashMap::new(),
@@ -4485,6 +4497,9 @@ impl TabModel {
         ) {
             return false;
         }
+        if self.save == SaveState::Stopping {
+            self.restage();
+        }
         self.save_task = None;
         if let Some(applied) = self.applied.take() {
             tokio_bridge::spawn(cx, applied.rollback()).detach();
@@ -4543,6 +4558,14 @@ impl TabModel {
             cx.notify();
             return false;
         }
+        // The save may have to wait for a stream or a count to end, and be refused by then.
+        self.unstaged = Some(Unstaged {
+            edits: self.edits.clone(),
+            history: self.edit_history.clone(),
+            banner: self.banner.take(),
+            conflicts: self.conflicts.clone(),
+            fresh: self.fresh.take(),
+        });
         let conflicts = std::mem::take(&mut self.conflicts);
         self.track(|edits| {
             for at in &conflicts {
@@ -4551,12 +4574,20 @@ impl TabModel {
                 }
             }
         });
-        self.edits.clear_marks();
-        self.banner = None;
-        self.clear_conflicts();
         self.save(cx);
         cx.notify();
         true
+    }
+
+    // Puts back what `drop_conflicts` unstaged for a save that ended before anything was applied.
+    fn restage(&mut self) {
+        if let Some(was) = self.unstaged.take() {
+            self.edits = was.edits;
+            self.edit_history = was.history;
+            self.banner = was.banner;
+            self.conflicts = was.conflicts;
+            self.fresh = was.fresh;
+        }
     }
 
     /// Whether `drop_conflicts` may unstage anything: conflicts exist and the rest can be saved.
@@ -4564,12 +4595,17 @@ impl TabModel {
         !self.conflicts.is_empty() && self.save_refusal().is_none() && self.save_ready()
     }
 
-    /// Conflicts exist, the target has a stable key, nothing saves or reloads. Never on rows that
-    /// outlived what they were read from: another row may hold the key, and the edit would turn
-    /// to it.
+    // Whether what now holds a loaded row's key may be another row: the rows outlived what they were
+    // read from, or show what only their open transaction sees.
+    fn keys_moved(&self) -> bool {
+        self.behind.is_some() || (self.rows_in_block && self.txn.open())
+    }
+
+    /// Conflicts exist, the target has a stable key, nothing saves or reloads. Never while another
+    /// row may hold the key, as the edit would turn to it.
     pub fn can_reload_conflicts(&self) -> bool {
         !self.conflicts.is_empty()
-            && self.behind.is_none()
+            && !self.keys_moved()
             && self.reload_task.is_none()
             && self.save == SaveState::Idle
             && self
@@ -4690,6 +4726,9 @@ impl TabModel {
             let result = work.await;
             let _ = this.update(cx, |m, cx| {
                 m.reload_task = None;
+                if m.keys_moved() {
+                    return cx.notify();
+                }
                 match result {
                     Ok(Ok(None)) => {
                         m.fresh = None;
@@ -4849,12 +4888,16 @@ impl TabModel {
     }
 
     fn start_apply(&mut self, cx: &mut Context<Self>) {
-        // What came up while the save stopped its stream ends it here, its edits still staged.
-        if self.refuse_save(cx) {
+        // What came up while the save stopped its stream ends it here, its edits still staged. They
+        // go back first, since the refusal's own words may take the banner's place.
+        if self.save_refusal().is_some() {
+            self.restage();
+            self.refuse_save(cx);
             self.save = SaveState::Idle;
             return;
         }
         let Some(state) = &self.browse else {
+            self.restage();
             self.save = SaveState::Idle;
             return;
         };
@@ -4862,11 +4905,13 @@ impl TabModel {
         let batch = match EditBatch::new(state.target().clone(), changes) {
             Ok(batch) => batch,
             Err(e) => {
+                self.restage();
                 self.banner = Some(format!("Nothing was committed: {e}"));
                 self.save = SaveState::Idle;
                 return;
             }
         };
+        self.unstaged = None;
         // Settled now: a reconnect before the save lands may change what the file says.
         let production = self.is_production();
         let mut title = staged::prompt_title(state.target().relation());
