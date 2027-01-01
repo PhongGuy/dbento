@@ -16,10 +16,10 @@ use dbento_core::{
     Applied, ApplyError, Browse, BrowseError, CancelHandle, CellRef, Change, ChangeOutcome,
     ColumnFilter, ColumnInfo, ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError,
     ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind,
-    Keyset, Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError,
-    ResultBatch, RowKey, Sort, SortValue, TxnState, Unguarded, Workspace, WriteQuestion, Writes,
-    browse_sql, changes_session, keyset_fits, keyset_refusal, render_sql, render_sql_loaded,
-    result_ranges, statement_count,
+    Keyset, Outcome, ParamValues, Placeholder, PrintSettings, ReadOnlyEnforcement, RelationRef,
+    RereadError, ResultBatch, RowKey, Sort, SortValue, TxnState, Unguarded, Workspace,
+    WriteQuestion, Writes, browse_sql, changes_session, keyset_fits, keyset_refusal, render_sql,
+    render_sql_loaded, result_ranges, statement_count,
 };
 use gpui_kit::{App, Context, Entity, EntityId, EventEmitter, Pixels, Task};
 
@@ -181,6 +181,11 @@ pub const ROWS_FROM_OLD_SETTINGS: &str = "These rows came from the connection's 
     Saving is off so no edit lands in the wrong place; copy what you typed, then run the table \
     again.";
 
+/// Why rows take no save that were not, or not surely, printed as their table was described.
+pub const ROWS_PRINTED_OTHERWISE: &str = "These rows were read under other session settings than \
+    the table was described under. Saving is off so no edit lands in the wrong row; copy what you \
+    typed, then run the table again.";
+
 /// What the rows shown have outlived, so that their keys may name other rows by now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behind {
@@ -192,6 +197,8 @@ enum Behind {
     Block,
     /// The connection's settings, or its session's own, which a new session replaced.
     Connection,
+    /// Nothing, but their keys print in another way than their table's description reads them.
+    Printing,
 }
 
 impl Behind {
@@ -202,6 +209,7 @@ impl Behind {
             Behind::Unknown => ROWS_SAVE_UNKNOWN,
             Behind::Block => ROWS_FROM_BLOCK,
             Behind::Connection => ROWS_FROM_OLD_SETTINGS,
+            Behind::Printing => ROWS_PRINTED_OTHERWISE,
         }
     }
 }
@@ -1005,6 +1013,8 @@ pub struct TabModel {
     kept_next: Vec<KeptRow>,
     /// What the rows shown have outlived, or may have. Saving is off until a run replaces them.
     behind: Option<Behind>,
+    /// The run has yet to tell whether its rows printed as their table was described.
+    unlooked: bool,
     /// The rows shown were loaded inside a transaction that has not ended yet.
     rows_in_block: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
@@ -1289,6 +1299,7 @@ impl TabModel {
             append: None,
             kept_next: Vec::new(),
             behind: None,
+            unlooked: false,
             rows_in_block: false,
             count_next: None,
             keep_next: false,
@@ -1362,6 +1373,7 @@ impl TabModel {
         }
         self.run_params = params.clone();
         self.manual = self.manual_run();
+        let printed_like = self.look_at_printing();
         if let Some(r) = &self.runner {
             r.send(Command::Run {
                 run_id: self.run_id,
@@ -1370,6 +1382,7 @@ impl TabModel {
                 confirm_writes: self.confirms_writes(),
                 params,
                 manual: self.manual,
+                printed_like,
             });
         }
         cx.notify();
@@ -1518,6 +1531,7 @@ impl TabModel {
         self.notice = columns.then(|| COLUMNS_RELOADED.into());
         self.stale = false;
         self.behind = None;
+        self.unlooked = false;
         self.rows_in_block = false;
         self.edits.clear();
         self.edit_history.clear();
@@ -1862,6 +1876,42 @@ impl TabModel {
         changed
     }
 
+    // The settings the run now sent must print its rows under, if they may be saved at all.
+    fn look_at_printing(&mut self) -> Option<PrintSettings> {
+        let savable = self.read_only != Some(true) && !self.settings_changed && self.ran_browse();
+        let like = (self.browse.as_ref())
+            .filter(|s| savable && s.target().has_identity())
+            .map(|s| s.target().print_settings())
+            .filter(|like| !like.is_empty());
+        self.unlooked = like.is_some();
+        like
+    }
+
+    // The rows' keys may read as other rows' in their table's description, so they take no save and
+    // the next run describes the table again.
+    fn printed_otherwise(&mut self) {
+        self.unlooked = false;
+        // A run that ended without a row left no key to read wrongly.
+        let ended = |r: &StatementResult| r.store.rows() == 0 && r.store.end().is_some();
+        if self.results.first().is_some_and(ended) {
+            return;
+        }
+        self.browse = (self.browse.take()).map(|s| s.with_described_under(None));
+        self.behind = Some(Behind::Printing);
+        // A failed statement says why itself, and has no rows to save.
+        if self.results.is_empty() || self.browse_result() {
+            self.say_rows_behind();
+        }
+    }
+
+    // The runner went before it told how the rows shown were printed, and now nobody can.
+    fn look_lost(&mut self) {
+        if self.unlooked && !self.results.is_empty() {
+            self.printed_otherwise();
+        }
+        self.unlooked = false;
+    }
+
     // Tells what the browsed rows outlived, beside what is already said of its end. A block that
     // ended with its connection gives way to that, as its advice would be said twice.
     fn say_rows_behind(&mut self) {
@@ -1869,7 +1919,9 @@ impl TabModel {
             return;
         };
         let said = self.notice.take().unwrap_or_default();
-        let said = said.replace(ROWS_FROM_BLOCK, why);
+        let said = said
+            .replace(ROWS_FROM_BLOCK, why)
+            .replace(ROWS_PRINTED_OTHERWISE, why);
         self.notice = Some(if said.is_empty() {
             why.to_owned()
         } else if said.contains(why) {
@@ -2281,6 +2333,7 @@ impl TabModel {
         self.settling = false;
         // No event reaches a retired runner's model, so an unfinished statement ends here.
         self.finish_unfinished(StopReason::Closed);
+        self.look_lost();
         // Its Close cancels the export, which deletes the temp file.
         self.end_export(|file, rows| ExportEnd::Cancelled { file, rows });
         self.end_count(|at_least| CountState::Cancelled { at_least });
@@ -2398,6 +2451,7 @@ impl TabModel {
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
                 self.finish_unfinished(StopReason::Lost);
+                self.look_lost();
                 self.txn_gone();
             }
             // A read-only session closing to end a cut result is routine, not news.
@@ -2755,7 +2809,10 @@ impl TabModel {
                     self.confirm = None;
                 }
             }
+            Event::PrintedOtherwise { run_id } if run_id == self.run_id => self.printed_otherwise(),
+            Event::PrintsSteadily { run_id } if run_id == self.run_id => self.unlooked = false,
             Event::RunDone { run_id } if run_id == self.run_id => {
+                self.unlooked = false;
                 // A continuation stopped or refused before its statement began reports no end,
                 // so result 0 ends here as it stood. It loaded nothing, so only a click retries.
                 if self.append.is_some()
@@ -2839,6 +2896,8 @@ impl TabModel {
             | Event::Unasked { .. }
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::TransactionEnded { .. }
             | Event::AfterStop { .. }
@@ -5947,6 +6006,7 @@ impl TabModel {
         self.stop_asked = false;
         self.notice = None;
         self.results[0].store.reopen();
+        let printed_like = self.look_at_printing();
         if let Some(r) = &self.runner {
             r.send(Command::Run {
                 run_id: self.run_id,
@@ -5963,6 +6023,7 @@ impl TabModel {
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.
                 params: ParamValues::default(),
                 manual: false,
+                printed_like,
             });
         }
         if let Continuation::Skip(rows) = how {

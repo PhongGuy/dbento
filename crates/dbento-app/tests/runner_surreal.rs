@@ -69,6 +69,8 @@ async fn connected(spec: RunnerSpec) -> (bool, Option<ReadOnlyEnforcement>) {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -115,6 +117,8 @@ async fn outcome_of(spec: RunnerSpec, sql: &str) -> (Outcome, usize) {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
