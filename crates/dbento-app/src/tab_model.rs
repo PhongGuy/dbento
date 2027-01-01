@@ -173,6 +173,11 @@ pub const ROWS_SAVE_UNKNOWN: &str = "It is not known whether your last save went
 pub const ROWS_FROM_BLOCK: &str = "These rows were loaded in a transaction that has ended. Saving \
     is off so no edit lands on the wrong row; copy what you typed, then run the table again.";
 
+/// Why rows take no save after a reconnect to other settings.
+pub const ROWS_FROM_OLD_SETTINGS: &str = "These rows came from the connection's earlier settings. \
+    Saving is off so no edit lands in the wrong database; copy what you typed, then run the table \
+    again.";
+
 /// What the rows shown have outlived, so that their keys may name other rows by now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behind {
@@ -182,6 +187,8 @@ enum Behind {
     Unknown,
     /// The transaction they were loaded in.
     Block,
+    /// The connection's settings, or its session's own, which a new session replaced.
+    Connection,
 }
 
 impl Behind {
@@ -191,6 +198,7 @@ impl Behind {
             Behind::Commit => ROWS_BEFORE_COMMIT,
             Behind::Unknown => ROWS_SAVE_UNKNOWN,
             Behind::Block => ROWS_FROM_BLOCK,
+            Behind::Connection => ROWS_FROM_OLD_SETTINGS,
         }
     }
 }
@@ -1805,6 +1813,16 @@ impl TabModel {
         }
     }
 
+    // The session that SET or USE changed is gone; returns whether there was one. Its rows may print
+    // a key as the next session reads another, such as a date or a local time.
+    fn settings_end(&mut self) -> bool {
+        let changed = std::mem::take(&mut self.settings_changed);
+        if changed && !self.results.is_empty() {
+            self.behind = Some(Behind::Connection);
+        }
+        changed
+    }
+
     // Tells that the browsed rows outlived their transaction, beside what is already said of its
     // end.
     fn say_block_rows(&mut self) {
@@ -1855,7 +1873,7 @@ impl TabModel {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) -> Closing {
         self.abort_save(cx);
         let closing = self.retire_runner(cx);
-        self.lost_settings |= std::mem::take(&mut self.settings_changed);
+        self.lost_settings |= self.settings_end();
         self.read_only = None;
         self.read_only_level = None;
         self.error = None;
@@ -1888,9 +1906,17 @@ impl TabModel {
             };
         }
         let closing = self.retire_runner(cx);
+        self.lost_settings |= self.settings_end();
+        // The rows may be another database's now. A connection missing on either side proves
+        // nothing, so it counts as changed.
+        let name = &self.spec.connection;
+        let old = self.spec.workspace.connection(name);
+        let same = (old.zip(workspace.connection(name))).is_some_and(|(a, b)| a.same_session(&b));
+        if !same {
+            self.behind = Some(Behind::Connection);
+        }
         // A failure that waited for the retired run's end has nothing left to wait for.
         self.flush_browse(cx);
-        self.lost_settings |= std::mem::take(&mut self.settings_changed);
         self.spec.workspace = workspace;
         self.epoch += 1;
         // Unknown until the new session reports whether it opened read-only, or fails again.
@@ -2256,7 +2282,7 @@ impl TabModel {
                 self.read_only_level = level;
                 self.connected = true;
                 self.connected_at = Some(stamp());
-                self.settings_changed = false;
+                self.settings_end();
                 self.session_state = false;
                 self.current_database = None;
                 self.cancel = Some(cancel);
@@ -2295,7 +2321,7 @@ impl TabModel {
                 // The pump stays until the next run replaces it; dropping it here would
                 // drop the task that is applying this event.
                 self.runner = None;
-                self.lost_settings |= std::mem::take(&mut self.settings_changed);
+                self.lost_settings |= self.settings_end();
                 self.cancel = None;
                 self.connected = false;
                 self.current_database = None;
