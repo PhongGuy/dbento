@@ -1,18 +1,20 @@
 //! The temporary files of exports and downloads: each is noted while it is there, and a start
 //! removes the ones a cut-off run left, with a notice for those that stay.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::crash_child::{Folders, child, crashing, until};
 use crate::support::{
     self, Opened, click_id, fixture, here, label_of, next_event, opened, present, services, spec,
     until_event, wait_real,
 };
 use dbento_app::app::AppPaths;
-use dbento_app::runner::{Command, Event, spawn_on};
+use dbento_app::runner::{Command, Event, RunnerSpec, spawn_on};
 use dbento_app::ssh::SshContext;
 use dbento_app::temp_files::sweep;
 use dbento_core::export::{ExportFormat, ExportOptions};
-use dbento_core::{ParamValues, StatePaths, TempRecords};
+use dbento_core::{MemoryStore, ParamValues, StatePaths, TempRecords, Workspace};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, TestAppContext, point, px, size};
 
@@ -326,4 +328,87 @@ fn a_leftover_leaves_the_crash_row_in_reach(cx: &mut TestAppContext) {
     click_id(cx, win, "crash-dismiss");
     assert!(!present(cx, win, "crash-banner"));
     assert!(present(cx, win, NOTICE) && left.record.exists());
+}
+
+/// The files of an export that is not finished in `dir`.
+fn hidden(dir: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    let named = |p: &PathBuf| {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        name.starts_with(".dbento-export-")
+    };
+    files.filter(named).collect()
+}
+
+fn records(state: &AppPaths) -> usize {
+    std::fs::read_dir(&state.temp_records).map_or(0, Iterator::count)
+}
+
+/// Exports rows that never end, and panics as the app does once some are in the file.
+#[test]
+fn child_that_crashes_in_an_export() {
+    let Some((dir, paths)) = child("child_that_crashes_in_an_export") else {
+        return;
+    };
+    crate::crash_exit::leaves(&dir);
+    crate::crash_hook::installed(&paths);
+    let ws = dir.join("canary-ws");
+    support::app_sqlite(&ws);
+    let toml = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.sqlite\"\n";
+    std::fs::write(ws.join("dbento.toml"), toml).unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(&ws).unwrap()),
+        connection: "lite".into(),
+        store: Arc::new(MemoryStore::new()),
+        env: Arc::new(|_| None),
+        ssh: SshContext::new(None, Some(StatePaths::in_dir(&dir.join("state")))),
+        untrusted_file: false,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let runner = spawn_on(rt.handle(), spec);
+    runner.send(Command::Connect);
+    let connected = rt.block_on(next_event(&runner.events()));
+    let Event::Connected { session_gen, .. } = connected else {
+        panic!("the runner did not connect first");
+    };
+    // Gives its rows at once and then runs on without any, so the file stays small.
+    let sql = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) \
+               SELECT x FROM r WHERE x <= 20000";
+    runner.send(Command::Export {
+        export_id: 1,
+        session_gen,
+        sql: sql.into(),
+        format: Box::new(ExportFormat::Csv),
+        path: ws.join("out.csv"),
+        options: ExportOptions::default(),
+        expect_columns: Vec::new(),
+        params: ParamValues::default(),
+    });
+    until("rows in the file", || {
+        let sizes = hidden(&ws).into_iter().map(std::fs::metadata);
+        sizes.flatten().any(|m| m.len() > 0)
+    });
+    crashing(&dir);
+    panic!("canary-payload");
+}
+
+#[gpui_kit::test]
+fn an_export_cut_off_by_a_crash_is_removed_at_the_next_start(cx: &mut TestAppContext) {
+    let f = Folders::new();
+    let ended = f.run("temp_files", "child_that_crashes_in_an_export");
+    // The hook ended it, as it ends the app; a failure of the child gives 101 too.
+    assert!(crate::crash_exit::left(f.path()), "{}", ended.out);
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.out);
+    assert_eq!(f.crash_files("json").len(), 1, "{}", ended.out);
+    let ws = f.path().join("canary-ws");
+    assert_eq!(hidden(&ws).len(), 1, "{}", ended.out);
+    assert_eq!(records(&f.paths()), 1, "{}", ended.out);
+
+    support::init(cx);
+    let (win, _) = support::start(cx, services(&f.path().join("state")), None).unwrap();
+    wait_real(cx, "the sweep", |_| records(&f.paths()) == 0);
+    assert_eq!(hidden(&ws), [] as [PathBuf; 0]);
+    assert!(!ws.join("out.csv").exists());
+    wait_real(cx, "the crash row", |cx| present(cx, win, "crash-banner"));
+    assert!(!present(cx, win, NOTICE) && !present(cx, win, "notice"));
 }
