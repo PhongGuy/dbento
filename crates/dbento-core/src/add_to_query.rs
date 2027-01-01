@@ -2,14 +2,18 @@
 
 mod read;
 #[cfg(test)]
+mod sqlite_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
 
+use crate::introspect::quote_ident;
 use crate::rowedit::{ResultRefusal, result_condition};
 use crate::{ColumnInfo, Engine, FilterTextError, Writes, statement_count};
 
 const HEAD: &str = "-- Column filters added by Dbento. The database compares here, so letter case, accents, spaces, dates and times follow its rules.\n";
+const NAMES: &str = "-- The column names are those of the run. If a table's columns changed since, add the filters again.\n";
 const STORED: &str =
     "-- SQLite sorts every number before every text, also text that looks like a number.\n";
 const ORDER_LOST: &str =
@@ -46,6 +50,12 @@ pub enum AddToQueryError {
     /// The name does not say which column is meant.
     #[error("two columns are named {column}; give one another name with AS")]
     Duplicate {
+        /// The name in question.
+        column: String,
+    },
+    /// SQLite gives a column of this name another one wherever a query names its columns.
+    #[error("SQLite gives a column named {column} another name here; give it one with AS")]
+    Renamed {
         /// The name in question.
         column: String,
     },
@@ -104,18 +114,29 @@ pub fn add_to_query(
         filtered.iter().map(|(column, _)| column.name()),
     )?;
 
+    // SQLite may name the columns of a derived table otherwise than those of the result, so there
+    // the filtered level is a CTE that names each by its position.
+    let by_position = engine == Engine::Sqlite;
+    let level_name = if by_position {
+        query.free_name.as_str()
+    } else {
+        "q"
+    };
+
     let mut conditions = Vec::with_capacity(filtered.len());
     let mut stored_order = false;
     for (column, text) in filtered {
         let named = || column.name().to_owned();
         let condition =
-            result_condition(engine, column, text).map_err(|refusal| match refusal {
-                ResultRefusal::Rounded => AddToQueryError::Rounded { column: named() },
-                ResultRefusal::Text(reason) => AddToQueryError::Column {
-                    column: named(),
-                    reason,
+            result_condition(engine, level_name, column, text).map_err(
+                |refusal| match refusal {
+                    ResultRefusal::Rounded => AddToQueryError::Rounded { column: named() },
+                    ResultRefusal::Text(reason) => AddToQueryError::Column {
+                        column: named(),
+                        reason,
+                    },
                 },
-            })?;
+            )?;
         if let Some(condition) = condition {
             stored_order |= condition.stored_order;
             conditions.push(condition.sql);
@@ -126,14 +147,25 @@ pub fn add_to_query(
     }
 
     // The limit in the middle keeps the server from testing rows before the query is finished.
+    let level = format!("(SELECT * FROM (\n{}\n) AS q {word} {count})", query.body);
+    let select = if by_position {
+        let names: Vec<_> = columns
+            .iter()
+            .map(|column| quote_ident(engine, column.name()))
+            .collect();
+        let names = names.join(", ");
+        format!("WITH {level_name}({names}) AS {level}\nSELECT * FROM {level_name}")
+    } else {
+        format!("SELECT * FROM {level} AS q")
+    };
     let text = format!(
         "{HEAD}\
          -- The inner {word} drops no rows: it makes the server finish your query before it filters.\n\
          -- Without it the query can be faster, but may give other rows.\n\
-         {}{}SELECT * FROM (SELECT * FROM (\n{}\n) AS q {word} {count}) AS q\nWHERE {};",
+         {}{}{}{select}\nWHERE {};",
+        if by_position { NAMES } else { "" },
         if stored_order { STORED } else { "" },
         if query.ordered { ORDER_LOST } else { "" },
-        query.body,
         conditions.join("\nAND "),
     );
     // Asked again of the whole, so no column name can have broken out of its quotes.
@@ -167,6 +199,16 @@ fn refuse_unclear_names<'a>(
     columns: &[ColumnInfo],
     mut filtered: impl Iterator<Item = &'a str>,
 ) -> Result<(), AddToQueryError> {
+    // SQLite makes another name of these even where a list gives the names.
+    let boolean =
+        |name: &&str| name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false");
+    if engine == Engine::Sqlite
+        && let Some(name) = columns.iter().map(ColumnInfo::name).find(boolean)
+    {
+        return Err(AddToQueryError::Renamed {
+            column: name.to_owned(),
+        });
+    }
     let key = |name: &str| {
         if engine == Engine::Postgres {
             name.to_owned()

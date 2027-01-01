@@ -1,4 +1,4 @@
-//! The condition a filter over a query's result becomes when the query is wrapped as `q`.
+//! The condition a filter over a query's result becomes when the query is wrapped.
 
 use tokio_postgres::types::Type;
 
@@ -11,7 +11,7 @@ use crate::rowedit::EditColumn;
 use crate::rowedit::browse::tail::Tail;
 use crate::{ColumnInfo, ColumnMeta, Engine};
 
-/// The condition a filter over a query's result adds, for the term `q.<column>`.
+/// The condition a filter over a query's result adds.
 pub(crate) struct ResultCondition {
     pub(crate) sql: String,
     /// SQLite orders the column by what is stored, numbers before text.
@@ -27,11 +27,13 @@ pub(crate) enum ResultRefusal {
     Text(Bad),
 }
 
-/// The condition that filtering `column` of a result by `text` adds to the wrapped query; None for
-/// a blank text. Refuses what the filter over the loaded rows refuses, and what the server would
-/// answer otherwise than those rows do.
+/// The condition that filtering `column` of a result by `text` adds to the wrapped query, which
+/// stands there as `level`, a name that needs no quotes; None for a blank text. Refuses what the
+/// filter over the loaded rows refuses, and what the server would answer otherwise than those rows
+/// do.
 pub(crate) fn result_condition(
     engine: Engine,
+    level: &str,
     column: &ColumnInfo,
     text: &str,
 ) -> Result<Option<ResultCondition>, ResultRefusal> {
@@ -74,7 +76,7 @@ pub(crate) fn result_condition(
     }
     let type_name = if stored { "" } else { declared };
     let sign = if stored { "+" } else { "" };
-    let term = format!("{sign}q.{}", quote_ident(engine, column.name()));
+    let term = format!("{sign}{level}.{}", quote_ident(engine, column.name()));
     let meta = ColumnMeta::new(column.name(), type_name, true, None, None);
     let typed = EditColumn::new(meta, cast_type(column), false);
     let stored_order = stored && matches!(&test, ColumnTest::Cmp(op, _) if op.orders());
@@ -104,7 +106,7 @@ mod tests {
         text: &str,
     ) -> Result<String, ResultRefusal> {
         let column = ColumnInfo::new("c", ty, oid);
-        result_condition(engine, &column, text).map(|c| c.map_or(String::new(), |c| c.sql))
+        result_condition(engine, "q", &column, text).map(|c| c.map_or(String::new(), |c| c.sql))
     }
     type Case<'a> = (
         &'a str,
@@ -251,7 +253,7 @@ mod tests {
     fn only_a_stored_order_on_sqlite_says_so() {
         let stored = |engine, ty: &str, oid, text: &str| {
             let column = ColumnInfo::new("c", ty, oid);
-            result_condition(engine, &column, text)
+            result_condition(engine, "q", &column, text)
                 .unwrap()
                 .unwrap()
                 .stored_order

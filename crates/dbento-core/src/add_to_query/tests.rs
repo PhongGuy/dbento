@@ -8,6 +8,8 @@ pub(super) const ORDER_LOST: &str =
 const STORED: &str =
     "-- SQLite sorts every number before every text, also text that looks like a number.\n";
 
+const NAMES: &str = "-- The column names are those of the run. If a table's columns changed since, add the filters again.\n";
+
 fn level(word: &str) -> String {
     format!(
         "-- The inner {word} drops no rows: it makes the server finish your query before it filters.\n\
@@ -41,7 +43,11 @@ fn each_engine_writes_its_own_level() {
     );
     assert_eq!(
         wrap(Engine::Sqlite, body).unwrap(),
-        want("LIMIT", "LIMIT -1", "+q.id IN (5, '5')")
+        format!(
+            "{HEAD}{}{NAMES}WITH q(id) AS (SELECT * FROM (\n{body}\n) AS q LIMIT -1)\n\
+             SELECT * FROM q\nWHERE +q.id IN (5, '5');",
+            level("LIMIT")
+        )
     );
     assert_eq!(
         wrap(Engine::Mysql, body).unwrap(),
@@ -288,12 +294,12 @@ fn comment_lines_say_what_may_surprise() {
     let ask = |sql: &str, text: &str| {
         add_to_query(Engine::Sqlite, sql, Writes::No, &columns, &[(0, text)]).unwrap()
     };
-    let start = format!("{HEAD}{}", level("LIMIT"));
-    assert!(ask("SELECT 1 AS n", ">5").starts_with(&format!("{start}{STORED}SELECT")));
-    assert!(ask("SELECT 1 AS n", "=5").starts_with(&format!("{start}SELECT")));
+    let start = format!("{HEAD}{}{NAMES}", level("LIMIT"));
+    assert!(ask("SELECT 1 AS n", ">5").starts_with(&format!("{start}{STORED}WITH")));
+    assert!(ask("SELECT 1 AS n", "=5").starts_with(&format!("{start}WITH")));
     let both = ask("SELECT n FROM t ORDER BY abs(n)", ">5");
     assert!(
-        both.starts_with(&format!("{start}{STORED}{ORDER_LOST}SELECT")),
+        both.starts_with(&format!("{start}{STORED}{ORDER_LOST}WITH")),
         "{both}"
     );
 }
@@ -306,5 +312,90 @@ fn a_wrapped_query_can_be_wrapped_again() {
             sql = wrap(engine, &sql).unwrap();
         }
         assert_eq!(sql.matches("Column filters added by Dbento").count(), 3);
+    }
+}
+
+#[test]
+fn a_control_character_outside_quotes_and_comments_is_refused() {
+    for engine in [Engine::Postgres, Engine::Mysql, Engine::Sqlite] {
+        for c in (1..0x20u8).chain([0x7f]).map(char::from) {
+            let got = |sql: String| wrap(engine, &sql);
+            let bare = got(format!("SELECT id FROM t WHERE id{c}= 1"));
+            if matches!(c, '\t' | '\n' | '\r') {
+                assert!(bare.is_ok(), "{engine:?} {c:?}: {bare:?}");
+            } else {
+                assert_eq!(bare, Err(Refused::Unreadable), "{engine:?} {c:?}");
+            }
+            let quoted = got(format!("SELECT id FROM t /* {c} */ WHERE a = '{c}'"));
+            assert!(quoted.is_ok(), "{engine:?} {c:?}: {quoted:?}");
+        }
+        let spaces = wrap(engine, "SELECT id \x0c FROM t");
+        assert_eq!(spaces, Err(Refused::Unreadable), "{engine:?}");
+    }
+    let hidden = wrap(Engine::Mysql, "SELECT id FROM t FOR\x0bUPDATE");
+    assert_eq!(hidden, Err(Refused::Unreadable));
+}
+
+#[test]
+fn a_mysql_number_with_an_unfinished_exponent_is_refused() {
+    for sql in [
+        "SELECT 1.e-- 3 AS id FROM t FOR UPDATE",
+        "SELECT 1.E-- 3 AS id FROM t",
+        "SELECT 1.5e-- 3 AS id FROM t",
+    ] {
+        assert_eq!(wrap(Engine::Mysql, sql), Err(Refused::Unreadable), "{sql}");
+    }
+    for sql in [
+        "SELECT 1.e3 AS id",
+        "SELECT 1.5e-3 AS id",
+        "SELECT 1t.name AS id FROM 1t",
+    ] {
+        assert!(wrap(Engine::Mysql, sql).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn a_call_that_moves_a_sequence_is_refused() {
+    for engine in [Engine::Postgres, Engine::Mysql] {
+        for sql in [
+            "SELECT nextval('s') AS id",
+            "SELECT NEXTVAL (s) AS id",
+            "SELECT setval/* x */('s', 5) AS id",
+            "SELECT \"nextval\"('s') AS id",
+            "SELECT pg_catalog.SetVal('s', 5) AS id",
+        ] {
+            assert_eq!(
+                wrap(engine, sql),
+                Err(Refused::MayWrite),
+                "{engine:?}: {sql}"
+            );
+        }
+        assert!(
+            wrap(engine, "SELECT nextval AS id, (setval) FROM t").is_ok(),
+            "{engine:?}"
+        );
+        assert!(
+            wrap(engine, "SELECT 'nextval(1)' AS id").is_ok(),
+            "{engine:?}"
+        );
+    }
+    assert_eq!(
+        wrap(Engine::Mysql, "SELECT `setval`(s, 1) AS id"),
+        Err(Refused::MayWrite)
+    );
+}
+
+#[test]
+fn a_bracketed_name_that_hides_a_lock_is_never_classified_as_a_read() {
+    for sql in [
+        "SELECT 1 AS [a#b] FROM t FOR UPDATE",
+        "SELECT id AS [a-- b] FROM t FOR UPDATE",
+        "SELECT [a#b] FROM t INTO OUTFILE 'x'",
+    ] {
+        let writes = crate::classify::mysql_classification(sql).writes;
+        assert_ne!(writes, Writes::No, "{sql}");
+        let columns = [int(Engine::Mysql, "id")];
+        let got = add_to_query(Engine::Mysql, sql, writes, &columns, &[(0, "=5")]);
+        assert_eq!(got, Err(Refused::MayWrite), "{sql}");
     }
 }

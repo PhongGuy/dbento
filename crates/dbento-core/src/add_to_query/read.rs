@@ -1,6 +1,7 @@
 //! Whether a query can stand inside another one, and what of it goes there.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::AddToQueryError;
 use crate::format::{LexKind, Tok, closes_unopened, lex, open_somewhere, stops_short};
@@ -12,6 +13,8 @@ pub(super) struct Query<'a> {
     pub(super) body: Cow<'a, str>,
     /// Whether the query itself, not only one inside it, has an ORDER BY.
     pub(super) ordered: bool,
+    /// `q`, or the first of `q1`, `q2` and so on that the query does not mention.
+    pub(super) free_name: String,
 }
 
 /// Reads `sql`, which ran and was classified as `writes`. Refuses what is no single query, what
@@ -42,9 +45,13 @@ pub(super) fn read(
     if engine == Engine::Mysql {
         mysql_refusal(sql, &toks, code)?;
     }
+    if engine != Engine::Sqlite && calls_sequence(code) {
+        return Err(AddToQueryError::MayWrite);
+    }
     Ok(Query {
         body: without_last(sql, &toks, ends),
         ordered: ordered(code),
+        free_name: free_name(code),
     })
 }
 
@@ -52,9 +59,29 @@ pub(super) fn read(
 /// stays outside of it.
 pub(super) fn settled(engine: Engine, sql: &str) -> Option<Vec<Tok>> {
     let toks = lex(engine, sql)?;
-    let astray =
-        closes_unopened(engine, sql) || open_somewhere(engine, sql) || stops_short(engine, sql);
+    let astray = closes_unopened(engine, sql)
+        || open_somewhere(engine, sql)
+        || stops_short(engine, sql)
+        || toks
+            .iter()
+            .any(|t| read_apart(engine, t.kind, &sql[t.range.clone()]));
     (!astray).then_some(toks)
+}
+
+/// Whether servers may see other tokens than this one. Some take a control character for a space
+/// and others do not, and MySQL drops an exponent without digits together with the sign after it,
+/// so that `1.e-- 3` holds no comment.
+fn read_apart(engine: Engine, kind: LexKind, text: &str) -> bool {
+    let quoted = is_comment(kind) || matches!(kind, LexKind::String | LexKind::QuotedIdent);
+    let control = |b: u8| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r');
+    let unfinished = |number: &str| {
+        number.ends_with('.')
+            || (number.contains('.') && number.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    };
+    (!quoted && text.bytes().any(control))
+        || (engine == Engine::Mysql
+            && kind == LexKind::Number
+            && text.strip_suffix(['e', 'E']).is_some_and(unfinished))
 }
 
 /// A token that is neither space nor comment.
@@ -154,16 +181,42 @@ fn mysql_refusal(sql: &str, toks: &[Tok], code: &[Code<'_>]) -> Result<(), AddTo
 /// Whether a name ends in the part `nextval`, quoted or not. A name that opens with a digit lexes
 /// as a number together with its dots.
 fn advances_sequence(code: &[Code<'_>]) -> bool {
-    let part = |c: &Code<'_>| {
-        c.text
-            .trim_matches(['`', '"'])
-            .eq_ignore_ascii_case("nextval")
-    };
     code.windows(2)
-        .any(|at| at[0].text.ends_with('.') && part(&at[1]))
+        .any(|at| at[0].text.ends_with('.') && is_name(&at[1], "nextval"))
         || code
             .iter()
             .any(|c| c.kind == LexKind::Number && c.text.to_ascii_lowercase().ends_with(".nextval"))
+}
+
+/// Whether a function that moves a sequence is called, which Postgres and MariaDB have.
+fn calls_sequence(code: &[Code<'_>]) -> bool {
+    code.windows(2)
+        .any(|at| at[1].text == "(" && (is_name(&at[0], "nextval") || is_name(&at[0], "setval")))
+}
+
+/// Whether the token is `name`, bare or quoted.
+fn is_name(code: &Code<'_>, name: &str) -> bool {
+    code.text
+        .trim_matches(['`', '"'])
+        .eq_ignore_ascii_case(name)
+}
+
+/// A name for a level around the query that hides no table of it. Strings count too, since SQLite
+/// takes one for a name where only a name can stand.
+fn free_name(code: &[Code<'_>]) -> String {
+    let taken: HashSet<String> = code
+        .iter()
+        .map(|c| c.text.trim_matches(['"', '`', '\'', '[', ']']))
+        .filter(|name| name.starts_with(['q', 'Q']))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut name = "q".to_owned();
+    let mut n = 0usize;
+    while taken.contains(&name) {
+        n += 1;
+        name = format!("q{n}");
+    }
+    name
 }
 
 /// Whether the query has an ORDER BY of its own. In one that starts with `(` any ORDER BY counts,
