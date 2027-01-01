@@ -15,6 +15,7 @@ use dbento_app::history::HistoryLog;
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::settings::Settings;
+use dbento_app::settings_index::SettingsPage;
 use dbento_app::settings_store;
 use dbento_app::shell::Shell;
 use dbento_app::{exit, quit_save};
@@ -232,17 +233,12 @@ fn a_draft_whose_write_has_begun_is_whole() {
 const KINDS: [&str; 4] = ["state", "history", "settings", "ai"];
 const LOCK: &str = "settings-ai-lock-cell_cut";
 
-/// The AI page of the settings, once its limits can be clicked.
+/// Opens the AI page of the settings and waits until its limits can be clicked.
 async fn open_ai_page(win: AnyWindowHandle, shell: &Entity<Shell>, cx: &mut AsyncApp) {
     cx.update_window(win, |_, w, cx| {
-        shell.update(cx, |s, cx| s.open_settings(w, cx));
-    })
-    .unwrap();
-    // The dialog is drawn only once that update is over.
-    pause(cx).await;
-    cx.update_window(win, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("settings-nav-ai", cx);
+        // A click aims at where its target was last drawn, so the dialog must not slide in.
+        cx.set_reduce_motion(true);
+        shell.update(cx, |s, cx| s.open_settings_on(SettingsPage::Ai, w, cx));
     })
     .unwrap();
     loop {
