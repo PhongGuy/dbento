@@ -1,0 +1,207 @@
+//! Wraps a query the user wrote in one that filters its result, without changing its text.
+
+mod read;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+use crate::rowedit::{ResultRefusal, result_condition};
+use crate::{ColumnInfo, Engine, FilterTextError, Writes, statement_count};
+
+const HEAD: &str = "-- Column filters added by Dbento. The database compares here, so letter case, accents, spaces, dates and times follow its rules.\n";
+const STORED: &str =
+    "-- SQLite sorts every number before every text, also text that looks like a number.\n";
+const ORDER_LOST: &str =
+    "-- The query's own ORDER BY may not hold here; add one at the end if the order matters.\n";
+
+/// Why column filters were not added to a query.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddToQueryError {
+    /// The engine has no typed conditions for a query's result.
+    #[error("column filters cannot be added to a query on this engine yet")]
+    Engine,
+    /// Every filter is blank.
+    #[error("there is no column filter to add")]
+    NoFilter,
+    /// The text is no single query that can stand in a FROM.
+    #[error("only a single SELECT can take the column filters")]
+    NotAQuery,
+    /// The query writes, locks rows, or could not be shown not to.
+    #[error("this query may write or lock rows, so it was not wrapped")]
+    MayWrite,
+    /// The query reads variables of the session it ran in.
+    #[error("this query uses @ variables, which a new tab does not have")]
+    SessionVariable,
+    /// Servers or sessions may read the text in different ways.
+    #[error("Dbento cannot tell for sure how the server reads this query, so it was not wrapped")]
+    Unreadable,
+    /// A filter's index is past the last column.
+    #[error("the result has no such column")]
+    UnknownColumn,
+    /// A filtered column has an empty name.
+    #[error("a filtered column has no name; give it one with AS")]
+    NoName,
+    /// The name does not say which column is meant.
+    #[error("two columns are named {column}; give one another name with AS")]
+    Duplicate {
+        /// The name in question.
+        column: String,
+    },
+    /// A MySQL FLOAT, whose shown value may equal no stored one.
+    #[error("{column} is a FLOAT, which the server shows rounded; compare it in the query")]
+    Rounded {
+        /// The filtered column.
+        column: String,
+    },
+    /// A filter's text does not fit its column.
+    #[error("the filter on {column}: {reason}")]
+    Column {
+        /// The filtered column.
+        column: String,
+        /// What is wrong with the text.
+        reason: FilterTextError,
+    },
+}
+
+/// Whether [`add_to_query`] knows `engine`.
+pub fn adds_to_query(engine: Engine) -> bool {
+    level(engine).is_some()
+}
+
+/// `sql` as the inner query of a new one that keeps only the rows passing `filters`. `writes` is
+/// how the run of `sql` was classified, and `columns` are those of its result. `filters` holds a
+/// result column's index and the text in its field; blank texts are skipped. Refuses whatever
+/// might not mean the same once wrapped.
+pub fn add_to_query(
+    engine: Engine,
+    sql: &str,
+    writes: Writes,
+    columns: &[ColumnInfo],
+    filters: &[(usize, &str)],
+) -> Result<String, AddToQueryError> {
+    let (word, count) = level(engine).ok_or(AddToQueryError::Engine)?;
+    let filters: Vec<_> = filters
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .collect();
+    if filters.is_empty() {
+        return Err(AddToQueryError::NoFilter);
+    }
+    let query = read::read(engine, sql, writes)?;
+    let filtered = filters
+        .into_iter()
+        .map(|&(index, text)| match columns.get(index) {
+            None => Err(AddToQueryError::UnknownColumn),
+            Some(column) if column.name().is_empty() => Err(AddToQueryError::NoName),
+            Some(column) => Ok((column, text)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    refuse_unclear_names(
+        engine,
+        columns,
+        filtered.iter().map(|(column, _)| column.name()),
+    )?;
+
+    let mut conditions = Vec::with_capacity(filtered.len());
+    let mut stored_order = false;
+    for (column, text) in filtered {
+        let named = || column.name().to_owned();
+        let condition =
+            result_condition(engine, column, text).map_err(|refusal| match refusal {
+                ResultRefusal::Rounded => AddToQueryError::Rounded { column: named() },
+                ResultRefusal::Text(reason) => AddToQueryError::Column {
+                    column: named(),
+                    reason,
+                },
+            })?;
+        if let Some(condition) = condition {
+            stored_order |= condition.stored_order;
+            conditions.push(condition.sql);
+        }
+    }
+    if conditions.is_empty() {
+        return Err(AddToQueryError::NoFilter);
+    }
+
+    // The limit in the middle keeps the server from testing rows before the query is finished.
+    let text = format!(
+        "{HEAD}\
+         -- The inner {word} drops no rows: it makes the server finish your query before it filters.\n\
+         -- Without it the query can be faster, but may give other rows.\n\
+         {}{}SELECT * FROM (SELECT * FROM (\n{}\n) AS q {word} {count}) AS q\nWHERE {};",
+        if stored_order { STORED } else { "" },
+        if query.ordered { ORDER_LOST } else { "" },
+        query.body,
+        conditions.join("\nAND "),
+    );
+    // Asked again of the whole, so no column name can have broken out of its quotes.
+    if read::settled(engine, &text).is_none() || statement_count(engine, &text) != 1 {
+        return Err(AddToQueryError::Unreadable);
+    }
+    Ok(text)
+}
+
+/// The clause that leaves no row out but makes the engine finish a derived table first, as its
+/// word and its count; None for an engine whose results take no typed conditions.
+fn level(engine: Engine) -> Option<(&'static str, &'static str)> {
+    match engine {
+        Engine::Postgres => Some(("OFFSET", "0")),
+        Engine::Sqlite => Some(("LIMIT", "-1")),
+        Engine::Mysql => Some(("LIMIT", "18446744073709551615")),
+        Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Libsql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3 => None,
+    }
+}
+
+/// Refuses a filtered name that could mean another column once the result is a derived table.
+fn refuse_unclear_names<'a>(
+    engine: Engine,
+    columns: &[ColumnInfo],
+    mut filtered: impl Iterator<Item = &'a str>,
+) -> Result<(), AddToQueryError> {
+    let key = |name: &str| {
+        if engine == Engine::Postgres {
+            name.to_owned()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    };
+    let mut seen = HashSet::new();
+    let repeated: Vec<&str> = columns
+        .iter()
+        .map(ColumnInfo::name)
+        .filter(|name| !seen.insert(key(name)))
+        .collect();
+    let Some(first) = repeated.first() else {
+        return Ok(());
+    };
+    // MySQL takes no derived table with two columns of one name. SQLite renames the second `id`
+    // to `id:1`, so there a name of that form may be either column.
+    let unclear = if engine == Engine::Mysql {
+        Some(*first)
+    } else {
+        filtered.find(|name| {
+            repeated.iter().any(|r| key(r) == key(name))
+                || (engine == Engine::Sqlite && numbered(name))
+        })
+    };
+    unclear.map_or(Ok(()), |name| {
+        Err(AddToQueryError::Duplicate {
+            column: name.to_owned(),
+        })
+    })
+}
+
+/// Whether `name` ends in `:` and digits.
+fn numbered(name: &str) -> bool {
+    name.rsplit_once(':')
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}

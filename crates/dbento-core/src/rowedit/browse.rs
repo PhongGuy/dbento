@@ -14,8 +14,7 @@ mod tail;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports, reason = "the wrapped query is the only caller")]
-pub(crate) use columns::{ResultCondition, ResultRefusal, result_condition};
+pub(crate) use columns::{ResultRefusal, result_condition};
 use sorted::Continue;
 pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};

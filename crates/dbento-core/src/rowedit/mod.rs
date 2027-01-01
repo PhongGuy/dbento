@@ -13,8 +13,7 @@ pub use browse::{
     Browse, BrowseError, Keyset, ReferencingPart, Sort, SortValue, browse_count_sql, browse_sql,
     check_filter, key_filter, keyset_fits, keyset_refusal, referencing_filter,
 };
-#[allow(unused_imports, reason = "the wrapped query is the only caller")]
-pub(crate) use browse::{ResultCondition, ResultRefusal, result_condition};
+pub(crate) use browse::{ResultRefusal, result_condition};
 pub use reread::{RereadError, reread};
 use sql::Dialect;
 pub(crate) use sql::Param;

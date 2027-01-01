@@ -174,6 +174,8 @@ pub use team::{
     team_sync, team_unsent, team_workspaces,
 };
 
+mod add_to_query;
+pub use add_to_query::{AddToQueryError, add_to_query, adds_to_query};
 mod ai_access;
 pub use ai_access::{AiAccessError, verify_ai_access};
 mod ai_hide;

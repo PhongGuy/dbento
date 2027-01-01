@@ -18,16 +18,11 @@ use crate::rowedit::{EditColumn, EditTarget};
 
 mod dates;
 mod literal;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the wrapped query is the only caller")
-)]
 mod result;
 #[cfg(test)]
 mod tests;
 use literal::{Number, SqlLiteral, address, bool_word, not_finite, uuid};
-#[allow(unused_imports, reason = "the wrapped query is the only caller")]
-pub(crate) use result::{ResultCondition, ResultRefusal, result_condition};
+pub(crate) use result::{ResultRefusal, result_condition};
 
 /// The most digits MySQL reads in a decimal; it takes a longer literal for another number.
 const MYSQL_DIGITS: usize = 65;
