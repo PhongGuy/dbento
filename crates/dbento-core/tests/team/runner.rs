@@ -42,7 +42,7 @@ fn git_available_reads_the_real_version_and_misses_an_empty_path() {
 }
 
 #[test]
-fn every_call_carries_the_fixed_flags_and_an_empty_hooks_dir() {
+fn every_call_carries_the_fixed_flags_and_a_path_without_hooks() {
     let sb = Sandbox::new();
     let v = git_available_with(&recording(&sb)).expect("fake version");
     assert_eq!((v.major, v.minor, v.patch), (2, 56, 1));
@@ -64,7 +64,8 @@ fn every_call_carries_the_fixed_flags_and_an_empty_hooks_dir() {
         .iter()
         .find_map(|a| a.strip_prefix("core.hooksPath="))
         .expect("pinned");
-    assert_eq!(fs::read_dir(hooks).expect("hooks dir exists").count(), 0);
+    assert_eq!(hooks, "/dev/null");
+    assert!(fs::read_dir(hooks).is_err(), "a hook could be in there");
 }
 
 #[test]
