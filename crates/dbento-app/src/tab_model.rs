@@ -165,6 +165,29 @@ pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. 
 pub const ROWS_BEFORE_COMMIT: &str = "These rows were loaded before your last commit. Saving is \
     off so no edit lands on the wrong row; copy what you typed, then run the table again.";
 
+/// Why rows take no save once the transaction they were loaded in has ended.
+pub const ROWS_FROM_BLOCK: &str = "These rows were loaded in a transaction that has ended. Saving \
+    is off so no edit lands on the wrong row; copy what you typed, then run the table again.";
+
+/// What the rows shown have outlived, so that their keys may name other rows by now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    /// This tab's own commit.
+    Commit,
+    /// The transaction they were loaded in.
+    Block,
+}
+
+impl Behind {
+    // Why the rows take no save, and what to do about it.
+    fn why(self) -> &'static str {
+        match self {
+            Behind::Commit => ROWS_BEFORE_COMMIT,
+            Behind::Block => ROWS_FROM_BLOCK,
+        }
+    }
+}
+
 /// How long after the runner's own word on an overdue Stop the tab does without it.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
@@ -948,9 +971,10 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
-    /// The rows shown were loaded before this tab's last commit, or may have been. Saving is off
-    /// until a run replaces them.
-    behind_commit: bool,
+    /// What the rows shown have outlived, or may have. Saving is off until a run replaces them.
+    behind: Option<Behind>,
+    /// The rows shown were loaded inside a transaction that has not ended yet.
+    rows_in_block: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
     /// A commit's re-run is waiting to start, and its grid stays where it is.
@@ -1217,7 +1241,8 @@ impl TabModel {
             panel_drafts: Vec::new(),
             append: None,
             kept_next: Vec::new(),
-            behind_commit: false,
+            behind: None,
+            rows_in_block: false,
             count_next: None,
             keep_next: false,
             count_carry: None,
@@ -1438,7 +1463,8 @@ impl TabModel {
         self.dropped = None;
         self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
         self.stale = false;
-        self.behind_commit = false;
+        self.behind = None;
+        self.rows_in_block = false;
         self.edits.clear();
         self.edit_history.clear();
         self.banner = None;
@@ -1762,6 +1788,36 @@ impl TabModel {
                 | Aftermath::Failed(_) => {}
             }
         }
+        // Rolled back or committed, the rows may have moved: a deferred trigger runs at COMMIT.
+        if std::mem::take(&mut self.rows_in_block) {
+            self.behind = Some(Behind::Block);
+            if self.banner.as_deref() == Some(txn::ROWS_IN_OPEN_TXN) {
+                self.banner = None;
+            }
+            self.say_block_rows();
+        }
+    }
+
+    // Tells that the browsed rows outlived their transaction, beside what is already said of its
+    // end.
+    fn say_block_rows(&mut self) {
+        if self.behind != Some(Behind::Block) || !self.ran_browse() {
+            return;
+        }
+        let said = self.notice.take().unwrap_or_default();
+        self.notice = Some(if said.is_empty() {
+            ROWS_FROM_BLOCK.to_owned()
+        } else if said.contains(ROWS_FROM_BLOCK) {
+            said
+        } else {
+            format!("{}. {ROWS_FROM_BLOCK}", said.trim_end_matches('.'))
+        });
+    }
+
+    // Rows began to arrive. Judged now, not when the run was asked for: an earlier run's report
+    // may have been on its way then, and Dbento's own BEGIN is reported only later.
+    fn note_block(&mut self) {
+        self.rows_in_block |= self.txn.open() || self.manual;
     }
 
     /// Whether a Stop, Commit or Roll back is on its way to the paused statement.
@@ -2410,6 +2466,7 @@ impl TabModel {
             Event::StatementStarted {
                 run_id, columns, ..
             } if run_id == self.run_id && self.append.is_some() => {
+                self.note_block();
                 let loaded = self.results.first().map(|r| r.store.columns());
                 if !loaded.is_some_and(|l| same_columns(l, &columns))
                     && let Some(append) = &mut self.append
@@ -2430,6 +2487,7 @@ impl TabModel {
                 columns,
                 writes,
             } if run_id == self.run_id => {
+                self.note_block();
                 self.mark_started(stmt);
                 let session_gen = self.session_gen;
                 let ledger = self.ledger.clone();
@@ -3530,9 +3588,9 @@ impl TabModel {
             self.target_pending = None;
             self.target_queued = false;
             // The change runs the browse itself, so staying must not.
-            let behind = std::mem::take(&mut self.behind_commit);
+            let behind = self.behind.take();
             self.stay(cx);
-            self.behind_commit = behind;
+            self.behind = behind;
         } else if on_its_way.is_some() {
             let held_back = self.loads_filtered();
             self.target_browse = next.browse().clone();
@@ -4267,14 +4325,14 @@ impl TabModel {
     }
 
     /// Editable, no save in flight, no question pending, and nothing executing: a running tab
-    /// qualifies only while its stream is parked (paused or at its cap). Never on rows older than
-    /// the tab's last commit, whose keys it may have moved. Staged edits aside.
+    /// qualifies only while its stream is parked (paused or at its cap). Never on rows that have
+    /// outlived what they were read from, whose keys may have moved. Staged edits aside.
     pub fn save_ready(&self) -> bool {
         // The field, not `running()`: a parked stream still holds its read lock, so `save`
         // stops it first.
         self.editable()
             && !self.stale
-            && !self.behind_commit
+            && self.behind.is_none()
             && self.save == SaveState::Idle
             && self.confirm.is_none()
             && (!self.running || self.paused.is_some() || self.parked_at_cap().is_some())
@@ -4284,13 +4342,10 @@ impl TabModel {
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
     /// is stopped and a running count cancelled first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        // The notice may be gone by the time the user tries.
-        if self.behind_commit && !self.edits.is_empty() {
-            self.notice = Some(ROWS_BEFORE_COMMIT.into());
-            cx.notify();
+        if self.edits.is_empty() || self.save != SaveState::Idle {
             return false;
         }
-        if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
+        if self.refuse_save(cx) || !self.can_save() {
             return false;
         }
         self.banner = None;
@@ -4310,6 +4365,35 @@ impl TabModel {
             self.save = SaveState::Stopping;
         } else {
             self.start_apply(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Why the staged edits may not be saved over the rows shown, or `None`: the connection is
+    /// fenced, the table's columns changed, the rows outlived what they were read from, or a
+    /// transaction is open.
+    pub fn save_refusal(&self) -> Option<&'static str> {
+        self.fence
+            .map(fence_text)
+            .or(self.stale.then_some(COLUMNS_BLOCKED))
+            .or(self.behind.map(Behind::why))
+            .or(self.txn_refusal())
+    }
+
+    // Says why Save is refused, if it is, since an earlier notice may be gone by the time the user
+    // tries. The fence has its own band, whose words must not outlast it here.
+    fn refuse_save(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(why) = self.save_refusal() else {
+            return false;
+        };
+        if self.fence.is_some() {
+            return true;
+        }
+        if self.stale || self.behind.is_some() {
+            self.notice = Some(why.into());
+        } else {
+            self.banner = Some(why.into());
         }
         cx.notify();
         true
@@ -4688,8 +4772,8 @@ impl TabModel {
     }
 
     fn start_apply(&mut self, cx: &mut Context<Self>) {
-        // A save stopping its stream when the fence landed ends here, its edits still staged.
-        if self.fence.is_some() {
+        // What came up while the save stopped its stream ends it here, its edits still staged.
+        if self.refuse_save(cx) {
             self.save = SaveState::Idle;
             return;
         }
@@ -4844,7 +4928,7 @@ impl TabModel {
                         }
                         // Also for a run started meanwhile, which may have read the rows before
                         // the commit: nothing tells.
-                        m.behind_commit = true;
+                        m.behind = Some(Behind::Commit);
                         // A table that waited for these edits shows now, in place of a re-run. One
                         // that something else holds back is asked about anew, without the edits.
                         if m.target_landed.is_some() {
@@ -5103,7 +5187,7 @@ impl TabModel {
     }
 
     // Gives up the table on its way for the one browsed, which stays unsaveable if it was
-    // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
+    // reloading, and runs again if its rows are behind. A tab with no session, as after
     // a disconnect, starts none for that. Rows that something holds stay as they are, with a
     // notice of what they lack, which is returned too.
     fn stay(&mut self, cx: &mut Context<Self>) -> Option<&'static str> {
@@ -5119,10 +5203,10 @@ impl TabModel {
         if self.holds_rows() {
             if reloading {
                 hint = Some(COLUMNS_BLOCKED);
-            } else if self.behind_commit && self.browse.is_some() {
-                hint = Some(ROWS_BEFORE_COMMIT);
+            } else if self.browse.is_some() {
+                hint = self.behind.map(Behind::why);
             }
-        } else if self.behind_commit
+        } else if self.behind.is_some()
             && self.runner.is_some()
             && let Some(state) = self.browse.clone()
         {
@@ -5379,7 +5463,8 @@ impl TabModel {
         self.first_rows.filter(|&(s, _)| s == stmt).map(|(_, t)| t)
     }
 
-    /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
+    /// How result 0 would continue; None unless this tab browses a stable-key target, its rows
+    /// have not outlived what they were read from, result 0
     /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, no
     /// Count or Export holds the session. Keyset also needs memory budget left, a cursor
     /// that `keyset_fits` and, sorted, a keyable sort; a browse that misses those says Skip,
@@ -5392,6 +5477,7 @@ impl TabModel {
             && self.save == SaveState::Idle
             && self.limits.max_rows.is_some()
             && !self.stale
+            && self.behind.is_none()
             && state.target().stable_key()
             && self.browse_result()
             && matches!(self.cap_view(0), Some(CapView::Ended { expired: Some(_) }))
