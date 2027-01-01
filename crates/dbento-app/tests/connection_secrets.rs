@@ -201,7 +201,7 @@ fn test_connection_during_a_rename_finds_the_passphrase_under_the_old_name(
 }
 
 /// A tunnelled connection with two jump hosts, so its form shows every kind of secret.
-const TUNNELLED: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
+pub const TUNNELLED: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
 
 type Secrets = Vec<Entity<InputState>>;
 

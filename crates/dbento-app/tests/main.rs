@@ -341,6 +341,7 @@ mod script_targets;
 mod scroll_areas;
 mod scroll_layout;
 mod scroll_servers;
+mod secret_undo;
 mod segmented_keys;
 mod segmented_look;
 mod session;
