@@ -21,7 +21,7 @@ const A: &str = "queries/a.sql";
 const REFUSAL: &str =
     "remote: potluck-reject secret_value refs/heads/main queries/a.sql password\n";
 
-pub(crate) fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
+fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
     let fx = team_fx("write");
     fx.local_commit(A, "select 2;\n");
     fx.teammate(A, "select 3;\n");

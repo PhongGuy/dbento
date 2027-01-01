@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::support::team::{TeamFx, TeamStarted, touch, write};
 use crate::support::{
@@ -24,10 +25,12 @@ use dbento_app::import_data;
 use dbento_app::palette::PaletteCommand;
 use dbento_app::query_tab::{QueryTabEvent, analyze_ask, commit_ask};
 use dbento_app::rename_secret::{Held, move_ask, waits_ask};
+use dbento_app::runner::Event;
 use dbento_app::shell::Shell;
+use dbento_app::tab_model::TabModel;
 use dbento_core::{
-    Edit, Engine, EnvTargets, MemoryEnvTargets, RelationKind, RelationRef, TargetDigest, Unguarded,
-    secret_renames,
+    Edit, Engine, EnvTargets, MemoryEnvTargets, RelationKind, RelationRef, SecretRename,
+    TargetDigest, Unguarded, secret_renames,
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -39,6 +42,8 @@ const T: &str =
     "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b');";
 /// Effect rounds to look for the question in; it opens within a few of the act that asks.
 const ROUNDS: usize = 50;
+/// How long work on another thread gets to show up.
+const LATE: Duration = Duration::from_millis(750);
 
 /// Presses Enter on the first frame that paints `button`. The app's own focus of the safe button
 /// is queued by that frame, so it has not run yet.
@@ -169,6 +174,17 @@ fn enter_keeps(
     }
 }
 
+/// Holds `same` to being true for a while: a yes that works on another thread lands late, and
+/// nothing tells that it is on its way.
+fn stays(cx: &mut TestAppContext, what: &str, mut same: impl FnMut() -> bool) {
+    let until = Instant::now() + LATE;
+    while Instant::now() < until {
+        cx.run_until_parked();
+        assert!(same(), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A question whose own act is out of a test's reach, asked as the app asks it.
 fn enter_answers_first(cx: &mut TestAppContext, spec: Ask) {
     let o = opened(cx, "", "", 0);
@@ -223,15 +239,15 @@ fn focus_editor(cx: &mut TestAppContext, o: &Opened) {
     cx.run_until_parked();
 }
 
-/// `sql` on a connection with `extra` asks, and Enter runs none of it.
-fn runs_nothing(cx: &mut TestAppContext, extra: &str, sql: &str) {
+/// `sql` on a connection with `extra` asks with `button`, and Enter runs none of it.
+fn runs_nothing(cx: &mut TestAppContext, extra: &str, sql: &str, button: &'static str) {
     let o = opened(cx, T, extra, 0);
     let m = o.model(cx);
     set_sql(cx, &o, sql);
     enter_keeps(
         cx,
         o.win,
-        "confirm-run",
+        button,
         |cx, q| {
             q.watch(cx, &m);
             q.click(cx, "run-all");
@@ -247,22 +263,103 @@ fn runs_nothing(cx: &mut TestAppContext, extra: &str, sql: &str) {
 
 #[gpui_kit::test]
 fn a_delete_without_where_does_not_run(cx: &mut TestAppContext) {
-    runs_nothing(cx, "", "DELETE FROM t");
+    runs_nothing(cx, "", "DELETE FROM t", "confirm-run");
 }
 
 #[gpui_kit::test]
 fn an_update_without_where_does_not_run(cx: &mut TestAppContext) {
-    runs_nothing(cx, "", "UPDATE t SET name = 'z'");
+    runs_nothing(cx, "", "UPDATE t SET name = 'z'", "confirm-run");
 }
 
 #[gpui_kit::test]
 fn a_drop_does_not_run(cx: &mut TestAppContext) {
-    runs_nothing(cx, "", "DROP TABLE t");
+    runs_nothing(cx, "", "DROP TABLE t", "confirm-run");
 }
 
 #[gpui_kit::test]
 fn a_production_write_does_not_run(cx: &mut TestAppContext) {
-    runs_nothing(cx, "color = \"red\"", "DELETE FROM t WHERE id = 1");
+    let sql = "DELETE FROM t WHERE id = 1";
+    runs_nothing(cx, "color = \"red\"", sql, "confirm-run");
+}
+
+#[gpui_kit::test]
+fn a_write_on_a_connection_that_confirms_writes_does_not_run(cx: &mut TestAppContext) {
+    let sql = "UPDATE t SET name = 'z' WHERE id = 1";
+    runs_nothing(cx, "confirm_writes = true", sql, "confirm-run-all");
+}
+
+/// A run that waits for an answer asks `analyze` or `commits_open` in place of its own question,
+/// since SQLite raises neither. A yes still reaches the waiting DELETE; Enter lets none through.
+fn the_runs_question_runs_nothing(
+    cx: &mut TestAppContext,
+    analyze: bool,
+    commits_open: Option<u64>,
+    says: &str,
+) {
+    const SQL: &str = "DELETE FROM t";
+    let o = opened(cx, T, "", 0);
+    let m = o.model(cx);
+    let tell = |cx: &mut App, event: Event| {
+        m.update(cx, |m: &mut TabModel, cx| {
+            m.apply(event);
+            cx.notify();
+        })
+    };
+    enter_keeps(
+        cx,
+        o.win,
+        "confirm-run",
+        |cx, q| {
+            o.run(cx, SQL);
+            wait_real(cx, "the run's own question", |cx| {
+                present(cx, o.win, "confirm-run")
+            });
+            let (run_id, stmt) = m.read_with(cx, |m, _| {
+                let asked = m.confirm().unwrap();
+                (asked.run_id, asked.stmt)
+            });
+            // The tab drops its question unanswered, while the runner goes on waiting for one.
+            cx.update(|cx| tell(cx, Event::RunDone { run_id }));
+            wait_real(cx, "the own question to close", |cx| {
+                !present(cx, o.win, "confirm-dialog")
+            });
+            q.act(cx, |_, cx| {
+                tell(
+                    cx,
+                    Event::NeedsConfirm {
+                        run_id,
+                        stmt,
+                        sql: SQL.into(),
+                        kinds: vec![Unguarded::DeleteWithoutWhere],
+                        analyze,
+                        write: None,
+                        commits_open,
+                    },
+                )
+            });
+            if q.first.is_none() {
+                let detail = label_of(cx, o.win, "confirm-detail").unwrap();
+                assert!(detail.contains(says), "{detail}");
+            }
+        },
+        |cx, when| {
+            // The runner takes commands in order, so a DELETE let through has run before this.
+            o.run(cx, "SELECT 1");
+            o.idle(cx);
+            assert_eq!(o.fx.count("SELECT count(*) FROM t"), 2, "{when}");
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn a_run_asking_to_commit_the_open_transaction_does_not_go_on(cx: &mut TestAppContext) {
+    let says = dbento_app::txn::commits_text(2);
+    the_runs_question_runs_nothing(cx, false, Some(2), &says);
+}
+
+#[gpui_kit::test]
+fn a_run_asking_for_analyze_does_not_go_on(cx: &mut TestAppContext) {
+    the_runs_question_runs_nothing(cx, true, None, "ANALYZE executes the statement");
 }
 
 #[gpui_kit::test]
@@ -411,8 +508,9 @@ fn leaving_keeps_txn(cx: &mut TestAppContext, act: Way) {
         },
         |cx, when| {
             assert_eq!(txn_prompts::tabs(cx, &o), 1, "{when}");
-            let open = m.read_with(cx, |m, _| m.txn().open());
-            assert!(open, "{when}: the transaction stays open");
+            // An end under way shows before the runner has carried it out.
+            let txn = m.read_with(cx, |m, _| (m.txn().open(), m.txn().ending_commit()));
+            assert_eq!(txn, (true, None), "{when}: the transaction stays open");
             assert_eq!(txn_prompts::rows(&o), 1, "{when}");
         },
     );
@@ -468,7 +566,7 @@ fn a_secret_is_not_allowed_to_a_new_target(cx: &mut TestAppContext) {
         s.win,
         "env-retarget-confirm",
         |cx, q| q.click(cx, "connect-error-retarget"),
-        |_, when| assert_eq!(targets.trusted(VAR).unwrap().len(), 1, "{when}"),
+        |cx, when| stays(cx, when, || targets.trusted(VAR).unwrap().len() == 1),
     );
 }
 
@@ -856,23 +954,38 @@ fn an_import_is_not_committed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_import_questions_answer_no_on_their_first_frame(cx: &mut TestAppContext) {
+fn the_production_import_question_answers_no(cx: &mut TestAppContext) {
     let rel = RelationRef::new("main", "t");
     enter_answers_first(cx, import_data::production_ask("lite", &rel));
-    enter_answers_first(cx, import_data::commit_ask(&rel, 1, Some("lite")));
 }
 
 #[gpui_kit::test]
-fn the_renamed_secret_questions_answer_keep_on_their_first_frame(cx: &mut TestAppContext) {
+fn the_import_commit_question_answers_no(cx: &mut TestAppContext) {
+    let rel = RelationRef::new("main", "t");
+    enter_answers_first(cx, import_data::commit_ask(&rel, 1, Some("lite")));
+}
+
+fn renames() -> Vec<SecretRename> {
     let pg = rename_secret::pg;
     let (old, new) = (pg("a", "x", "x", ""), pg("b", "x", "y", ""));
-    let renames = secret_renames(&rename_secret::at_w(&old), &rename_secret::at_w(&new));
+    secret_renames(&rename_secret::at_w(&old), &rename_secret::at_w(&new))
+}
+
+#[gpui_kit::test]
+fn the_renamed_secret_question_answers_keep(cx: &mut TestAppContext) {
     let held = Held {
         password: true,
         ..Held::default()
     };
-    enter_answers_first(cx, move_ask(&renames[0], held));
-    enter_answers_first(cx, waits_ask(&renames, &[], &rename_secret::unavailable()));
+    enter_answers_first(cx, move_ask(&renames()[0], held));
+}
+
+#[gpui_kit::test]
+fn the_waiting_secret_question_answers_not_now(cx: &mut TestAppContext) {
+    enter_answers_first(
+        cx,
+        waits_ask(&renames(), &[], &rename_secret::unavailable()),
+    );
 }
 
 #[gpui_kit::test]
@@ -951,7 +1064,8 @@ fn the_open_transactions_own_buttons_wait_for_a_click(cx: &mut TestAppContext) {
     let o = txn_prompts::open_txn(cx);
     let m = o.model(cx);
     enter_leaves_up(cx, o.win, "txn-commit");
-    assert!(m.read_with(cx, |m, _| m.txn().open()));
+    let txn = m.read_with(cx, |m, _| (m.txn().open(), m.txn().ending_commit()));
+    assert_eq!(txn, (true, None), "no end is under way");
     assert_eq!(txn_prompts::rows(&o), 1, "nothing is committed");
 }
 
@@ -985,6 +1099,20 @@ fn an_ai_write_is_not_approved_on_the_first_frame(cx: &mut TestAppContext) {
     let _watch = cx.update(|cx| cx.observe(&s.shell, move |_, cx| look.look(cx)));
     approvals::tick(cx);
     wait_real(cx, "Enter on the first frame", |_| first.pressed.get());
+    assert!(present(cx, s.win, "approval-dialog"), "it still asks");
+    assert!(!approvals::store(&s).answered(r.id()).unwrap());
+}
+
+#[gpui_kit::test]
+fn an_ai_write_is_not_approved_from_its_reason(cx: &mut TestAppContext) {
+    let s = started(cx, approvals::TOML);
+    let r = approvals::file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 1);
+    approvals::tick(cx);
+    support::click_id(cx, s.win, "approval-reason");
+    cx.update_window(s.win, |_, w, cx| w.input("looks fine", cx))
+        .unwrap();
+    press_enter(cx, s.win);
+    approvals::tick(cx);
     assert!(present(cx, s.win, "approval-dialog"), "it still asks");
     assert!(!approvals::store(&s).answered(r.id()).unwrap());
 }

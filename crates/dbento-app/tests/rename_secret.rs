@@ -203,7 +203,7 @@ pub(crate) struct App {
     _fx: support::Fx,
     _files: tempfile::TempDir,
     pub(crate) win: AnyWindowHandle,
-    pub(crate) shell: Entity<dbento_app::shell::Shell>,
+    shell: Entity<dbento_app::shell::Shell>,
     store: Arc<dyn SecretStore>,
     pins: std::cell::RefCell<std::collections::HashMap<String, dbento_core::SecretPin>>,
 }
@@ -511,7 +511,7 @@ fn a_move_holds_only_while_the_file_still_says_what_was_asked() {
     );
 }
 
-pub(crate) fn asked(cx: &mut TestAppContext, a: &App, from: &str) {
+fn asked(cx: &mut TestAppContext, a: &App, from: &str) {
     let lead = format!("{from} was renamed");
     wait_real(cx, "the question", |cx| {
         label_of(cx, a.win, "confirm-detail").is_some_and(|d| d.starts_with(&lead))
@@ -2332,7 +2332,7 @@ pub(crate) fn shared(store: Broken) -> (Arc<Broken>, Arc<dyn SecretStore>) {
 }
 
 /// Waits for the question about passwords that could not be moved yet; its text.
-pub(crate) fn waiting(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
+fn waiting(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
     wait_real(cx, "the waiting question", |cx| {
         present(cx, win, "rename-waits-retry")
     });
