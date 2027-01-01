@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::persist::{self, ChangeQueue};
-use crate::quit_save::report;
+use crate::quit_save::{after_close, report};
 use crate::shell::Shell;
 use crate::update_failure::{self, AtStart, FailedUpdate};
 use crate::{exit, settings_store, ui};
@@ -1223,7 +1223,7 @@ pub fn quit_install(cx: &mut App) {
     }) else {
         return;
     };
-    let closed = cx.windows().is_empty() && exit::signalled().is_none();
+    let closed = after_close(cx);
     // Windows ends an installer that is still running when the user signs out, which leaves a
     // broken app.
     if !closed && prepared.runs_installer() {

@@ -1,7 +1,7 @@
 //! A copy of the title bar's minimise, maximise and close buttons, drawn over the kit's own.
-//! The kit's carry no accessibility role or name, so the copy is what assistive technology
-//! sees; while a dialog is open it is painted above every dialog layer, since the kit's
-//! backdrop covers the whole window, title bar included.
+//! The kit's have a role and a name but no accessibility id, which the copy adds; while a
+//! dialog is open it is painted above every dialog layer, since the kit's backdrop covers the
+//! whole window, title bar included.
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, TITLE_BAR_HEIGHT, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;

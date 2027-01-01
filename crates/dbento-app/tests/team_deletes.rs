@@ -20,7 +20,7 @@ fn ask(cx: &mut TestAppContext, fx: &TeamFx, s: &TeamStarted) {
 }
 
 /// The app on a folder whose two queries went missing, showing the question.
-fn asked(cx: &mut TestAppContext, fx: &TeamFx) -> TeamStarted {
+pub(crate) fn asked(cx: &mut TestAppContext, fx: &TeamFx) -> TeamStarted {
     fx.local_commit("queries/b.sql", "select 2;\n");
     let s = team_started(cx, fx);
     wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);

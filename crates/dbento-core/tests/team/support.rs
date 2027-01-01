@@ -658,10 +658,33 @@ fn alone_with(env: &[(&str, OsString)], work: impl FnOnce()) {
     if name == "main" || std::env::var_os(ALONE).is_some() {
         return work();
     }
-    let out = Command::new(std::env::current_exe().expect("test binary"))
+    let mut run = Command::new(std::env::current_exe().expect("test binary"));
+    run.envs(env.iter().map(|(name, value)| (name, value)))
+        .env(ALONE, "1");
+    passes(run, name);
+}
+
+/// Runs `work`, the body of the test `name` in `module`, in a process of its own under `umask`. The
+/// umask belongs to the whole process, so the one all tests share keeps its own.
+#[cfg(unix)]
+pub fn alone_with_umask(umask: &str, module: &str, name: &str, work: impl FnOnce()) {
+    const UMASK: &str = "DBENTO_TEAM_TEST_UMASK";
+    if std::env::var_os(UMASK).is_some() {
+        return work();
+    }
+    // The harness leaves out the crate's name.
+    let module = module.split_once("::").expect("a module").1;
+    let mut run = Command::new("sh");
+    run.args(["-c", "umask \"$0\" && exec \"$@\"", umask])
+        .arg(std::env::current_exe().expect("test binary"))
+        .env(UMASK, umask);
+    passes(run, &format!("{module}::{name}"));
+}
+
+/// Has `run`, which starts this test binary, run just the test `name`, which has to pass.
+fn passes(mut run: Command, name: &str) {
+    let out = run
         .args(["--exact", name, "--nocapture"])
-        .envs(env.iter().map(|(name, value)| (name, value)))
-        .env(ALONE, "1")
         .output()
         .expect("test binary runs");
     let text = String::from_utf8_lossy(&out.stdout);

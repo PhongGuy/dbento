@@ -9,7 +9,7 @@ unmaintained = "all"
 # pulls it in; drop an entry once that parent moves off the crate.
 ignore = [
     { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar: testcontainers 0.27 (via testcontainers-modules 0.15, test harness only) unpacks image layers with it" },
-    { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro used by gpui-component 1.0 and pulp (image's exr decoder)" },
+    { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro used by gpui-component and pulp (image's exr decoder)" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: GPUI (gpui and gpui_renderer_wgpu 0.3) reads fonts with it directly and through fontdb" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },

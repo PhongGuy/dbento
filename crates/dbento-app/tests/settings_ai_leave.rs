@@ -4,9 +4,11 @@ use crate::settings_ai::{field, mine, open_ai, policy};
 use crate::settings_ai_stale::{CHANGED, TOML, error, focus, outside, rows, text};
 use crate::support::crash_child::until;
 use crate::support::{Started, click_id, present, started};
-use dbento_app::quit_save::KEEP_LIMIT;
+use dbento_app::app::AppPaths;
+use dbento_app::quit_save::SESSION_LIMIT;
 use dbento_app::settings_dialog::SettingsView;
 use dbento_app::settings_index::SettingsPage;
+use dbento_app::settings_store;
 use dbento_core::Limit;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -54,7 +56,7 @@ fn cell_cut_locked(s: &Started) -> bool {
 fn quit(cx: &mut TestAppContext, landed: impl Fn() -> bool) {
     let start = Instant::now();
     cx.quit();
-    if start.elapsed() >= KEEP_LIMIT {
+    if start.elapsed() >= SESSION_LIMIT {
         until("the edits a quit left behind", landed);
     }
 }
@@ -208,6 +210,21 @@ fn a_quit_never_writes_a_limit_without_the_lock(cx: &mut TestAppContext) {
     cx.quit();
     assert!(start.elapsed() < Duration::from_secs(5), "the quit's limit");
     assert_eq!(text(&s), before);
+}
+
+// The window is still open, as when a session ends, which leaves no time to wait for the lock.
+#[gpui_kit::test]
+fn a_held_ai_lock_never_costs_a_quit_the_settings(cx: &mut TestAppContext) {
+    let (s, _view) = typed(cx, "1200");
+    let before = text(&s);
+    let held = std::fs::File::create(policy(&s).with_file_name("ai_policy.json.lock")).unwrap();
+    held.lock().unwrap();
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 15));
+    cx.quit();
+    let saved = std::fs::read_to_string(AppPaths::in_dir(s.files.path()).settings);
+    assert!(saved.is_ok_and(|s| s.contains("15")), "the setting is lost");
+    assert_eq!(text(&s), before, "no limit without the lock");
 }
 
 #[gpui_kit::test]

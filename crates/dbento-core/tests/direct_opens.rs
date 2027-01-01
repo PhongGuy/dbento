@@ -90,8 +90,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "dbento-core/src/git/land.rs",
-        1,
-        "a new copy in a new folder of the git dir",
+        2,
+        "a new copy in a new folder of the git dir, and the folder that holds those",
     ),
     (
         "dbento-core/src/git/left_out.rs",

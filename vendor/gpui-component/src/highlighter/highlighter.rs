@@ -50,7 +50,7 @@ const MAX_SCRATCH_CAPTURES: usize = 16 * 1024;
 
 /// A compiled tree-sitter highlight query with pre-interned capture names and
 /// per-pattern metadata, shared across injection layers of the same language.
-struct CompiledHighlightQuery {
+pub(crate) struct CompiledHighlightQuery {
     query: Query,
     capture_names: Vec<SharedString>,
     allow_overlap_patterns: Vec<bool>,
@@ -278,7 +278,7 @@ pub(crate) struct CombinedMatchEntry {
 }
 
 impl CompiledHighlightQuery {
-    fn new(query: Query) -> Self {
+    pub(super) fn new(query: Query) -> Self {
         let capture_names = query
             .capture_names()
             .iter()
@@ -1775,25 +1775,9 @@ impl SyntaxHighlighter {
         language_name: &str,
         query_cache: &mut HashMap<SharedString, Arc<CompiledHighlightQuery>>,
     ) -> Option<(SharedString, Arc<CompiledHighlightQuery>)> {
-        let config = LanguageRegistry::singleton().language(language_name)?;
-        if let Some(query) = query_cache.get(&config.name) {
-            return Some((config.name, query.clone()));
-        }
-
-        let grammar = LanguageRegistry::singleton().grammar(language_name).ok()?;
-        let query = match Query::new(&grammar, &config.highlights) {
-            Ok(query) => Arc::new(CompiledHighlightQuery::new(query)),
-            Err(error) => {
-                tracing::error!(
-                    "failed to build injection query for {:?}: {:?}",
-                    config.name,
-                    error
-                );
-                return None;
-            }
-        };
-        query_cache.insert(config.name.clone(), query.clone());
-        Some((config.name, query))
+        let (name, query) = LanguageRegistry::singleton().highlight_query(language_name)?;
+        let query = query_cache.entry(name.clone()).or_insert(query).clone();
+        Some((name, query))
     }
 
     #[allow(clippy::type_complexity)]
@@ -1924,9 +1908,8 @@ impl SyntaxHighlighter {
         let mut old_non_combined: HashMap<(SharedString, LayerRangesKey), usize> =
             HashMap::with_capacity(old_layers.len());
         let mut old_combined: HashMap<SharedString, usize> = HashMap::new();
-        // Query objects are relatively expensive. Reuse one Arc per language
-        // from the previous parse and compile only languages present in this
-        // document, rather than eagerly retaining every registered grammar.
+        // Reuse one query per language from the previous parse. The registry
+        // compiles the others when a match first needs them.
         let mut highlight_queries: HashMap<SharedString, Arc<CompiledHighlightQuery>> =
             HashMap::new();
         for (ix, layer) in old_layers.iter().enumerate() {
@@ -3919,6 +3902,28 @@ mod tests {
         );
     }
 
+    /// Component tags in TSX get the type colour, not the variable colour
+    /// (#5010); lowercase tags stay tags.
+    #[test]
+    #[cfg(feature = "tree-sitter-tsx")]
+    fn test_tsx_component_tags_are_types() {
+        let mut highlighter = SyntaxHighlighter::new("tsx");
+        let code = "const a = <div><Banner x={1} /><Menu.Item>t</Menu.Item></div>;\n";
+        let rope = Rope::from(code);
+        highlighter.update(None, &rope, None);
+        let items = highlighter.match_styles(0..rope.len());
+        let name_at = |needle: &str| {
+            let start = code.find(needle).unwrap();
+            items
+                .iter()
+                .find(|item| item.range.start == start)
+                .map(|item| item.name.to_string())
+        };
+        assert_eq!(name_at("Banner").as_deref(), Some("type"));
+        assert_eq!(name_at("Menu.Item").as_deref(), Some("type"));
+        assert_eq!(name_at("div").as_deref(), Some("tag"));
+    }
+
     #[test]
     fn test_plain_text_never_parses() {
         // "text" has no grammar, the highlighter shouldn't parse.
@@ -4580,6 +4585,36 @@ $x = 1;
                 "closing tag {} at byte {} should be highlighted",
                 tag, pos
             );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_embedded_templates_inject_their_own_language() {
+        for (lang, code, embedded) in [
+            (
+                "erb",
+                "<% unless admin? %><b>Hi</b><% end %>",
+                ["html", "ruby"],
+            ),
+            (
+                "ejs",
+                "<% if (admin) { %><b>Hi</b><% } %>",
+                ["html", "javascript"],
+            ),
+        ] {
+            let mut highlighter = SyntaxHighlighter::new(lang);
+            highlighter.update(None, &Rope::from_str(code), None);
+            let mut languages = highlighter
+                .injection_layers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|layer| layer.language_name.to_string())
+                .collect::<Vec<_>>();
+            languages.sort();
+            languages.dedup();
+            assert_eq!(languages, embedded, "{lang}");
         }
     }
 

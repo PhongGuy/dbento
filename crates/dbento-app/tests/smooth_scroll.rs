@@ -11,6 +11,8 @@ use dbento_app::results_pane::ResultsPane;
 use dbento_app::settings::Settings;
 use dbento_app::tab_model::TabModel;
 use gpui_kit::Focusable as _;
+use gpui_kit::component::Theme;
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -59,6 +61,11 @@ struct Grid {
 /// A 1,000-row result parked at its cap (nothing streams), drawn under a probe. Loading on
 /// scroll is off, so the end stays where it is when the grid reaches it.
 fn grid(cx: &mut TestAppContext) -> Grid {
+    grid_of(cx, MANY)
+}
+
+/// [`grid`] over the rows of `sql`, which has more than 1,000.
+fn grid_of(cx: &mut TestAppContext, sql: &str) -> Grid {
     support::init(cx);
     support::init_tokio(cx);
     let fx = support::fixture("", "");
@@ -76,7 +83,7 @@ fn grid(cx: &mut TestAppContext) -> Grid {
     model.update(cx, |m, cx| {
         m.set_max_rows(Some(1_000));
         m.set_load_on_scroll(false);
-        m.run(MANY.into(), cx);
+        m.run(sql.into(), cx);
     });
     support::wait_real(cx, "the park at the cap", |cx| {
         model.read_with(cx, |m, _| m.parked_at_cap().is_some())
@@ -368,4 +375,79 @@ fn a_key_press_in_the_middle_of_the_motion_keeps_the_selection_in_view(cx: &mut 
         top >= px(0.),
         "the selected row ended above the view: top {top:?}"
     );
+}
+
+/// The grid with a bar that shows only while the user scrolls.
+fn grid_with_a_hiding_bar(cx: &mut TestAppContext) -> Grid {
+    let g = grid(cx);
+    cx.update(|cx| Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+    frames(cx, &g, 2);
+    g
+}
+
+#[gpui_kit::test]
+fn an_eased_notch_shows_the_scrollbar(cx: &mut TestAppContext) {
+    let g = grid_with_a_hiding_bar(cx);
+    support::press_track(cx, g.win, "result-grid");
+    assert_eq!(offset(cx, &g), px(0.), "no bar before the user scrolls");
+    support::notch_over(cx, g.win, "result-grid");
+    support::press_track(cx, g.win, "result-grid");
+    let there = offset(cx, &g);
+    assert!(there < px(-10_000.), "the track took no press: {there:?}");
+}
+
+#[gpui_kit::test]
+fn notches_that_show_the_scrollbar_travel_three_lines_each(cx: &mut TestAppContext) {
+    let g = grid_with_a_hiding_bar(cx);
+    let line = line_height(cx, &g);
+    support::notch_over(cx, g.win, "result-grid");
+    frames(cx, &g, 20);
+    assert_eq!(offset(cx, &g), line * -3.0);
+    support::notch_over(cx, g.win, "result-grid");
+    frames(cx, &g, 3);
+    let y = offset(cx, &g);
+    assert!(y < line * -3.0 && y > line * -6.0, "not part-way: {y:?}");
+    support::notch_over(cx, g.win, "result-grid");
+    frames(cx, &g, 20);
+    assert_eq!(offset(cx, &g), line * -9.0);
+}
+
+#[gpui_kit::test]
+fn a_trackpad_scroll_shows_the_scrollbar(cx: &mut TestAppContext) {
+    let g = grid_with_a_hiding_bar(cx);
+    wheel(cx, &g, ScrollDelta::Pixels(point(px(0.), px(-40.))));
+    assert_eq!(offset(cx, &g), px(-40.));
+    support::press_track(cx, g.win, "result-grid");
+    let there = offset(cx, &g);
+    assert!(there < px(-10_000.), "the track took no press: {there:?}");
+}
+
+#[gpui_kit::test]
+fn a_sideways_scroll_shows_the_bar_at_the_bottom(cx: &mut TestAppContext) {
+    let columns: Vec<String> = (0..60).map(|n| format!("x AS c{n}")).collect();
+    let g = grid_of(
+        cx,
+        &MANY.replace(
+            "SELECT x FROM",
+            &format!("SELECT {} FROM", columns.join(", ")),
+        ),
+    );
+    cx.update(|cx| Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+    frames(cx, &g, 2);
+    let x = |cx: &mut TestAppContext| {
+        g.probe.read_with(cx, |p, cx| {
+            let table = p.pane.read(cx).table().read(cx);
+            table.horizontal_scroll_handle.offset().x
+        })
+    };
+    wheel(cx, &g, ScrollDelta::Pixels(point(px(-40.), px(0.))));
+    assert_eq!(x(cx), px(-40.));
+    cx.update_window(g.win, |_, w, cx| {
+        let area = w.find("result-grid").bounds();
+        let at = point(area.size.width * 0.75, area.size.height - px(6.));
+        w.click_at("result-grid", at, cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    assert!(x(cx) < px(-1_000.), "the track took no press: {:?}", x(cx));
 }

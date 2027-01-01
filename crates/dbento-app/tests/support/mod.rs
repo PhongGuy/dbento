@@ -10,9 +10,13 @@ use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, MouseMoveEvent, ScrollDelta, ScrollEvent,
+    TestAppContext, size,
+};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// gpui-kit with the Dbento theme and reduced motion; every test window starts here.
 pub fn init(cx: &mut TestAppContext) {
@@ -1691,4 +1695,67 @@ impl Drop for Shut {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
     }
+}
+
+/// One wheel notch of three lines down over the centre of `id`. The clock moves on before the
+/// frame that follows, as it does between an event and its frame in a real window.
+pub fn notch_over(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {
+    let clock = cx.executor();
+    cx.update_window(win, |_, w, cx| {
+        let at = w.find(id).bounds().center();
+        w.dispatch_event(mouse_move(at), cx);
+        w.dispatch_event(
+            ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        clock.advance_clock(Duration::from_millis(7));
+    })
+    .unwrap();
+}
+
+/// Presses the vertical scrollbar's track three quarters down `id`. Only a bar that shows takes
+/// the press, so whether the content jumps says whether the bar was there.
+pub fn press_track(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        let area = w.find(id).bounds();
+        let at = point(area.right() - px(6.), area.top() + area.size.height * 0.75);
+        w.dispatch_event(mouse_move(at), cx);
+        w.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+fn mouse_move(position: gpui_kit::Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+    MouseMoveEvent {
+        position,
+        pressed_button: None,
+        modifiers: Default::default(),
+    }
+    .to_platform_input()
 }

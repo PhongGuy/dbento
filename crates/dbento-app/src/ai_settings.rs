@@ -139,7 +139,7 @@ impl std::error::Error for AiEditError {
 static EDIT_LOCK: Mutex<u64> = Mutex::new(0);
 
 // How long an edit waits for another process that writes the policy.
-const LOCK_WAIT: Duration = Duration::from_secs(1);
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 // One for the whole app, so a disk that does not answer hangs at most one thread.
 static LOCKER: LazyLock<Locker> = LazyLock::new(Locker::default);
@@ -458,9 +458,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_edit_outwaits_another_window_that_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let locker = Locker::with_try(move |path| {
+            if start.elapsed() < Duration::from_millis(1500) {
+                return Ok(None);
+            }
+            crate::file_lock::try_take(path)
+        });
+        let got = keep_others_out(&locker, &dir.path().join("ai_policy.json"));
+        assert!(got.is_ok(), "{:?}", got.err());
+    }
+
+    #[test]
+    fn a_quit_outlasts_one_wait_for_the_lock() {
+        assert!(LOCK_WAIT < crate::quit_save::CLOSED_LIMIT);
+    }
+
+    #[test]
     fn a_disk_that_does_not_answer_about_the_lock_refuses_the_edit() {
         let silent = Locker::with_try(|_| {
-            std::thread::sleep(LOCK_WAIT * 2);
+            std::thread::sleep(LOCK_WAIT + Duration::from_secs(1));
             Ok(None)
         });
         let got = keep_others_out(&silent, Path::new("/s/ai_policy.json"));

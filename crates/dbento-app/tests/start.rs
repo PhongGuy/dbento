@@ -74,3 +74,28 @@ fn the_start_task_resolves_to_the_open_window_and_its_shell(cx: &mut TestAppCont
         "the window's root holds the resolved shell"
     );
 }
+
+/// An empty window's content.
+struct Blank;
+impl gpui_kit::Render for Blank {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        gpui_kit::div()
+    }
+}
+
+// Dropping the kit's task doesn't keep its window from opening, so nothing may rely on that.
+#[gpui_kit::test]
+fn a_dropped_open_window_task_still_opens_its_window(cx: &mut TestAppContext) {
+    support::init(cx);
+    cx.update(|cx| {
+        drop(gpui_kit::open_window(Default::default(), cx, |_, cx| {
+            cx.new(|_| Blank)
+        }))
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+}

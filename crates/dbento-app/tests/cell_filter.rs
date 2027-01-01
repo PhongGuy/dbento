@@ -280,6 +280,11 @@ fn a_long_cell_menu_fits_a_short_window(cx: &mut TestAppContext) {
             menu.top() >= gpui_kit::px(0.) && menu.bottom() <= height,
             "{menu:?} in a {height:?} window"
         );
+        assert!(
+            menu.size.height > height * 0.75,
+            "the menu stops at {:?} of {height:?}",
+            menu.size.height
+        );
     })
     .unwrap();
 }

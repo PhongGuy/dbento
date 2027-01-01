@@ -27,14 +27,14 @@ use gpui_kit::{
 };
 
 // `lite` is production through its red tag; `calm` is untagged.
-const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"l.db\"\ncolor = \"red\"\n\n[connections.calm]\nengine = \"sqlite\"\npath = \"c.db\"\n";
+pub(crate) const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"l.db\"\ncolor = \"red\"\n\n[connections.calm]\nengine = \"sqlite\"\npath = \"c.db\"\n";
 
-fn store(s: &Started) -> ApprovalStore {
+pub(crate) fn store(s: &Started) -> ApprovalStore {
     ApprovalStore::open(&AppPaths::in_dir(s.files.path()).approvals).unwrap()
 }
 
 /// Files a request for this workspace, `age_s` seconds old.
-fn file(
+pub(crate) fn file(
     s: &Started,
     conn: &str,
     sql: &str,
@@ -54,7 +54,7 @@ fn file(
     r
 }
 
-fn tick(cx: &mut TestAppContext) {
+pub(crate) fn tick(cx: &mut TestAppContext) {
     cx.executor().advance_clock(APPROVAL_POLL);
     cx.run_until_parked();
 }
