@@ -21,7 +21,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{
+    ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu,
+};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, h_flex, resizable_panel,
@@ -2926,13 +2928,22 @@ impl Render for QueryTab {
             .test_support()
             .size_full()
             // The kit's menu stays enabled so a right-click still moves the caret, but its builder
-            // is empty: the wrapper's menu replaces the kit's LSP items.
+            // is empty: a right-click goes on to the wrapper's menu.
             .child(
                 Editor::new(&self.editor)
                     .bordered(false)
                     .h_full()
                     .context_menu(|menu, _, _| menu),
             )
+            // The menu key stops at the editor while the kit's menu is enabled, empty or not, so
+            // that menu is off until this key has reached the wrapper's.
+            .capture_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
+                let editor = this.editor.clone();
+                editor.update(cx, |e, _| e.set_context_menu_enabled(false));
+                window.defer(cx, move |_, cx| {
+                    editor.update(cx, |e, _| e.set_context_menu_enabled(true));
+                });
+            }))
             // The popup's keys are caught on the way down, before the editor moves its caret.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 this.popup_key(window, cx, |p, _, cx| p.select_by(-1, cx))
