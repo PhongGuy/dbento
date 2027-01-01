@@ -194,11 +194,33 @@ fn typed() -> String {
     format!("SELECT '{}'", "x".repeat(2_000_000))
 }
 
+/// How far the write of the only draft in a folder is.
+#[derive(Debug, PartialEq)]
+enum Written {
+    Nothing,
+    /// Its temporary file is there.
+    Part,
+    Whole,
+}
+fn written(drafts: &Path) -> Written {
+    let Ok(files) = std::fs::read_dir(drafts) else {
+        return Written::Nothing;
+    };
+    let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let names: Vec<_> = names.filter(|n| !n.ends_with(".lock")).collect();
+    match names.iter().any(|n| n.ends_with(".json")) {
+        true => Written::Whole,
+        false if names.is_empty() => Written::Nothing,
+        false => Written::Part,
+    }
+}
+
 #[test]
 fn child_that_types_and_crashes() {
     let Some((dir, paths)) = child("child_that_types_and_crashes") else {
         return;
     };
+    let drafts = paths.drafts.clone();
     app(&dir.clone(), &paths, async move |win, shell, cx| {
         cx.update_window(win, |_, w, cx| {
             shell.update(cx, |s, cx| s.open_connection(0, w, cx));
@@ -206,12 +228,20 @@ fn child_that_types_and_crashes() {
             tab.update(cx, |t, cx| t.set_sql(&typed(), w, cx));
         })
         .unwrap();
+        let tick = Duration::from_millis(1);
         // The state write of the new tab ends first; the next one is the draft's.
-        for idle in [false, true] {
-            while (in_flight() == 0) == idle {
-                let tick = Duration::from_millis(1);
-                cx.background_executor().timer(tick).await;
+        while in_flight() > 0 {
+            cx.background_executor().timer(tick).await;
+        }
+        // A slow machine may look only when that write is over, and then its file tells of it.
+        loop {
+            let before = written(&drafts);
+            if in_flight() > 0 || before == Written::Whole {
+                break;
             }
+            let uncounted = before == Written::Part && written(&drafts) == Written::Part;
+            assert!(!uncounted, "a write is under way and nothing waits for it");
+            cx.background_executor().timer(tick).await;
         }
         crashing(&dir);
         panic!("canary-payload");
@@ -222,6 +252,7 @@ fn child_that_types_and_crashes() {
 fn a_draft_whose_write_has_begun_is_whole() {
     let f = folders();
     let ended = f.run("crash_writes", "child_that_types_and_crashes");
+    assert!(ended.after_crash.is_some(), "{}", ended.out);
     let ws = std::fs::canonicalize(f.path().join("canary-ws")).unwrap();
     let drafts = Drafts::new(f.paths().drafts).load(&ws);
     assert_eq!(drafts.len(), 1, "{}", ended.out);
