@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use dbento_core::export::{
     ExportCut, ExportFormatKind, ExportOptions, ExportWriter, RowView, RowWritten,
 };
-use dbento_core::{Engine, LandError, Landing, Over, busy_hint};
+use dbento_core::{Engine, LandError, Landing, Over, TempRecords, busy_hint};
 
 use crate::labels::group_digits;
 use crate::results::ResultStore;
@@ -312,12 +312,13 @@ impl Failed {
 /// Every shown row of `store`, all loaded ones without a filter, as `format`, CSV and TSV formula
 /// cells escaped when `escape_formulas` asks, through a [`Landing`], so a reader never sees half a
 /// file and a failed export leaves the old one whole. A database file and a read-only one are
-/// refused.
+/// refused. The temporary file is noted in `records`.
 pub fn export_rows(
     store: &ResultStore,
     format: &dbento_core::export::ExportFormat,
     path: &Path,
     escape_formulas: bool,
+    records: Option<&TempRecords>,
 ) -> Result<Written, Failed> {
     let mut rows = 0;
     let failed = |rows, e: &dyn Display| Failed {
@@ -325,8 +326,8 @@ pub fn export_rows(
         reason: e.to_string(),
         refused: false,
     };
-    let landing =
-        Landing::begin(path, Over::Writable, false).map_err(|e| Failed::landing(0, &e))?;
+    let landing = Landing::begin_recorded(path, Over::Writable, false, records)
+        .map_err(|e| Failed::landing(0, &e))?;
     // Stored documents replace the cells only when every row has one, as copying does.
     let documents = store.shown() > 0 && (0..store.shown()).all(|r| store.document(r).is_some());
     let options = ExportOptions::default()

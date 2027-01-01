@@ -21,6 +21,7 @@ mod secret_key;
 mod secret_pin;
 mod session_binding;
 mod ssh;
+mod temp_records;
 mod text_files;
 mod transaction_mode;
 mod withheld_text;

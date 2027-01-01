@@ -766,6 +766,8 @@ pub struct PaletteInit {
     pub sidebar: Entity<Sidebar>,
     /// The saved queries, read when the palette opened.
     pub queries: Vec<SavedQuery>,
+    /// Some saved queries could not be read, so an empty list is not one without queries.
+    pub incomplete: bool,
     /// Tables opened this session, newest first.
     pub recent: Vec<TableRef>,
 }
@@ -1026,15 +1028,21 @@ impl Render for Palette {
         // An empty `#` list says how to make a query; other modes keep the kit's empty slot.
         if parse_query(&query).0 == Mode::Queries && self.init.queries.is_empty() {
             let dim = theme::dim(cx);
+            let says = if self.init.incomplete {
+                "Some query folders could not be read."
+            } else {
+                "No saved queries: Ctrl+S saves one under queries/."
+            };
             command = command.empty(move |_, _, _| {
                 div()
                     .id("palette-empty")
+                    .aria_label(says)
                     .test_support()
                     .px_3()
                     .py_3()
                     .text_sm()
                     .text_color(dim)
-                    .child("No saved queries: Ctrl+S saves one under queries/.")
+                    .child(says)
             });
         }
         let hints = prefix_hints(&query);

@@ -63,11 +63,12 @@ pub(crate) async fn download(
     } else {
         Over::Nothing
     };
+    let records = opts.temp_records.clone();
     let run = async {
         // Objects can be private, so a new file is its owner's alone; a replaced one keeps its mode.
         let landing = blocking(move || {
             let private = !target.exists();
-            Landing::begin(&target, over, private)
+            Landing::begin_recorded(&target, over, private, records.as_ref())
         })
         .await?;
         let meta = idle(opts.idle_timeout, client.head_object(&key.bucket, &key.key))

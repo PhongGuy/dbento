@@ -23,10 +23,10 @@ use dbento_core::{
     Engine, EnvUse, ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey,
     HintAudience, KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate,
     Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream,
-    RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy,
-    TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect,
-    proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for, unasked_note,
-    write_question,
+    RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TempRecords,
+    TruncatedBy, TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes,
+    connect, proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for,
+    unasked_note, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -565,6 +565,14 @@ pub struct RunnerSpec {
     pub untrusted_file: bool,
 }
 
+impl RunnerSpec {
+    /// Where an export or a download notes its temporary file; None without a state folder.
+    pub fn temp_records(&self) -> Option<TempRecords> {
+        let state = self.ssh.state.as_ref()?;
+        Some(TempRecords::new(&state.temp_records))
+    }
+}
+
 /// The runner's session, shared with [`guarded`] so a panic can still close it.
 pub type SessionSlot = Arc<tokio::sync::Mutex<Option<Session>>>;
 
@@ -807,6 +815,10 @@ async fn run(
                     job
                 } else {
                     job.expect_columns(expect_columns)
+                };
+                let job = match spec.temp_records() {
+                    Some(records) => job.with_temp_records(records),
+                    None => job,
                 };
                 let cx = (&inbox, &events);
                 whole_export(&mut session, &mut lost_settings, &txn, export_id, job, cx).await

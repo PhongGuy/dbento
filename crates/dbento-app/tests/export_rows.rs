@@ -34,7 +34,7 @@ fn names(dir: &Path) -> Vec<String> {
 fn exported(store: &ResultStore, format: ExportFormat) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out");
-    export_rows(store, &format, &path, false).unwrap();
+    export_rows(store, &format, &path, false, None).unwrap();
     std::fs::read_to_string(&path).unwrap()
 }
 
@@ -43,7 +43,7 @@ fn loaded_rows_escape_formulas_only_when_asked() {
     let s = store("SELECT '=1+1' AS f, -5 AS n");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out");
-    export_rows(&s, &ExportFormat::Csv, &path, true).unwrap();
+    export_rows(&s, &ExportFormat::Csv, &path, true, None).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "f,n\n'=1+1,-5\n");
     assert_eq!(exported(&s, ExportFormat::Csv), "f,n\n=1+1,-5\n");
 }
@@ -95,7 +95,7 @@ fn an_xlsx_export_is_a_workbook() {
     let s = store("SELECT 1 AS a UNION ALL SELECT 2");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.xlsx");
-    let written = export_rows(&s, &ExportFormat::Xlsx, &path, false).unwrap();
+    let written = export_rows(&s, &ExportFormat::Xlsx, &path, false, None).unwrap();
     assert_eq!(
         written,
         Written {
@@ -244,7 +244,7 @@ fn a_failed_export_leaves_the_old_file_and_no_temp() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("out.csv");
     std::fs::write(&p, "old").unwrap();
-    export_rows(&s, &ExportFormat::Csv, &p, false).unwrap();
+    export_rows(&s, &ExportFormat::Csv, &p, false, None).unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\n1\n");
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
@@ -256,6 +256,7 @@ fn a_failed_export_leaves_the_old_file_and_no_temp() {
         &ExportFormat::Csv,
         &dir.path().join("missing/out.csv"),
         false,
+        None,
     )
     .unwrap_err();
     assert_eq!(failed.rows, 0);
@@ -278,7 +279,7 @@ fn a_folder_that_takes_no_file_is_named_and_the_old_file_stays() {
     // A read-only folder refuses the temp sibling, so the export fails before the rename.
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let probe = std::fs::write(dir.path().join("probe"), "");
-    let failed = export_rows(&s, &ExportFormat::Csv, &p, false);
+    let failed = export_rows(&s, &ExportFormat::Csv, &p, false, None);
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(probe.is_err(), "run this as a user, not root");
     let says = failed.unwrap_err().reason;
@@ -302,7 +303,7 @@ fn an_export_that_fails_halfway_leaves_the_old_file_whole() {
             "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 50000) \
              SELECT x, 'some text' AS t FROM r",
         );
-        let failed = export_rows(&many, &ExportFormat::Csv, &p, false).unwrap_err();
+        let failed = export_rows(&many, &ExportFormat::Csv, &p, false, None).unwrap_err();
         assert!(failed.rows > 0, "{failed:?}");
         return;
     }
@@ -325,7 +326,7 @@ fn an_export_creates_a_new_file_through_the_umask() {
     let p = dir.path().join("new.csv");
     // SAFETY: umask has no memory-safety preconditions.
     let old = unsafe { libc::umask(0o027) };
-    let written = export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false);
+    let written = export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false, None);
     unsafe { libc::umask(old) };
     written.unwrap();
     let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -341,7 +342,7 @@ fn an_export_keeps_an_overwritten_files_mode() {
     std::fs::write(&p, "old").unwrap();
     for keeps in [0o640, 0o600] {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(keeps)).unwrap();
-        export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false).unwrap();
+        export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false, None).unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, keeps, "got {mode:o}");
     }
@@ -373,7 +374,7 @@ fn an_export_never_replaces_an_open_database_or_its_working_files() {
         .unwrap();
         let to = dir.path().join(format!("app.db{end}"));
         assert!(to.exists(), "{mode} {end}");
-        let failed = export_rows(&one, &ExportFormat::Csv, &to, false).unwrap_err();
+        let failed = export_rows(&one, &ExportFormat::Csv, &to, false, None).unwrap_err();
         assert_eq!(failed.rows, 0);
         assert!(failed.reason.starts_with(says), "{}", failed.reason);
         c.execute_batch("COMMIT").unwrap();
@@ -396,9 +397,10 @@ fn an_export_through_a_link_keeps_the_link() {
     std::fs::write(at("plain.csv"), "old").unwrap();
     std::os::unix::fs::symlink(at("plain.csv"), at("link.csv")).unwrap();
     std::os::unix::fs::symlink(at("missing.csv"), at("dangling.csv")).unwrap();
-    export_rows(&one, &ExportFormat::Csv, &at("link.csv"), false).unwrap();
+    export_rows(&one, &ExportFormat::Csv, &at("link.csv"), false, None).unwrap();
     assert_eq!(std::fs::read_to_string(at("plain.csv")).unwrap(), "a\n1\n");
-    let failed = export_rows(&one, &ExportFormat::Csv, &at("dangling.csv"), false).unwrap_err();
+    let failed =
+        export_rows(&one, &ExportFormat::Csv, &at("dangling.csv"), false, None).unwrap_err();
     let says = "dangling.csv is a link to a file that does not exist";
     assert!(failed.reason.starts_with(says), "{}", failed.reason);
     for link in ["link.csv", "dangling.csv"] {
@@ -449,7 +451,7 @@ fn two_exports_to_one_file_leave_one_of_them_whole() {
                 scope.spawn(move || {
                     barrier.wait();
                     // Windows may deny the rename while the other export has the file open.
-                    match export_rows(&s, &ExportFormat::Csv, p, false) {
+                    match export_rows(&s, &ExportFormat::Csv, p, false, None) {
                         Err(e) if cfg!(windows) && e.reason.contains("permission denied") => {}
                         ended => drop(ended.unwrap()),
                     }

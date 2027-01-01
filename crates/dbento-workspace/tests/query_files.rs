@@ -31,7 +31,10 @@ fn a_written_query_reads_back_and_binds_to_its_folder() {
         fs::read_to_string(dir.path().join("queries/lite/top.sql")).unwrap(),
         "SELECT 1;\n"
     );
-    assert_eq!(ws.saved_queries().unwrap(), std::slice::from_ref(&q));
+    assert_eq!(
+        ws.saved_queries().unwrap().queries,
+        std::slice::from_ref(&q)
+    );
     assert_eq!(ws.read_query(&q).unwrap(), "SELECT 1;\n");
     ws.write_query(Path::new("queries/lite/top.sql"), "SELECT 2")
         .unwrap();
@@ -135,7 +138,7 @@ fn reading_reports_bad_text_and_missing_files() {
     let (dir, ws) = workspace();
     fs::create_dir_all(dir.path().join("queries")).unwrap();
     fs::write(dir.path().join("queries/bad.sql"), b"SELECT '\xff'").unwrap();
-    let bad = ws.saved_queries().unwrap().remove(0);
+    let bad = ws.saved_queries().unwrap().queries.remove(0);
     assert!(matches!(
         ws.read_query(&bad),
         Err(QueryFileError::NotUtf8 { .. })
@@ -158,7 +161,7 @@ fn a_symlinked_queries_folder_works_and_stays_contained() {
     let elsewhere = tempfile::tempdir().unwrap();
     fs::write(shared.path().join("x.sql"), "SELECT 1").unwrap();
     std::os::unix::fs::symlink(shared.path(), dir.path().join("queries")).unwrap();
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert_eq!(listed.len(), 1);
     assert_eq!(ws.read_query(&listed[0]).unwrap(), "SELECT 1");
     let q = ws
@@ -192,7 +195,7 @@ fn a_query_file_linking_out_of_queries_is_not_listed_read_or_written() {
     let link = dir.path().join("queries/leak.sql");
     std::os::unix::fs::symlink(&secret, &link).unwrap();
     assert_eq!(
-        ws.saved_queries().unwrap(),
+        ws.saved_queries().unwrap().queries,
         [],
         "an escaping link is not offered"
     );
@@ -237,7 +240,7 @@ fn a_query_file_linking_inside_queries_is_listed_and_read() {
     fs::create_dir_all(dir.path().join("queries/lite")).unwrap();
     fs::write(dir.path().join("queries/lite/real.sql"), "SELECT 1").unwrap();
     std::os::unix::fs::symlink("lite/real.sql", dir.path().join("queries/alias.sql")).unwrap();
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert_eq!(listed.len(), 2);
     let alias = listed
         .iter()
@@ -315,7 +318,7 @@ fn a_query_that_is_not_a_regular_file_is_refused_without_reading_it() {
     // A link to a device leaves queries/: never listed, and refused on read.
     fs::remove_dir(&file).unwrap();
     std::os::unix::fs::symlink("/dev/zero", &file).unwrap();
-    assert_eq!(ws.saved_queries().unwrap(), []);
+    assert_eq!(ws.saved_queries().unwrap().queries, []);
     assert!(matches!(
         ws.read_query(&q),
         Err(QueryFileError::OutsideQueries { .. })
@@ -329,7 +332,7 @@ fn an_oversized_query_is_refused_without_reading_it_all() {
     let file = fs::File::create(dir.path().join("queries/huge.sql")).unwrap();
     file.set_len(dbento_workspace::MAX_QUERY_FILE_BYTES + 1)
         .unwrap();
-    let q = ws.saved_queries().unwrap().remove(0);
+    let q = ws.saved_queries().unwrap().queries.remove(0);
     assert!(matches!(ws.read_query(&q), Err(QueryFileError::Io { .. })));
 }
 
@@ -362,7 +365,7 @@ fn query_exists_sees_the_target_itself_through_inner_links() {
     assert!(ws.query_exists(Path::new("queries/real/top.sql")).unwrap());
     assert!(!ws.query_exists(Path::new("queries/real/new.sql")).unwrap());
     // The listing does not walk the linked folder, but the target exists all the same.
-    let listed = ws.saved_queries().unwrap();
+    let listed = ws.saved_queries().unwrap().queries;
     assert!(
         listed
             .iter()
@@ -492,4 +495,146 @@ fn a_query_folder_that_takes_no_file_is_named_without_suggesting_another() {
         result.unwrap_err().to_string(),
         "cannot access queries/lite: permission denied; make the folder writable first"
     );
+}
+
+/// Sets `mode` on a folder and gives the old one back when dropped, so the temporary folder can
+/// be deleted.
+#[cfg(unix)]
+struct Locked(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Locked {
+    fn new(folder: std::path::PathBuf, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        Self(folder)
+    }
+
+    /// Whether the mode does not hold this user back, as for root.
+    fn is_open(&self) -> bool {
+        let open = fs::metadata(self.0.join(".")).is_ok();
+        if open {
+            eprintln!("skipped: folder permissions do not hold this user back");
+        }
+        open
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+fn listed(ws: &Workspace) -> (Vec<String>, Vec<(String, String)>) {
+    let saved = ws.saved_queries().unwrap();
+    let text = |p: &Path| p.to_str().unwrap().to_owned();
+    let queries = saved.queries.iter().map(|q| text(q.path())).collect();
+    let unread = saved.unread.into_iter();
+    let unread = unread.map(|u| (text(&u.path), u.message)).collect();
+    (queries, unread)
+}
+
+#[cfg(unix)]
+fn denied(folder: &str) -> (String, String) {
+    (folder.to_owned(), "Permission denied".to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_folders_are_named_and_the_rest_is_listed() {
+    let (dir, ws) = workspace();
+    for rel in ["a.sql", "z/hid.sql", "lite/in/hid.sql", "lite/q.sql"] {
+        ws.write_query(&Path::new("queries").join(rel), "SELECT 1")
+            .unwrap();
+    }
+    let z = Locked::new(dir.path().join("queries/z"), 0o000);
+    let _inner = Locked::new(dir.path().join("queries/lite/in"), 0o000);
+    if z.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/a.sql", "queries/lite/q.sql"]);
+    assert_eq!(unread, [denied("queries/lite/in"), denied("queries/z")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_only_gives_its_names_is_unread_once() {
+    let (dir, ws) = workspace();
+    for rel in ["names/a.sql", "names/b.sql", "ok.sql"] {
+        ws.write_query(&Path::new("queries").join(rel), "SELECT 1")
+            .unwrap();
+    }
+    let names = Locked::new(dir.path().join("queries/names"), 0o444);
+    if names.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/ok.sql"]);
+    assert_eq!(unread, [denied("queries/names")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queries_folder_that_cannot_be_opened_is_an_error() {
+    let (dir, ws) = workspace();
+    ws.write_query(Path::new("queries/a.sql"), "SELECT 1")
+        .unwrap();
+    let root = Locked::new(dir.path().join("queries"), 0o000);
+    if root.is_open() {
+        return;
+    }
+    let err = ws.saved_queries().unwrap_err();
+    assert!(
+        matches!(err, dbento_workspace::OpenError::Io { .. }),
+        "{err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_unreachable_file_is_left_out_without_a_note() {
+    let (dir, ws) = workspace();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("shut")).unwrap();
+    fs::write(outside.path().join("shut/x.sql"), "SELECT 1").unwrap();
+    ws.write_query(Path::new("queries/a.sql"), "SELECT 1")
+        .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("shut/x.sql"),
+        dir.path().join("queries/link.sql"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("shut"),
+        dir.path().join("queries/folder"),
+    )
+    .unwrap();
+    let shut = Locked::new(outside.path().join("shut"), 0o000);
+    if shut.is_open() {
+        return;
+    }
+    assert_eq!(listed(&ws), (vec!["queries/a.sql".to_owned()], vec![]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_only_gives_the_names_of_links_is_unread() {
+    let (dir, ws) = workspace();
+    ws.write_query(Path::new("queries/lite/a.sql"), "SELECT 1")
+        .unwrap();
+    let names = dir.path().join("queries/names");
+    fs::create_dir(&names).unwrap();
+    std::os::unix::fs::symlink("../lite/a.sql", names.join("l.sql")).unwrap();
+    let names = Locked::new(names, 0o444);
+    if names.is_open() {
+        return;
+    }
+    let (queries, unread) = listed(&ws);
+    assert_eq!(queries, ["queries/lite/a.sql"]);
+    assert_eq!(unread, [denied("queries/names")]);
 }

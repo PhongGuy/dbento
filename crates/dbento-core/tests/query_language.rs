@@ -87,6 +87,7 @@ fn js_files_under_queries_are_saved_queries_in_the_shell_language() {
     let listed: Vec<(String, QueryLanguage, Option<String>)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|s| {
             (
@@ -185,6 +186,7 @@ fn surql_files_under_queries_are_saved_queries_in_surrealql() {
     let listed: Vec<(String, QueryLanguage)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|s| (s.path().to_string_lossy().replace('\\', "/"), s.language()))
         .collect();
@@ -249,6 +251,7 @@ fn redis_files_under_queries_are_saved_queries_in_redis_commands() {
     let listed: Vec<(String, QueryLanguage)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|s| (s.path().to_string_lossy().replace('\\', "/"), s.language()))
         .collect();
@@ -314,6 +317,7 @@ fn partiql_files_under_queries_are_saved_queries_in_partiql() {
     let listed: Vec<(String, QueryLanguage)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|s| (s.path().to_string_lossy().replace('\\', "/"), s.language()))
         .collect();
@@ -350,6 +354,7 @@ fn s3_command_files_under_queries_are_saved_queries() {
     let listed: Vec<(String, QueryLanguage)> = ws
         .saved_queries()
         .unwrap()
+        .queries
         .iter()
         .map(|s| (s.path().to_string_lossy().replace('\\', "/"), s.language()))
         .collect();

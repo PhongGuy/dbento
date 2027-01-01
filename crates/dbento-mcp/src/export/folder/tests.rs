@@ -192,3 +192,26 @@ fn the_sweep_takes_only_old_exports_and_stale_temps_and_the_quota_counts_both() 
     }
     assert_eq!(used_bytes(dir.path()), 20 + 40);
 }
+
+#[test]
+fn a_temporary_file_stays_as_long_as_an_export_and_a_day_at_least() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, hours| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "x").unwrap();
+        aged(&path, hours);
+        path
+    };
+    let hours = |n: u64| Duration::from_secs(n * 3600);
+    let temp = write(".dbento-export-0123456789abcdef", 30);
+    let probe = write(".dbento-probe-0123456789abcdef", 30);
+    sweep(dir.path(), hours(168), SystemTime::now());
+    assert!(temp.exists(), "it may be a finished export");
+    assert!(!probe.exists(), "a probe holds nothing");
+    aged(&temp, 20);
+    sweep(dir.path(), hours(1), SystemTime::now());
+    assert!(temp.exists(), "it may be in use");
+    aged(&temp, 169);
+    sweep(dir.path(), hours(168), SystemTime::now());
+    assert!(!temp.exists());
+}
