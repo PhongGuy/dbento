@@ -65,6 +65,23 @@ fn closing_with_a_running_statement_waits_then_closes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_are_saved_while_the_window_waits_for_its_sessions(cx: &mut TestAppContext) {
+    use dbento_app::{app::AppPaths, settings_store};
+    let o = running_long(cx);
+    let path = AppPaths::in_dir(o.files.path()).settings;
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 15));
+    assert!(!VisualTestContext::from_window(o.win, cx).simulate_close());
+    confirm(cx, &o);
+    // Only steps: the clock stands still, so the pause before a save never passes.
+    let saved = || std::fs::read_to_string(&path).is_ok_and(|s| s.contains("15"));
+    while !saved() {
+        assert!(cx.executor().tick(), "the close did not save the settings");
+    }
+    assert!(!closed(cx), "saved before the window goes");
+}
+
+#[gpui_kit::test]
 fn a_second_close_exits_at_once(cx: &mut TestAppContext) {
     let o = running_long(cx);
     let mut v = VisualTestContext::from_window(o.win, cx);

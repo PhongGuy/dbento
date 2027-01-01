@@ -1,6 +1,7 @@
-//! What a quit writes before the process ends, however the quit was asked for: typed SQL as
-//! drafts, the history still queued, the window's layout and state, the AI limits and the
-//! settings. It also removes the crash reports that were dealt with. Nothing is asked.
+//! What a quit writes before the process ends: for each window still open the typed SQL as
+//! drafts, the history still queued, the layout and the state, then the settings and the AI
+//! limits. A closed window wrote its drafts and state before it went; its history is not waited
+//! for. It also removes the crash reports that were dealt with. Nothing is asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -19,8 +20,22 @@ use crate::shell::Shell;
 /// One write a quit still owes, run off the main thread.
 pub type Job = Box<dyn FnOnce() + Send>;
 
-/// How long a quit waits for its writes; it ends before [`exit::SECOND_GRACE`] does.
-pub const KEEP_LIMIT: Duration = Duration::from_secs(1);
+/// How long a quit waits for its writes once the user has closed the window: nobody sees it wait.
+pub const CLOSED_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long it waits at a signal or the end of a session. The rest of the quit must still fit in
+/// [`exit::BACKSTOP`]; a second signal cuts the writes off at [`exit::SECOND_GRACE`].
+pub const SESSION_LIMIT: Duration = Duration::from_millis(1800);
+
+/// Whether this quit comes from a closed window, not from a signal or around an open one, as at
+/// the end of a session.
+pub(crate) fn after_close(cx: &App) -> bool {
+    cx.windows().is_empty() && exit::signalled().is_none()
+}
+
+fn keep_limit(closed: bool) -> Duration {
+    if closed { CLOSED_LIMIT } else { SESSION_LIMIT }
+}
 
 // Every main window opened, and the hook that saves them.
 struct QuitSave {
@@ -69,11 +84,11 @@ fn save(cx: &mut App) {
     }
     // Removing files waits for nobody, so it goes before the saves that may.
     jobs.extend(crash::notice::quit_job(cx));
-    // After what was typed, since they may wait for another process. A lost limit is worse than
-    // a lost look, so the settings come last.
-    jobs.extend(ai_settings::quit_jobs(cx));
+    // After what was typed, since they may wait for another process. An AI edit can wait longer
+    // for one than a session's end lasts, so it goes last and costs nothing else its time.
     jobs.extend(settings_store::quit_job(cx));
-    if !run_bounded(jobs, KEEP_LIMIT) {
+    jobs.extend(ai_settings::quit_jobs(cx));
+    if !run_bounded(jobs, keep_limit(after_close(cx))) {
         report("the last changes were not all written before the app quit");
     }
     exit::work_kept();
@@ -98,4 +113,22 @@ pub fn run_bounded(jobs: Vec<Job>, limit: Duration) -> bool {
 /// Says `what` on stderr, which may be gone after a hangup: a failed print must not panic here.
 pub(crate) fn report(what: &str) {
     let _ = writeln!(std::io::stderr(), "dbento: {what}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_window_leaves_the_saves_more_time_than_a_session_that_ends() {
+        assert_eq!(keep_limit(true), CLOSED_LIMIT);
+        assert_eq!(keep_limit(false), SESSION_LIMIT);
+        assert!(SESSION_LIMIT < CLOSED_LIMIT);
+    }
+
+    // Stopping the proxies takes up to 500 ms, the crash hook and GPUI 200 ms each.
+    #[test]
+    fn a_session_that_ends_leaves_the_rest_of_the_quit_its_time() {
+        assert!(SESSION_LIMIT + Duration::from_millis(900) < exit::BACKSTOP);
+    }
 }

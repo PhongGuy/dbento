@@ -1328,6 +1328,10 @@ impl Shell {
         }
         self.save_layout(window, cx);
         self.flush_saved();
+        // Now, so the wait for the sessions covers it and a failure can still be shown.
+        if let Some(settings) = settings_store::store(cx) {
+            settings.update(cx, |s, cx| s.flush(cx));
+        }
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
