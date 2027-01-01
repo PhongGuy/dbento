@@ -598,6 +598,7 @@ mod binding {
         let bound: Vec<Option<String>> = ws
             .saved_queries()
             .unwrap()
+            .queries
             .iter()
             .map(|q| q.connection().map(str::to_owned))
             .collect();

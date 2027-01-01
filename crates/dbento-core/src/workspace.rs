@@ -3,9 +3,9 @@
 pub use dbento_workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
     FormattedDuration, HiddenColumn, InitError, JumpSpec, LoginField, MAX_QUERY_FILE_BYTES,
-    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin,
-    SecretSource, SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, Workspace,
-    format_duration, inherited_color, is_env_secret_name, parse_duration, proxy_engine,
+    OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQueries, SavedQuery,
+    SecretPin, SecretSource, SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, UnreadFolder,
+    Workspace, format_duration, inherited_color, is_env_secret_name, parse_duration, proxy_engine,
     read_text_file, valid_database_name, write_text_atomic,
 };
 pub(crate) use dbento_workspace::{

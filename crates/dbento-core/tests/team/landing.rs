@@ -549,7 +549,10 @@ mod unix {
             run.join().unwrap()
         });
         let which = read(sb.path(), "which").unwrap_or_default();
-        let which = which.split("dbento-no-hooks").last().unwrap_or_default();
+        let which = which
+            .split("core.hooksPath=/dev/null")
+            .last()
+            .unwrap_or_default();
         let when = if after { "after" } else { "before" };
         let what = format!(
             "{route:?}, call {at} {fault:?} {when}: {} got {got:?}",

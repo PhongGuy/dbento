@@ -354,10 +354,11 @@ async fn download(
     if stopped.is_closed() {
         handle.cancel();
     }
-    let opts = DownloadOptions::default()
+    let mut opts = DownloadOptions::default()
         .with_progress(progress)
         .with_force(req.force)
         .with_max_size(req.max_size);
+    opts.temp_records = req.spec.temp_records();
     match session.download_object(&req.key, &req.dest, opts).await {
         Ok(report) => DownloadState::Done {
             bytes: report.bytes,

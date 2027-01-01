@@ -2708,6 +2708,7 @@ impl ResultsPane {
             .then(|| store.searched() - store.shown());
         let unsearched = store.untested();
         let mut store = store.snapshot();
+        let records = m.spec().temp_records();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |_, cx| {
             let written = cx
@@ -2715,7 +2716,7 @@ impl ResultsPane {
                     if store.unplaced() > 0 {
                         store.place_waiting();
                     }
-                    export_rows(&store, &format, &path, escape_formulas)
+                    export_rows(&store, &format, &path, escape_formulas, records.as_ref())
                 })
                 .await;
             drop(held);

@@ -9,6 +9,7 @@
 mod cli_aws_profiles;
 mod cli_chinook;
 mod cli_completions;
+mod cli_cut_off;
 mod cli_derived;
 mod cli_duckdb;
 mod cli_dynamo;

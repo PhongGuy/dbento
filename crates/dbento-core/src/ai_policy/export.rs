@@ -39,6 +39,7 @@ pub struct ExportPolicy {
     quota_bytes: u64,
     keep_hours: u64,
     dir: Option<PathBuf>,
+    malformed: bool,
 }
 
 impl Default for ExportPolicy {
@@ -51,6 +52,7 @@ impl Default for ExportPolicy {
             quota_bytes: EXPORT_QUOTA_BYTES,
             keep_hours: EXPORT_KEEP_HOURS,
             dir: None,
+            malformed: false,
         }
     }
 }
@@ -91,11 +93,21 @@ impl ExportPolicy {
         self.dir.as_deref()
     }
 
+    /// Whether the file has a section that did not parse, so the values here are not the user's.
+    pub fn is_malformed(&self) -> bool {
+        self.malformed
+    }
+
     /// Reads the section leniently: anything that does not parse is the default, so export is
     /// off. Each cap is clamped into its floor and hard maximum; the quota's floor is the byte cap.
     pub(super) fn parse(raw: &serde_json::Value) -> ExportPolicy {
-        let Ok(raw) = RawExport::deserialize(raw) else {
-            return ExportPolicy::default();
+        // Serde would also take a list, by position, which nobody means to write.
+        let parsed = raw.is_object().then(|| RawExport::deserialize(raw));
+        let Some(Ok(raw)) = parsed else {
+            return ExportPolicy {
+                malformed: true,
+                ..ExportPolicy::default()
+            };
         };
         let max_bytes = raw
             .max_bytes
@@ -118,6 +130,7 @@ impl ExportPolicy {
                 .unwrap_or(EXPORT_KEEP_HOURS)
                 .clamp(EXPORT_MIN_KEEP_HOURS, EXPORT_HARD_MAX_KEEP_HOURS),
             dir: raw.dir,
+            malformed: false,
         }
     }
 }

@@ -12,7 +12,7 @@ use dbento_core::paths::{mcp_export_key, mcp_export_stamp};
 const TEMP_PREFIX: &str = ".dbento-export-";
 /// Name prefix of the owner probe `check_owner` writes and removes.
 const PROBE_PREFIX: &str = ".dbento-probe-";
-/// A temp or probe this old belongs to no running export.
+/// A temp or probe this old belongs to no running export. A temp may still be a finished one.
 const STALE_TEMP: Duration = Duration::from_secs(24 * 3600);
 /// Longest connection slug in a file name.
 const SLUG_MAX: usize = 40;
@@ -112,14 +112,17 @@ pub(crate) fn check_owner(folder: &Path, folder_uid: u32) -> Result<(), String> 
     }
 }
 
-/// Deletes regular files named like exports older than `keep`, and `.dbento-export-` and
-/// `.dbento-probe-` files older than 24 hours. Symlinks and other names are left alone, and
-/// every error is ignored.
+/// Deletes regular files named like exports older than `keep`, `.dbento-export-` files older than
+/// both `keep` and 24 hours, as a power cut can leave a finished export under such a name, and
+/// `.dbento-probe-` files older than 24 hours. Symlinks and other names are left alone, and every
+/// error is ignored.
 pub(crate) fn sweep(folder: &Path, keep: Duration, now: SystemTime) {
     for (path, name, meta) in regular_files(folder) {
         let limit = if is_export_name(&name) {
             keep
-        } else if name.starts_with(TEMP_PREFIX) || name.starts_with(PROBE_PREFIX) {
+        } else if name.starts_with(TEMP_PREFIX) {
+            keep.max(STALE_TEMP)
+        } else if name.starts_with(PROBE_PREFIX) {
             STALE_TEMP
         } else {
             continue;

@@ -112,7 +112,14 @@ fn a_restored_saved_query_keeps_its_file_and_its_unsaved_edit(cx: &mut TestAppCo
     let file = o.fx.dir.path().join("queries/lite/a.sql");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "SELECT 7").unwrap();
-    let q = o.fx.ws.saved_queries().unwrap().into_iter().next().unwrap();
+    let q =
+        o.fx.ws
+            .saved_queries()
+            .unwrap()
+            .queries
+            .into_iter()
+            .next()
+            .unwrap();
     let shell = o.shell.clone();
     cx.update_window(o.win, |_, w, cx| {
         shell.update(cx, |s, cx| s.open_saved(&q, w, cx))

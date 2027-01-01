@@ -18,6 +18,18 @@ fn a_missing_file_reads_as_the_empty_policy() {
 }
 
 #[test]
+fn a_file_with_no_workspace_is_told_from_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |name: &str| AiTuningPolicy::read_if_present(&dir.path().join(name));
+    assert_eq!(read("nope.json").expect("missing is fine"), None);
+    put(dir.path(), "empty.json", "{\"v\": 1}");
+    let empty = Some(AiTuningPolicy::default());
+    assert_eq!(read("empty.json").expect("reads"), empty);
+    put(dir.path(), "bad.json", "{");
+    assert!(read("bad.json").is_err());
+}
+
+#[test]
 fn a_good_file_reads_the_same_as_load() {
     let dir = tempfile::tempdir().unwrap();
     let text = json!({"v": 1, "workspaces": {WS: {"enabled": true,

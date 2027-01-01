@@ -20,7 +20,8 @@ use crate::ssh_prompt::SshPromptGate;
 pub struct SshContext {
     /// Core's SSH home, known_hosts and agent; None refuses SSH.
     pub env: Option<SshEnv>,
-    /// What `trust_host_key` writes through; None refuses SSH.
+    /// What `trust_host_key` writes through and where [`RunnerSpec`](crate::runner::RunnerSpec)
+    /// notes temporary files; None refuses SSH.
     pub state: Option<StatePaths>,
     /// The app's one gate for unknown host keys.
     pub gate: Arc<HostKeyGate<HostKey>>,
