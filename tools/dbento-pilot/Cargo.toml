@@ -38,3 +38,5 @@ mongodb = { path = "../../vendor/mongodb" }
 tokio-postgres = { path = "../../vendor/tokio-postgres" }
 # Until a gpui-kit release resolves a gpui-component whose row-menu builder holds the table weakly.
 gpui-component = { path = "../../vendor/gpui-component" }
+# Until a gpui-kit release shows the scrollbar for every wheel and trackpad scroll again.
+gpui-base = { path = "../../vendor/gpui-base" }

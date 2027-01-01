@@ -1,0 +1,19 @@
+Source: crates.io gpui-base 1.2.0 (gpui-base-1.2.0.crate),
+sha256 96bcda5abf2e0b2489220531f5b7be364809393f5a32f2303facb7fd036c02c2.
+The tarball is unchanged except for the patches below.
+
+P1
+  Change: Scrollbar shows for any change of the offset since the last
+          frame, as in 1.1.0. Upstream it shows only for a scroll its own
+          wheel listener marked in the bubble phase, and scroll areas,
+          tables and lists that take the wheel in the capture phase never
+          reach that listener. The mark is still set, now unused, hence
+          the underscore on by_user. The app's own scrolls show the bar
+          too, which upstream's tests for 1.2.0 refuse.
+  Files: src/scrollbar.rs
+  Upstream: none
+
+Drop condition: remove this directory, its workspace exclude and both
+[patch.crates-io] entries when a gpui-kit release resolves a gpui-base
+that passes the scrollbar tests in crates/dbento-app/tests/smooth_scroll.rs
+and scroll_areas.rs without the patch. 1.2.0 does not.

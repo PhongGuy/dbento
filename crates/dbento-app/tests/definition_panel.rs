@@ -13,6 +13,8 @@ use dbento_core::{
     ConstraintInfo, ConstraintKind, DEFINITION_CAP, Definition, IndexInfo, ObjectRef, RelationRef,
     RoutineInfo, RoutineKind, TriggerInfo, TriggerState, TypeInfo, TypeKind,
 };
+use gpui_kit::component::Theme;
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Focusable as _, InputEvent as _, MouseMoveEvent,
@@ -459,4 +461,33 @@ fn a_quiet_reload_moves_focus_only_from_the_old_editor(cx: &mut TestAppContext) 
             .unwrap();
         assert_eq!(focused, held, "reply {n}");
     }
+}
+
+#[gpui_kit::test]
+fn an_eased_notch_shows_the_editors_scrollbar(cx: &mut TestAppContext) {
+    let (win, panel) = hosted(cx);
+    let any: AnyWindowHandle = win.into();
+    cx.update(|cx| Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+    let text: Vec<String> = (0..300).map(|i| format!("SELECT {i};")).collect();
+    panel.update(cx, |p, cx| p.loading("lite", v(), cx));
+    show(
+        cx,
+        win,
+        "lite",
+        &v(),
+        Ok(def(&text.join("\n"), false, false)),
+    );
+    for _ in 0..2 {
+        frame(cx, any, Duration::from_millis(7));
+    }
+    support::press_track(cx, any, "definition-editor");
+    assert_eq!(
+        editor_y(cx, &panel),
+        px(0.),
+        "no bar before the user scrolls"
+    );
+    support::notch_over(cx, any, "definition-editor");
+    support::press_track(cx, any, "definition-editor");
+    let there = editor_y(cx, &panel);
+    assert!(there < px(-1_000.), "the track took no press: {there:?}");
 }

@@ -1,5 +1,6 @@
-//! A kit table that has been drawn is freed once its last handle goes, and the vendored
-//! gpui-component, whose row-menu builder holds the table weakly, is the one resolved.
+//! A kit table that has been drawn is freed once its last handle goes, and the vendored kit
+//! crates are the ones resolved: gpui-component, whose row-menu builder holds the table weakly,
+//! and gpui-base, whose scrollbar shows for every scroll.
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -69,14 +70,14 @@ fn a_drawn_table_is_freed_once_its_host_lets_go(cx: &mut TestAppContext) {
     );
 }
 
-/// The resolved gpui-component's version and whether it comes from a registry.
-fn locked_gpui_component() -> (String, bool) {
+/// The resolved version of `krate` and whether it comes from a registry.
+fn locked(krate: &str) -> (String, bool) {
     let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
         .expect("the workspace lock file");
     let block = lock
         .split("[[package]]")
-        .find(|b| b.lines().any(|l| l == "name = \"gpui-component\""))
-        .expect("gpui-component is locked");
+        .find(|b| b.lines().any(|l| l == format!("name = \"{krate}\"")))
+        .expect("the crate is locked");
     let version = block
         .lines()
         .find_map(|l| l.strip_prefix("version = \""))
@@ -90,7 +91,7 @@ fn locked_gpui_component() -> (String, bool) {
 // The registry's 1.2.0 still holds the table strongly in its row-menu builder; the vendored copy does not.
 #[test]
 fn the_vendored_gpui_component_is_still_the_one_resolved() {
-    let (version, registry) = locked_gpui_component();
+    let (version, registry) = locked("gpui-component");
     let parts: Vec<u64> = version.split('.').map(|p| p.parse().unwrap()).collect();
     assert!(
         parts <= vec![1, 2, 0],
@@ -117,4 +118,18 @@ fn the_vendored_row_menu_builder_holds_the_table_weakly() {
         .map(str::trim)
         .collect();
     assert_eq!(builders, ["let view = cx.entity().downgrade();"]);
+}
+
+// The registry's 1.2.0 hides the scrollbar from most wheel scrolls; the vendored copy does not.
+#[test]
+fn the_vendored_gpui_base_is_still_the_one_resolved() {
+    let (version, registry) = locked("gpui-base");
+    assert_eq!(
+        version, "1.2.0",
+        "run the scrollbar tests without the patch, then drop or re-vendor vendor/gpui-base"
+    );
+    assert!(
+        !registry,
+        "vendor patch not applied: gpui-base resolves from the registry"
+    );
 }
