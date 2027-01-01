@@ -4181,19 +4181,25 @@ impl ResultsPane {
         let text = m.edit_banner()?.to_owned();
         let conflicts = !m.conflicts().is_empty();
         let reload = conflicts && m.browse().is_some_and(|b| b.target().stable_key());
-        let reload_disabled = !m.can_reload_conflicts();
+        let (drop_disabled, reload_disabled) = (!m.can_drop_conflicts(), !m.can_reload_conflicts());
+        let refusal = m.save_refusal();
         let (drop_model, reload_model) = (self.model.clone(), self.model.clone());
         // Outlined like the reconnect banner's action: a dialog's secondary fill vanishes on the
         // light pane, while the input-colored border reads as a button in both themes.
         let drop = conflicts.then(|| {
-            Button::new("edit-banner-drop")
+            let button = Button::new("edit-banner-drop")
                 .outline()
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
                 .label("Save the rest, drop conflicting rows")
+                .disabled(drop_disabled)
                 .on_click(move |_, _, cx| {
                     drop_model.update(cx, |m, cx| m.drop_conflicts(cx));
-                })
+                });
+            match refusal {
+                Some(why) => keyed_tip("edit-banner-drop", why, None, button),
+                None => button.into_any_element(),
+            }
         });
         let reload = reload.then(|| {
             Button::new("edit-banner-reload")

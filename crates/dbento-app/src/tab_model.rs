@@ -4519,10 +4519,11 @@ impl TabModel {
     }
 
     /// Unstages the conflicting rows (one undo step), clears banner and marks, then `save`s
-    /// the rest through the normal prompt. False without conflicts, while saving or fenced.
+    /// the rest through the normal prompt. False, changing nothing, when `can_drop_conflicts` is
+    /// not or nothing else is staged.
     pub fn drop_conflicts(&mut self, cx: &mut Context<Self>) -> bool {
-        // Its save would be refused, so nothing is unstaged under the fence.
-        if self.fence.is_some() || self.conflicts.is_empty() || self.save != SaveState::Idle {
+        // Asked before anything is unstaged, or a refused save would cost the edits for nothing.
+        if !self.can_drop_conflicts() {
             return false;
         }
         // Conflicts always hold staged rows, so equal counts mean nothing else would be saved.
@@ -4547,9 +4548,17 @@ impl TabModel {
         true
     }
 
-    /// Conflicts exist, the target has a stable key, nothing saves or reloads.
+    /// Whether `drop_conflicts` may unstage anything: conflicts exist and the rest can be saved.
+    pub fn can_drop_conflicts(&self) -> bool {
+        !self.conflicts.is_empty() && self.save_refusal().is_none() && self.save_ready()
+    }
+
+    /// Conflicts exist, the target has a stable key, nothing saves or reloads. Never on rows that
+    /// outlived what they were read from: another row may hold the key, and the edit would turn
+    /// to it.
     pub fn can_reload_conflicts(&self) -> bool {
         !self.conflicts.is_empty()
+            && self.behind.is_none()
             && self.reload_task.is_none()
             && self.save == SaveState::Idle
             && self
