@@ -1,7 +1,7 @@
 //! The filters of a query's result go into a new tab as SQL, which does not run, or a reason says
 //! why not.
 use crate::support::loaded_filter::{QUERY, T, narrow, queried, queried_with};
-use crate::support::rail::bounds;
+use crate::support::rail::{bounds, press};
 use crate::support::{
     Opened, click_id, files_changed, has_tip, label_of, opened, present, resize, rewrite, tab_sql,
 };
@@ -29,6 +29,19 @@ fn send(cx: &mut TestAppContext, o: &Opened, req: HandOver) -> Result<(), HandOv
         .unwrap();
     cx.run_until_parked();
     answer
+}
+/// The caret, the length of the text, and whether the editor's last line is drawn.
+fn caret(cx: &mut TestAppContext, o: &Opened) -> (usize, usize, bool) {
+    present(cx, o.win, "editor");
+    let editor = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
+    editor.read_with(cx, |e, _| {
+        let text = e.value();
+        let rows = e.visible_row_range().expect("it was drawn");
+        let last = text.matches('\n').count();
+        (e.cursor(), text.len(), rows.contains(&last))
+    })
 }
 /// Points `lite` at another file, as an edit of dbento.toml does.
 fn retarget(cx: &mut TestAppContext, o: &Opened) {
@@ -358,4 +371,38 @@ fn the_button_is_as_large_as_those_above_the_query_at_every_width(cx: &mut TestA
             "{add:?} and {clear:?} are cut by {footer:?} at {width}"
         );
     }
+}
+
+#[gpui_kit::test]
+fn the_new_tab_opens_on_its_conditions(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    let long = format!("SELECT id, name{}FROM t", "\n".repeat(80));
+    // The second runs in the tab the first one opened.
+    for sql in [QUERY, long.as_str()] {
+        o.run(cx, sql);
+        o.idle(cx);
+        let m = o.model(cx);
+        narrow(cx, &m, 0, 1, "ann");
+        click_id(cx, o.win, ADD);
+        let text = tab_sql(cx, &o);
+        let (at, len, last_line_shows) = caret(cx, &o);
+        assert_eq!(at, len, "the caret is at the end");
+        assert!(last_line_shows, "{text}");
+        press(cx, o.win, "ctrl-z");
+        assert_eq!(tab_sql(cx, &o), text, "opening it is nothing to undo");
+    }
+}
+
+#[gpui_kit::test]
+fn sql_of_a_dialog_opens_at_its_start(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let req = HandOver {
+        config: o.fx.ws.connection("lite").unwrap().into_owned(),
+        sql: format!("CREATE TABLE made({}x)", "\n".repeat(80)),
+        run: false,
+        reads_only: false,
+    };
+    assert_eq!(send(cx, &o, req), Ok(()));
+    let (at, _, last_line_shows) = caret(cx, &o);
+    assert_eq!((at, last_line_shows), (0, false));
 }

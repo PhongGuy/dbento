@@ -1147,6 +1147,14 @@ impl QueryTab {
         self.schedule_draft(cx);
     }
 
+    /// Puts the caret at the end of the text, which brings its last line into view.
+    pub fn caret_to_end(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            let end = e.value().len();
+            e.set_selected_range(end..end, cx);
+        });
+    }
+
     /// Whether Run and Run all are live: the tab is open and its session is not fenced.
     pub fn runnable(&self, cx: &gpui_kit::App) -> bool {
         let m = self.model.read(cx);

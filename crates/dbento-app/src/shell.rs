@@ -1974,6 +1974,10 @@ impl Shell {
         // Left unsaved, so closing the tab asks before the SQL is lost.
         tab.update(cx, |t, cx| {
             t.set_sql(&req.sql, window, cx);
+            // A query with conditions added at its end opens on them.
+            if req.reads_only {
+                t.caret_to_end(cx);
+            }
             if req.run {
                 t.run_all(cx);
             }

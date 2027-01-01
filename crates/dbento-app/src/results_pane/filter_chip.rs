@@ -74,7 +74,7 @@ impl ResultsPane {
             let add = m.offers_add_to_query(stmt).then(|| {
                 let id = "loaded-filters-add";
                 let color = theme::affordance(cx);
-                let button = ui::tool_button(id, ui::Icons::Funnel, "Add to query", color)
+                let button = ui::tool_button(id, ui::Icons::FileCode, "Add to query", color)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.add_loaded_to_query(stmt, window, cx);
                     }));
