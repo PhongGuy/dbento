@@ -5,11 +5,12 @@ use crate::support::{
     Opened, click_id, files_changed, fixture, launched, opened, present, rewrite, wait_real,
 };
 use crate::txn_prompts::open_txn;
+use dbento_app::explorer::{connection_id, part_id};
 use dbento_app::team_dialog::{TeamDialogEvent, TeamDialogMode};
 use dbento_core::RelationKind;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Focusable as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Focusable as _, TestAppContext};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -587,4 +588,120 @@ fn closing_the_workspace_with_the_focus_in_the_side_bar_keeps_the_keys(cx: &mut 
     })
     .unwrap();
     folder_prompt_answers(cx, o.win, None);
+}
+
+// Opens the menu of `on` with the right button and picks `item`, by the pointer or the keyboard.
+fn pick(cx: &mut TestAppContext, o: &Opened, on: impl Into<ElementId>, item: Item) {
+    let on = on.into();
+    cx.update_window(o.win, |_, w, cx| w.right_click(on, cx))
+        .unwrap();
+    wait_real(cx, item.0, |cx| present(cx, o.win, item.0));
+    match item.1 {
+        None => click_id(cx, o.win, item.0),
+        Some(downs) => {
+            for _ in 0..downs {
+                keys(cx, o.win, "down");
+            }
+            keys(cx, o.win, "enter");
+        }
+    }
+    wait_real(cx, "the menu closes", |cx| !present(cx, o.win, item.0));
+}
+// A menu item's id and, when it is picked with the keyboard, how many steps down it is.
+type Item = (&'static str, Option<usize>);
+
+#[gpui_kit::test]
+fn a_tab_closed_from_its_menu_keeps_the_keys(cx: &mut TestAppContext) {
+    for by_key in [None, Some(1)] {
+        for in_grid in [true, false] {
+            let o = opened(cx, T, "", 0);
+            browse(cx, &o);
+            // The neighbours first, then the last tab, which leaves no editor to go to.
+            let mut left = o.shell.read_with(cx, |s, _| s.tabs().len());
+            grid_cell(cx, &o);
+            while left > 0 {
+                if !in_grid {
+                    let editor = (o.shell).read_with(cx, |s, cx| {
+                        s.tab().unwrap().read(cx).editor().focus_handle(cx)
+                    });
+                    cx.update_window(o.win, |_, w, cx| editor.focus(w, cx))
+                        .unwrap();
+                }
+                let active = o.shell.read_with(cx, |s, _| s.active().unwrap());
+                pick(cx, &o, ("tab", active), ("tab-menu-close", by_key));
+                left -= 1;
+                assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), left);
+                palette_answers(cx, o.win);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_result_closed_from_its_menu_keeps_the_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT 1; SELECT 2");
+    o.idle(cx);
+    for (ix, item) in [(0usize, "result-menu-close"), (1, "result-menu-close-all")] {
+        click_id(cx, o.win, ("statement-result", ix));
+        click_id(cx, o.win, "cell-0-0");
+        pick(cx, &o, ("statement-result", ix), (item, None));
+        palette_answers(cx, o.win);
+    }
+}
+
+#[gpui_kit::test]
+fn a_row_removed_from_the_grid_menu_keeps_the_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    browse(cx, &o);
+    let m = o.model(cx);
+    pick(cx, &o, "cell-0-0", ("grid-menu-add-row", None));
+    let rows = m.read_with(cx, |m, _| m.edits().inserted());
+    assert_eq!(rows, 1);
+    // The editor of a cell in that row holds the focus, and both go with the row.
+    cx.update_window(o.win, |_, w, cx| w.double_click("cell-0-1", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let pane = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone());
+    let editor = pane.read_with(cx, |p, cx| p.cell_editor().focus_handle(cx));
+    let focused = cx
+        .update_window(o.win, |_, w, _| editor.is_focused(w))
+        .unwrap();
+    assert!(focused, "the cell's editor is open");
+    pick(cx, &o, "cell-0-0", ("grid-menu-revert-row", None));
+    assert_eq!(m.read_with(cx, |m, _| m.edits().inserted()), 0);
+    palette_answers(cx, o.win);
+}
+
+#[gpui_kit::test]
+fn a_disconnect_from_the_explorer_menu_keeps_the_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    click_id(cx, o.win, part_id("connection-toggle", "lite"));
+    wait_real(cx, "the tables", |cx| {
+        present(cx, o.win, ("tree-row", 1usize))
+    });
+    click_id(cx, o.win, ("tree-row", 1usize));
+    pick(cx, &o, connection_id("lite"), ("menu-disconnect", None));
+    palette_answers(cx, o.win);
+}
+
+// The menu's own owner goes while it is open, so it has no one to hand the focus back to.
+#[gpui_kit::test]
+fn a_tab_that_goes_under_its_open_menu_keeps_the_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    browse(cx, &o);
+    grid_cell(cx, &o);
+    cx.update_window(o.win, |_, w, cx| w.right_click("cell-0-0", cx))
+        .unwrap();
+    assert!(present(cx, o.win, "grid-menu-copy-csv"));
+    let active = o.shell.read_with(cx, |s, _| s.active().unwrap());
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.close_tab_at(active, w, cx))
+    })
+    .unwrap();
+    settle(cx, o.win);
+    assert!(!present(cx, o.win, "grid-menu-copy-csv"));
+    palette_answers(cx, o.win);
 }
