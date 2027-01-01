@@ -2,7 +2,7 @@
 //! full, emptied by hand or undone by hand when the app let go of it.
 use crate::connection_secrets::TUNNELLED;
 use crate::support::team::{TeamStarted, start_on, team_fx_with};
-use crate::support::{Opened, click_id, form, gear, open_window, opened, present, wait_real};
+use crate::support::{self, Opened, click_id, form, gear, open_window, opened, present, wait_real};
 use dbento_app::ai_check::ask_ai_password;
 use dbento_app::confirm::{self, Ask, Choice};
 use dbento_app::connection_dialog::{Field, JumpHosts, JumpSecret};
@@ -15,7 +15,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render,
-    TestAppContext, Window,
+    TestAppContext, Window, div,
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -417,6 +417,19 @@ fn a_pasted_url_and_its_undo_button_leave_no_other_secret_to_undo(cx: &mut TestA
     }
 }
 
+struct Blank;
+impl Render for Blank {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+/// A window with nothing in it but the prompts asked over it, which need no workspace.
+fn plain_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+    support::init(cx);
+    let (win, _) = open_window(cx, Default::default(), |_, cx| cx.new(|_| Blank)).unwrap();
+    win
+}
+
 /// How a prompt ends.
 #[derive(Debug, Clone, Copy)]
 enum End {
@@ -481,14 +494,14 @@ fn ssh_asked(
 
 #[gpui_kit::test]
 fn an_answered_or_refused_ssh_prompt_keeps_no_secret_to_undo(cx: &mut TestAppContext) {
-    let o = opened(cx, "", "", 0);
+    let win = plain_window(cx);
     for left in WAYS {
         for how in [End::Ok, End::Cancel, End::Escape] {
-            let (inputs, _reply) = ssh_asked(cx, o.win, left);
-            end(cx, o.win, how, "ssh-prompt-ok", "ssh-prompt-cancel");
+            let (inputs, _reply) = ssh_asked(cx, win, left);
+            end(cx, win, how, "ssh-prompt-ok", "ssh-prompt-cancel");
             all_gone(cx, &inputs, &format!("{left:?}, {how:?}"));
             wait_real(cx, "the question closes", |cx| {
-                !present(cx, o.win, "ssh-prompt-login")
+                !present(cx, win, "ssh-prompt-login")
             });
         }
     }
@@ -496,9 +509,9 @@ fn an_answered_or_refused_ssh_prompt_keeps_no_secret_to_undo(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn a_withdrawn_ssh_prompt_keeps_no_secret_to_undo(cx: &mut TestAppContext) {
-    let o = opened(cx, "", "", 0);
+    let win = plain_window(cx);
     for left in WAYS {
-        let (inputs, reply) = ssh_asked(cx, o.win, left);
+        let (inputs, reply) = ssh_asked(cx, win, left);
         let above = Ask {
             title: "Other".into(),
             detail: None,
@@ -513,44 +526,42 @@ fn a_withdrawn_ssh_prompt_keeps_no_secret_to_undo(cx: &mut TestAppContext) {
             cancel: 0,
         };
         let _other = cx
-            .update_window(o.win, |_, w, cx| confirm::ask(above, w, cx))
+            .update_window(win, |_, w, cx| confirm::ask(above, w, cx))
             .unwrap();
         wait_real(cx, "the dialog above it", |cx| {
-            present(cx, o.win, "other-yes")
+            present(cx, win, "other-yes")
         });
         drop(reply);
         wait_real(cx, "the withdrawn line", |cx| {
-            present(cx, o.win, "ssh-prompt-withdrawn")
+            present(cx, win, "ssh-prompt-withdrawn")
         });
         all_gone(cx, &inputs, &format!("{left:?}, withdrawn"));
-        click_id(cx, o.win, "other-yes");
+        click_id(cx, win, "other-yes");
         wait_real(cx, "the Close button alone", |cx| {
-            !present(cx, o.win, "other-yes")
+            !present(cx, win, "other-yes")
         });
-        click_id(cx, o.win, "ssh-prompt-close");
+        click_id(cx, win, "ssh-prompt-close");
         wait_real(cx, "the question closes", |cx| {
-            !present(cx, o.win, "ssh-prompt-close")
+            !present(cx, win, "ssh-prompt-close")
         });
     }
 }
 
 #[gpui_kit::test]
 fn an_ended_ai_password_prompt_keeps_no_secret_to_undo(cx: &mut TestAppContext) {
-    let o = opened(cx, "", "", 0);
+    let win = plain_window(cx);
     for left in WAYS {
         for how in [End::Ok, End::Cancel, End::Escape] {
             let _reply = cx
-                .update_window(o.win, |_, w, cx| ask_ai_password("c", "ai", w, cx))
+                .update_window(win, |_, w, cx| ask_ai_password("c", "ai", w, cx))
                 .unwrap();
-            wait_real(cx, "the prompt", |cx| {
-                present(cx, o.win, "ai-password-field")
-            });
-            let input = focused(cx, o.win);
-            type_secret(cx, o.win, &input, left);
-            end(cx, o.win, how, "ai-password-ok", "ai-password-cancel");
+            wait_real(cx, "the prompt", |cx| present(cx, win, "ai-password-field"));
+            let input = focused(cx, win);
+            type_secret(cx, win, &input, left);
+            end(cx, win, how, "ai-password-ok", "ai-password-cancel");
             gone(cx, &input, &format!("{left:?}, {how:?}"));
             wait_real(cx, "the prompt closes", |cx| {
-                !present(cx, o.win, "ai-password-field")
+                !present(cx, win, "ai-password-field")
             });
         }
     }
