@@ -391,7 +391,8 @@ pub fn text_menu_item_if(
     menu_row(id, None, label.into(), keys, enabled, cx).disabled(!enabled)
 }
 
-// The row draws its own glyph, in a slot it keeps when it has none, so the labels line up.
+// The row draws its own glyph. An icon row keeps its `slot` when it has none, so the labels line
+// up; a text row has no slot.
 fn menu_row(
     id: &'static str,
     slot: Option<Option<IconName>>,
