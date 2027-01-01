@@ -51,6 +51,7 @@ use crate::tokio_bridge;
 use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
+mod add_query;
 mod late_write;
 mod loaded_filter;
 mod quit_end;
@@ -65,6 +66,7 @@ use tab_filter::{Refusal, filtered, not_editable_reason};
 
 pub(crate) use tab_question::showing;
 
+pub use add_query::AddRefused;
 pub use loaded_filter::{FILTER_DEBOUNCE, SORTING_IN_DELAY, filter_hint};
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
@@ -848,6 +850,8 @@ pub struct TabModel {
     /// The open session ran a statement whose effect may end with it, such as a temporary table;
     /// a new session clears it.
     session_state: bool,
+    /// The generation of the last session that set either flag; kept once that session is gone.
+    changed_session: Option<u64>,
     /// The tab dropped a session whose settings had changed; the next run is refused once.
     lost_settings: bool,
     /// The open session's database label while a USE keeps it off the configured one.
@@ -1201,6 +1205,7 @@ impl TabModel {
             connected: false,
             settings_changed: false,
             session_state: false,
+            changed_session: None,
             lost_settings: false,
             current_database: None,
             results: Vec::new(),
@@ -2308,7 +2313,10 @@ impl TabModel {
         // Noted before any filter: a replaced run's statement changed the schema all the same.
         if matches!(event, Event::Executing { .. }) {
             self.schema_owed |= starts_schema_change(self.spec_engine(), &event);
-            self.session_state = self.session_state || leaves_state(self.spec_engine(), &event);
+            if !self.session_state && leaves_state(self.spec_engine(), &event) {
+                self.session_state = true;
+                self.changed_session = Some(self.session_gen);
+            }
         }
         self.settling = matches!(event, Event::Settling { .. });
         match event {
@@ -2349,6 +2357,7 @@ impl TabModel {
             }
             Event::SettingsChanged { database } => {
                 self.settings_changed = true;
+                self.changed_session = Some(self.session_gen);
                 self.current_database = database;
             }
             // The runner already refused this run for the session it lost, so the tab does not
