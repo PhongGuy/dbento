@@ -847,7 +847,10 @@ fn encoding_menu(
         .checked(encoding == current)
         .on_click(move |_, _, cx| {
             let _ = this.update(cx, |dialog, cx| {
-                dialog.change(|f| f.encoding = encoding, cx)
+                // Reading the file again drops the mapping, so the encoding in use changes nothing.
+                if dialog.form.encoding != encoding {
+                    dialog.change(|f| f.encoding = encoding, cx)
+                }
             });
         });
         menu.item(row)
