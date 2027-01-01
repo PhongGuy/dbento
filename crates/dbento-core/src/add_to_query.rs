@@ -19,6 +19,8 @@ const HEAD: &str = "-- Column filters added by Dbento. The database compares her
 const NAMES: &str = "-- The column names are those of the run. If a table's columns changed since, add the filters again.\n";
 const STORED: &str =
     "-- SQLite sorts every number before every text, also text that looks like a number.\n";
+const LARGE: &str =
+    "-- MariaDB may turn a computed number of 1e17 or more into 1e17 here (below zero, -1e17).\n";
 const ORDER_LOST: &str =
     "-- The query's own ORDER BY may not hold here; add one at the end if the order matters.\n";
 
@@ -63,7 +65,7 @@ pub enum AddToQueryError {
         column: String,
     },
     /// A MySQL FLOAT, whose shown value may equal no stored one.
-    #[error("{column} is a FLOAT, which the server shows rounded; compare it in the query")]
+    #[error("the server shows the FLOAT {column} rounded; compare it in the query")]
     Rounded {
         /// The filtered column.
         column: String,
@@ -168,7 +170,12 @@ pub fn add_to_query(
         "{HEAD}\
          -- The inner {word} drops no rows: it makes the server finish your query before it filters.\n\
          -- Without it the query can be faster, but may give other rows.\n\
-         {}{}{}{select}\nWHERE {}{};",
+         {}{}{}{}{select}\nWHERE {}{};",
+        if large_may_change(engine, columns) {
+            LARGE
+        } else {
+            ""
+        },
         if by_position { NAMES } else { "" },
         if stored_order { STORED } else { "" },
         if order.is_none() { ORDER_LOST } else { "" },
@@ -180,6 +187,16 @@ pub fn add_to_query(
         return Err(AddToQueryError::Unreadable);
     }
     Ok(text)
+}
+
+/// Whether the level may change a very large number of `columns`. MariaDB caps a computed DOUBLE in
+/// the temporary table it stores the level in, and cannot be told from MySQL here.
+fn large_may_change(engine: Engine, columns: &[ColumnInfo]) -> bool {
+    let double = |column: &ColumnInfo| {
+        let base = column.type_name().split([' ', '(']).next();
+        base.is_some_and(|base| base.eq_ignore_ascii_case("double"))
+    };
+    engine == Engine::Mysql && columns.iter().any(double)
 }
 
 /// The clause that leaves no row out but makes the engine finish a derived table first, as its

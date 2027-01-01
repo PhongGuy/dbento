@@ -286,6 +286,34 @@ fn filters_join_with_and_and_a_refusal_names_its_column() {
             column: "f".to_owned()
         }
     );
+    assert_eq!(
+        e.to_string(),
+        "the server shows the FLOAT f rounded; compare it in the query"
+    );
+}
+
+#[test]
+fn a_double_anywhere_in_a_mysql_result_warns_of_very_large_numbers() {
+    let text = |engine, ty: &str| {
+        let columns = [int(engine, "id"), ColumnInfo::new("r", ty, None)];
+        let sql = "SELECT id, r FROM t ORDER BY abs(id)";
+        add_to_query(engine, sql, Writes::No, &columns, &[(0, "=5")]).unwrap()
+    };
+    let warning = "-- MariaDB may turn a computed number of 1e17 or more into 1e17 here (below zero, -1e17).\n";
+    for ty in ["DOUBLE", "DOUBLE UNSIGNED"] {
+        let start = format!("{HEAD}{}{warning}{ORDER_LOST}SELECT", level("LIMIT"));
+        let got = text(Engine::Mysql, ty);
+        assert!(got.starts_with(&start), "{ty}: {got}");
+    }
+    for (engine, ty) in [
+        (Engine::Mysql, "DECIMAL"),
+        (Engine::Mysql, "FLOAT"),
+        (Engine::Postgres, "DOUBLE"),
+        (Engine::Sqlite, "DOUBLE"),
+    ] {
+        let got = text(engine, ty);
+        assert!(!got.contains("MariaDB"), "{engine:?} {ty}: {got}");
+    }
 }
 
 #[test]

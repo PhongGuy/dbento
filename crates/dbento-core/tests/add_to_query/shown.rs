@@ -57,6 +57,34 @@ async fn a_double_compares_as_the_number_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mariadb_turns_a_very_large_computed_double_into_another() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE TABLE large (id INT, v DOUBLE) ENGINE=InnoDB; \
+            INSERT INTO large VALUES (1, 1.5e22), (2, -1.5e22), (3, 1.5e16)",
+        )
+        .await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let e = Engine::Mysql;
+        let sql = "SELECT id, round(v, 2) AS r, v FROM large";
+        let w = whole(&mut s, sql).await;
+        let text = wrapped_text(e, sql, &w, 0, ">0");
+        assert!(text.contains("-- MariaDB may turn"), "{label}: {text}");
+        let got = cells(typed_rows(&mut s, &text, None).await);
+        let mut want = cells(w.rows);
+        let maria = label.starts_with("mariadb");
+        if maria {
+            want[0][1] = Cell::Text("100000000000000000.00".into());
+            want[1][1] = Cell::Text("-100000000000000000.00".into());
+        }
+        assert_eq!(got, want, "{label}");
+        let found: &[&str] = if maria { &[] } else { &["1"] };
+        differ(&mut s, e, &label, &[(sql, "r", ">1e18", found, &["1"])]).await;
+        finds(&mut s, e, &label, &[(sql, "v", ">1e18", &["1"])]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_mariadb_uuid_or_address_reads_as_the_text_shown() {
     for (label, fx) in my_fixtures("").await {
         if !label.starts_with("mariadb") {
