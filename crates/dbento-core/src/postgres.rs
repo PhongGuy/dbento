@@ -1653,7 +1653,7 @@ async fn read_to_end(
                 *phase = Phase::Stopping;
                 *left = cancel.wait + CAP_WAIT_MAX;
             }
-            read => {
+            read @ (Read::TimedOut | Read::Broke) => {
                 if let (Read::TimedOut, Some(looks)) = (read, &looks) {
                     looks_of(looks).let_go = true;
                 }

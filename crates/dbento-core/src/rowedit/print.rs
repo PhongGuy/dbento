@@ -56,13 +56,16 @@ impl PrintCheck {
     /// Whether the settings are known to differ, or not to be known, once the rows begin.
     pub fn differs(&self) -> bool {
         let looks = lock(&self.looks);
-        looks.before.as_ref().is_some_and(|s| !self.fits(s))
+        looks
+            .before
+            .as_ref()
+            .is_some_and(|s| !self.fits(s.as_ref()))
     }
 
     /// Whether every row is known to print as expected once the rows begin.
     pub fn steady(&self) -> bool {
         let looks = lock(&self.looks);
-        looks.steady && looks.before.as_ref().is_some_and(|s| self.fits(s))
+        looks.steady && looks.before.as_ref().is_some_and(|s| self.fits(s.as_ref()))
     }
 
     /// Whether the rows printed as expected; asked once the result has ended. Without a second
@@ -81,13 +84,13 @@ impl PrintCheck {
         };
         let found = tokio::time::timeout(ANSWER_WAIT, after).await;
         let completed = lock(&self.looks).completed;
-        matches!(found, Ok(Ok(found)) if self.fits(&found))
+        matches!(found, Ok(Ok(found)) if self.fits(found.as_ref()))
             && !self.differs()
             && (completed || steady)
     }
 
-    fn fits(&self, found: &Option<PrintSettings>) -> bool {
-        found.as_ref() == Some(&self.like)
+    fn fits(&self, found: Option<&PrintSettings>) -> bool {
+        found == Some(&self.like)
     }
 }
 
