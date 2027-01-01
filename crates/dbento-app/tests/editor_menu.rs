@@ -1,5 +1,5 @@
 //! The editor's right-click menu holds the app's actions, not the kit's LSP items.
-use crate::support::{label_of, opened, present, wait_real};
+use crate::support::{Opened, click_id, label_of, opened, present, wait_real};
 use dbento_app::keymap::{
     EXPLAIN_ANALYZE_KEYS, EXPLAIN_KEYS, FORMAT_SQL_KEYS, RUN_STATEMENT_KEYS, SAVE_QUERY_KEYS,
     TOGGLE_COMMENT_KEYS, chip_keys,
@@ -246,5 +246,49 @@ fn a_disabled_menu_row_is_drawn_faded(cx: &mut TestAppContext) {
         );
         let muted = cx.theme().muted_foreground;
         assert!(faded.is_some_and(|f| f.a <= muted.a * 0.5), "{faded:?}");
+    });
+}
+
+fn press(cx: &mut TestAppContext, o: &Opened, keys: &str) {
+    cx.update_window(o.win, |_, w, cx| w.press(keys, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn shift_f10_opens_the_editors_menu_each_time(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let editor = tab.read_with(cx, |t, _| t.editor().clone());
+    let sql = format!("SELECT 1 AS a;\nSELECT{}2 AS b", "\n".repeat(80));
+    cx.update_window(o.win, |_, w, cx| {
+        tab.update(cx, |t, cx| t.set_sql(&sql, w, cx));
+        editor.update(cx, |e, cx| {
+            e.set_selected_range(0..0, cx);
+            e.focus(w, cx);
+        });
+    })
+    .unwrap();
+    for time in ["first", "second"] {
+        press(cx, &o, "shift-f10");
+        assert!(
+            present(cx, o.win, "editor-menu-run"),
+            "the {time} Shift+F10 opens the menu"
+        );
+        press(cx, &o, "escape");
+        assert!(!present(cx, o.win, "editor-menu-run"));
+    }
+    let caret = |cx: &mut TestAppContext| editor.read_with(cx, |e, _| e.selected_range());
+    assert_eq!(caret(cx), 0..0, "the key leaves the caret alone");
+    cx.update_window(o.win, |_, w, cx| w.right_click("editor", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        caret(cx).start > 0,
+        "a right-click afterwards still moves the caret"
+    );
+    click_id(cx, o.win, "editor-menu-run");
+    wait_real(cx, "the run", |cx| {
+        label_of(cx, o.win, "cell-0-0").as_deref() == Some("2")
     });
 }

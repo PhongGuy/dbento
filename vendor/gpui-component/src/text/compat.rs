@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Element, ElementId, Entity, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, Refineable as _, RenderOnce,
-    SharedString, StyleRefinement, Styled, Window,
+    SharedString, Size, StyleRefinement, Styled, Window,
 };
 
 use std::time::Duration;
@@ -69,6 +69,41 @@ impl TextView {
         Self::from_inner(gpui_base::TextView::html(id, text))
     }
 
+    /// Resolves the component style onto the base view shared by rendering
+    /// and measurement.
+    fn resolved_inner(&self, cx: &App) -> gpui_base::TextView {
+        let mut inner = self.inner.clone();
+        if let Some(style) = self.text_style.clone() {
+            // Runs every frame: compare by pointer to detect a replaced theme
+            // without comparing fields.
+            #[cfg(any(feature = "tree-sitter", feature = "syntect"))]
+            if !std::sync::Arc::ptr_eq(
+                &style.highlight_theme,
+                &crate::highlighter::HighlightTheme::default_light(),
+            ) {
+                inner = inner.shared_code_block_highlighter(super::shared_code_block_highlighter(
+                    &style.highlight_theme,
+                ));
+            }
+            inner = inner.style(resolve_component_style(
+                crate::ActiveTheme::theme(cx),
+                style,
+            ));
+        }
+        inner
+    }
+
+    /// Lays out this view's document at `width` with unbounded height; see
+    /// [`gpui_base::TextView::measure`].
+    pub fn measure(
+        &self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Size<Pixels>, SharedString> {
+        self.resolved_inner(cx).measure(width, window, cx)
+    }
+
     fn from_inner(inner: gpui_base::TextView) -> Self {
         Self {
             inner,
@@ -82,7 +117,8 @@ impl TextView {
     ///
     /// Used for both rendering and intrinsic-size measurement. The returned source
     /// is authoritative: pending or failed loads never fall back to the document URL.
-    /// Without this override, images use Base's default URI and data URL handling.
+    /// Return the URL unchanged, `uri.clone().into()`, to keep Base's default URI and
+    /// data URL handling for that image.
     pub fn image_source<F>(mut self, resolver: F) -> Self
     where
         F: Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static,
@@ -297,26 +333,7 @@ impl Element for TextView {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut inner = self.inner.clone();
-        if let Some(style) = self.text_style.clone() {
-            // `request_layout` runs every frame, so this asks whether the
-            // caller ever replaced the theme -- a pointer comparison against
-            // the shared default -- rather than comparing two whole themes
-            // field by field.
-            #[cfg(any(feature = "tree-sitter", feature = "syntect"))]
-            if !std::sync::Arc::ptr_eq(
-                &style.highlight_theme,
-                &crate::highlighter::HighlightTheme::default_light(),
-            ) {
-                inner = inner.shared_code_block_highlighter(super::shared_code_block_highlighter(
-                    &style.highlight_theme,
-                ));
-            }
-            inner = inner.style(resolve_component_style(
-                crate::ActiveTheme::theme(cx),
-                style,
-            ));
-        }
+        let mut inner = self.resolved_inner(cx);
         let motion = self.motion.clone().or_else(|| {
             self.stream_fade.map(|fade| {
                 if !fade {

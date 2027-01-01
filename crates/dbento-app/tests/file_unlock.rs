@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::support::{FileOpened, LONG, click_id, file_opened, label_of, present, wait_real};
 use gpui_kit::TestAppContext;
 
-fn sqlite(dir: &Path) -> PathBuf {
+pub(crate) fn sqlite(dir: &Path) -> PathBuf {
     let p = dir.join("app.sqlite");
     rusqlite::Connection::open(&p)
         .unwrap()

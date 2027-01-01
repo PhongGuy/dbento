@@ -200,8 +200,8 @@ pub fn ask_ssh_prompt(
     // `done` keeps a dialog already on its way out from closing whatever opens above it.
     let done = Rc::new(Cell::new(false));
     let withdrawn = Rc::new(Cell::new(false));
-    // Focus inside the modal's own content is the sign it is the top dialog: the kit gives
-    // every newer dialog the focus and does not say which dialog is on top.
+    // Focus inside the modal's own content is the sign it is the top dialog, since the kit gives
+    // every newer dialog the focus. The kit's `active_dialog` would say so too.
     let mine = cx.focus_handle();
     let finish: Rc<Finish> = {
         let (tx, inputs, done) = (tx.clone(), Rc::clone(&inputs), Rc::clone(&done));

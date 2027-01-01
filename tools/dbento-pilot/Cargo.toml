@@ -12,8 +12,8 @@ publish = false
 [dependencies]
 dbento-app = { path = "../../crates/dbento-app" }
 dbento-core = { path = "../../crates/dbento-core", features = ["team"] }
-gpui-kit = "=1.1.0"
-gpui-pilot-host = { git = "https://github.com/PhongGuy/gpui-pilot", tag = "v0.17.1" }
+gpui-kit = "=1.2.0"
+gpui-pilot-host = { git = "https://github.com/PhongGuy/gpui-pilot", tag = "v0.18.0" }
 anyhow = "1"
 
 [dev-dependencies]
@@ -38,3 +38,5 @@ mongodb = { path = "../../vendor/mongodb" }
 tokio-postgres = { path = "../../vendor/tokio-postgres" }
 # Until a gpui-kit release resolves a gpui-component whose row-menu builder holds the table weakly.
 gpui-component = { path = "../../vendor/gpui-component" }
+# Until a gpui-kit release shows the scrollbar for every wheel and trackpad scroll again.
+gpui-base = { path = "../../vendor/gpui-base" }

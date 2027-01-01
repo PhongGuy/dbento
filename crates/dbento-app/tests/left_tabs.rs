@@ -198,11 +198,11 @@ const ONE: &str = "1 tab was left closed because the connection \"orders\" is no
                    workspace. It comes back when the connection does. To discard it, use \
                    \"Discard left-closed tabs\" in the command palette.";
 
-struct App {
+pub(crate) struct App {
     dir: tempfile::TempDir,
     files: tempfile::TempDir,
-    win: AnyWindowHandle,
-    shell: Entity<Shell>,
+    pub(crate) win: AnyWindowHandle,
+    pub(crate) shell: Entity<Shell>,
 }
 impl App {
     fn root(&self) -> PathBuf {
@@ -270,7 +270,7 @@ impl App {
         left.into_iter().map(|l| l.tab.draft).collect()
     }
     // The ids of the workspace's drafts on disk, sorted.
-    fn kept(&self) -> Vec<String> {
+    pub(crate) fn kept(&self) -> Vec<String> {
         let drafts = self.drafts().load(&self.root());
         let mut ids: Vec<_> = drafts.into_iter().map(|d| d.id).collect();
         ids.sort();
@@ -535,7 +535,7 @@ const NONE_LEFT: &str = "No left-closed tabs to discard.";
 const BAD_TOML: &str = "dbento.toml can't be read right now. Fix it, then discard the tabs.";
 
 // Two tabs left closed on `orders`, and `d2` open on `lite`.
-fn two_left(cx: &mut TestAppContext) -> App {
+pub(crate) fn two_left(cx: &mut TestAppContext) -> App {
     let tabs = vec![
         tab("orders", "d0", Some(1)),
         tab("orders", "d1", Some(2)),

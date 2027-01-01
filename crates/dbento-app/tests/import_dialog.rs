@@ -635,3 +635,45 @@ fn a_connection_removed_during_the_pick_says_so(cx: &mut TestAppContext) {
     );
     assert!(!present(cx, o.win, "import-dialog"));
 }
+
+#[gpui_kit::test]
+fn picking_the_encoding_in_use_keeps_the_mapping(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog(cx, &o, "id,name\n1,a\n");
+    wait_real(cx, "the mapping", |cx| {
+        map(cx, &o, 1).as_deref() == Some("name")
+    });
+    click_id(cx, o.win, ("import-map", 1usize));
+    click_id(cx, o.win, ("import-map-pick", 0usize));
+    assert_eq!(map(cx, &o, 1).as_deref(), Some("skip"));
+    // The menu opens on the encoding in use, so either key picks that one again.
+    for key in ["enter", "space"] {
+        click_id(cx, o.win, "import-encoding");
+        cx.update_window(o.win, |_, w, cx| w.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !present(cx, o.win, ("import-encoding-pick", 0usize)),
+            "{key} picks and closes the menu"
+        );
+        wait_real(cx, "a settled preview", |cx| run_enabled(cx, &o));
+        assert_eq!(map(cx, &o, 1).as_deref(), Some("skip"), "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn picking_the_encoding_in_use_reads_a_failed_file_again(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog(cx, &o, "id,name\n1,\"a\n");
+    wait_real(cx, "the read error", |cx| {
+        present(cx, o.win, "import-error") && !run_enabled(cx, &o)
+    });
+    csv(&o, "id,name\n1,a\n");
+    click_id(cx, o.win, "import-encoding");
+    cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    wait_real(cx, "the preview of the repaired file", |cx| {
+        row(cx, &o, 0).as_deref() == Some("1 | a")
+    });
+    assert!(!present(cx, o.win, "import-error"));
+}

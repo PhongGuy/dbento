@@ -358,7 +358,8 @@ pub fn text_menu_item(
     menu_row(id, None, label.into(), keys, true, cx)
 }
 
-/// How faint a disabled menu row draws, against the theme's muted text.
+/// How faint a disabled menu row draws against the theme's muted text, and the disabled Run
+/// button's divider. Equals the kit's fade of a disabled control, which the kit keeps private.
 pub const DISABLED_OPACITY: f32 = 0.5;
 
 /// The text colour a menu row forces: none when `enabled`, so it takes the menu's own, else
@@ -390,7 +391,8 @@ pub fn text_menu_item_if(
     menu_row(id, None, label.into(), keys, enabled, cx).disabled(!enabled)
 }
 
-// The row draws its own glyph: the kit forces menu icons to 12 px whatever their size.
+// The row draws its own glyph. An icon row keeps its `slot` when it has none, so the labels line
+// up; a text row has no slot.
 fn menu_row(
     id: &'static str,
     slot: Option<Option<IconName>>,

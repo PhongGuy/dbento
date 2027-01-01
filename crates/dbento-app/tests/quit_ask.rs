@@ -16,7 +16,7 @@ fn run_long(cx: &mut TestAppContext, o: &Opened) {
         m.read_with(cx, |m, _| !m.results().is_empty() && m.running())
     });
 }
-fn running_long(cx: &mut TestAppContext) -> Opened {
+pub(crate) fn running_long(cx: &mut TestAppContext) -> Opened {
     let o = opened(cx, T, "", 0);
     run_long(cx, &o);
     o

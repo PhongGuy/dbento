@@ -268,7 +268,7 @@ fn the_run_after_a_save_asks_nothing_and_says_that_it_drops_the_text(cx: &mut Te
 }
 
 // b, then a followed link to a's first row in the preview, whose `pic` holds bad text.
-fn followed(cx: &mut TestAppContext) -> Opened {
+pub(crate) fn followed(cx: &mut TestAppContext) -> Opened {
     let o = launched(cx, LINKS, "");
     o.open_relation(cx, "b", RelationKind::Table);
     o.wait_browse(cx, B);

@@ -2,9 +2,11 @@ use crate::support;
 use dbento_app::sidebar::menu_icon;
 use dbento_app::theme::Appearance;
 use dbento_app::ui::{self, APP_ICON, AppAssets, Icons};
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, AssetSource as _, Context, InteractiveElement as _, IntoElement,
+    AppContext as _, AssetSource as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, TestAppContext, TestSupportExt as _, Window, div, px,
 };
 
@@ -159,4 +161,56 @@ fn no_source_file_styles_a_secondary_button_by_hand() {
         }
     }
     assert!(bare.is_empty(), "use ui::secondary instead: {bare:?}");
+}
+
+/// One primary button that counts its presses.
+struct Counting {
+    focus: FocusHandle,
+    off: bool,
+    presses: u32,
+}
+impl Render for Counting {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().child(
+            Button::new("counting")
+                .primary()
+                .label("Count")
+                .track_focus(&self.focus)
+                .disabled(self.off)
+                .on_click(cx.listener(|this, _, _, _| this.presses += 1)),
+        )
+    }
+}
+
+// A disabled button keeps its colour, only fainter, so what it must not do is pinned here.
+#[gpui_kit::test]
+fn a_disabled_button_answers_neither_a_click_nor_enter(cx: &mut TestAppContext) {
+    support::init(cx);
+    let (win, view) = support::open_window(cx, Default::default(), |_, cx| {
+        cx.new(|cx| Counting {
+            focus: cx.focus_handle(),
+            off: false,
+            presses: 0,
+        })
+    })
+    .unwrap();
+    for (off, want) in [(false, 2), (true, 2), (false, 4)] {
+        cx.update_window(win, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.off = off;
+                v.focus.focus(w, cx);
+                cx.notify();
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        support::click_id(cx, win, "counting");
+        cx.update_window(win, |_, w, cx| {
+            view.update(cx, |v, cx| v.focus.focus(w, cx));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.presses), want, "off: {off}");
+    }
 }
