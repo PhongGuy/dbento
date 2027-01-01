@@ -6,6 +6,7 @@ use crate::quit_history::{SLOW_WRITE, entries};
 use crate::support;
 use dbento_app::app::{AppPaths, start};
 use dbento_app::drafts::Drafts;
+use dbento_app::history::CLOSED_WAIT;
 use dbento_app::launch::Target;
 use dbento_app::shell::Shell;
 use dbento_app::tab_model::CUT_WRITE;
@@ -15,7 +16,7 @@ use dbento_core::update::InstallKind;
 use gpui_kit::{AnyWindowHandle, AppContext as _, AsyncApp, Entity};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many texts the child has typed when it says it is ready.
 const READY_AT: u32 = 12;
@@ -349,4 +350,143 @@ fn a_closed_window_leaves_a_slow_disk_time_to_save() {
     assert!(kind.is_file(), "the setting was lost: {out}");
     let saved = std::fs::read_to_string(&settings).unwrap();
     assert!(saved.contains("15"), "{saved}");
+}
+
+/// Runs two writes one after the other. With a file `stay` in its folder the window stays open;
+/// without, it closes, after a setting changed if there is a file `setting` or `fifo`. The last
+/// puts a FIFO, which nobody writes to, where `settings.json` was.
+#[test]
+fn child_with_unwritten_history() {
+    let Some(dir) = child_dir("child_with_unwritten_history") else {
+        return;
+    };
+    let settings = AppPaths::in_dir(&dir.join("state")).settings;
+    app_until_a_signal(&dir.clone(), async move |win, shell, cx| {
+        let model = cx.update(|cx| shell.read(cx).tab().unwrap().read(cx).model().clone());
+        for sql in WRITES {
+            model.update(cx, |m, cx| m.run(sql.into(), cx));
+            while model.read_with(cx, |m, _| m.running() || m.results().is_empty()) {
+                pause(cx).await;
+            }
+        }
+        // The parent waits for this, so its clock starts with the quit, not with the close.
+        let ready = dir.join("ready");
+        if dir.join("stay").exists() {
+            std::fs::write(ready, "").unwrap();
+            return;
+        }
+        cx.update(|cx| {
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() {
+                    std::fs::write(&ready, "").unwrap();
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+        cx.update_window(win, |_, w, cx| {
+            let fifo = dir.join("fifo").exists();
+            if fifo || dir.join("setting").exists() {
+                let store = dbento_app::settings_store::store(cx).unwrap();
+                store.update(cx, |s, cx| s.change(cx, |s| s.ui_font.size = 15));
+            }
+            if fifo {
+                let _ = std::fs::remove_file(&settings);
+                let made = Command::new("mkfifo").arg(&settings).status();
+                assert!(made.unwrap().success());
+            }
+            shell.update(cx, |s, cx| s.close_unasked(w, cx));
+        })
+        .unwrap();
+    });
+}
+
+const WRITES: [&str; 2] = ["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)"];
+
+/// A child with both writes ended and its quit begun (with `stay`, its window open), while this
+/// process holds the history as a compaction would.
+struct Blocked {
+    dir: tempfile::TempDir,
+    child: Reaped,
+    lock: std::fs::File,
+}
+
+fn blocked(flags: &[&str]) -> Blocked {
+    let dir = prepared();
+    for flag in flags {
+        std::fs::write(dir.path().join(flag), "").unwrap();
+    }
+    let lock = std::fs::File::create(AppPaths::in_dir(&dir.path().join("state")).history).unwrap();
+    lock.lock().unwrap();
+    let child = spawn_child_of("quit_signals", "child_with_unwritten_history", dir.path());
+    wait_ready(dir.path());
+    Blocked { dir, child, lock }
+}
+
+impl Blocked {
+    /// The history, oldest first.
+    fn told(&self) -> Vec<String> {
+        let told = entries(&self.dir.path().join("state"));
+        told.iter().rev().map(|e| e.sql().to_owned()).collect()
+    }
+}
+
+// Longer than the end of a session would wait, so the wait must be a closed window's.
+#[test]
+fn a_closed_window_waits_for_the_history_it_still_has_to_write() {
+    let mut b = blocked(&[]);
+    std::thread::sleep(Duration::from_millis(2500));
+    b.lock.unlock().unwrap();
+    let (status, out) = finish(&mut b.child, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert_eq!(b.told(), WRITES, "{out}");
+}
+
+#[test]
+fn a_history_that_stays_locked_costs_a_close_a_few_seconds_and_is_told() {
+    let mut b = blocked(&["setting"]);
+    let started = Instant::now();
+    let (status, out) = finish(&mut b.child, Duration::from_secs(20));
+    let took = started.elapsed();
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("the last query history was not kept: an earlier write has not ended"),
+        "{out}"
+    );
+    // Half a second for a parent that saw the quit begin late, three for a busy machine.
+    assert!(took > CLOSED_WAIT - Duration::from_millis(500), "{took:?}");
+    assert!(
+        took < quit_save::CLOSED_LIMIT + Duration::from_secs(3),
+        "{took:?}"
+    );
+    assert!(b.told().is_empty(), "skipped, not written unlocked");
+    let settings = AppPaths::in_dir(&b.dir.path().join("state")).settings;
+    let saved = std::fs::read_to_string(settings).unwrap();
+    assert!(saved.contains("15"), "{saved}");
+}
+
+#[test]
+fn settings_that_never_answer_cost_a_close_no_history() {
+    let mut b = blocked(&["fifo"]);
+    std::thread::sleep(Duration::from_millis(1000));
+    b.lock.unlock().unwrap();
+    let (status, out) = finish(&mut b.child, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("the last changes were not all written before the app quit"),
+        "the settings answered: {out}"
+    );
+    assert_eq!(b.told(), WRITES, "{out}");
+}
+
+#[test]
+fn a_term_does_not_wait_long_for_a_locked_history() {
+    let mut b = blocked(&["stay"]);
+    let sent = Instant::now();
+    send(&b.child, &["TERM"]);
+    let (status, out) = finish(&mut b.child, Duration::from_secs(10));
+    let took = sent.elapsed();
+    assert_eq!(status.code(), Some(143), "{out}");
+    assert!(took < exit::BACKSTOP, "{took:?}: {out}");
+    assert!(out.contains("the last query history was not kept"), "{out}");
 }

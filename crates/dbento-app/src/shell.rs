@@ -1047,6 +1047,7 @@ impl Shell {
             theme::apply(this.appearance, window.appearance(), window, cx);
         });
         let history_log = cx.new(|_| HistoryLog::new(services.paths.history.clone()));
+        crate::history::finish_at_quit(&history_log, cx);
         let state_file = Arc::new(ChangeQueue::new(services.paths.state.clone()));
         let approvals = poll_approvals(services.paths.approvals.clone(), window, cx);
         let approval_asks = ask_approvals(services.paths.approvals.clone(), window, cx);
