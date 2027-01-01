@@ -2749,9 +2749,8 @@ impl Render for QueryTab {
                                 .w(px(1.))
                                 .h(px(28.))
                                 .bg(primary)
-                                // Disabled halves draw primary at 15 %, so the divider fades
-                                // with them.
-                                .when(no_run, |d| d.opacity(0.15))
+                                // The divider fades as far as the disabled halves beside it.
+                                .when(no_run, |d| d.opacity(ui::DISABLED_OPACITY))
                                 .child(div().size_full().bg(primary_fg.opacity(0.4))),
                         )
                         .child(

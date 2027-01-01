@@ -358,7 +358,8 @@ pub fn text_menu_item(
     menu_row(id, None, label.into(), keys, true, cx)
 }
 
-/// How faint a disabled menu row draws, against the theme's muted text.
+/// How faint a disabled menu row draws against the theme's muted text, and the disabled Run
+/// button's divider. Equals the kit's fade of a disabled control, which the kit keeps private.
 pub const DISABLED_OPACITY: f32 = 0.5;
 
 /// The text colour a menu row forces: none when `enabled`, so it takes the menu's own, else
