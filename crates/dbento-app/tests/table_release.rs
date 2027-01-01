@@ -1,5 +1,5 @@
 //! A kit table that has been drawn is freed once its last handle goes, and the vendored
-//! gpui-component that makes it so stays in force until a kit release carries the fix.
+//! gpui-component, whose row-menu builder holds the table weakly, is the one resolved.
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -87,17 +87,17 @@ fn locked_gpui_component() -> (String, bool) {
     (version, registry)
 }
 
-// Kit 1.1.0's own gpui-component never frees a drawn table; the vendored copy fixes that.
+// The registry's 1.2.0 still holds the table strongly in its row-menu builder; the vendored copy does not.
 #[test]
 fn the_vendored_gpui_component_is_still_the_one_resolved() {
     let (version, registry) = locked_gpui_component();
     let parts: Vec<u64> = version.split('.').map(|p| p.parse().unwrap()).collect();
     assert!(
-        parts <= vec![1, 1, 0],
-        "gpui-component {version} is locked: re-check the kit fix and drop vendor/gpui-component"
+        parts <= vec![1, 2, 0],
+        "gpui-component {version} is locked: re-check the row-menu builder, then drop or re-vendor vendor/gpui-component"
     );
     assert!(
-        !(version == "1.1.0" && registry),
-        "vendor patch not applied: gpui-component 1.1.0 resolves from the registry"
+        !(version == "1.2.0" && registry),
+        "vendor patch not applied: gpui-component 1.2.0 resolves from the registry"
     );
 }

@@ -1,16 +1,18 @@
-Source: crates.io gpui-component 1.1.0 (gpui-component-1.1.0.crate),
-sha256 fc086c257e6fe82d2b71bcd895ed95fe45439878b3bc4978ed1f5498188c7920.
+Source: crates.io gpui-component 1.2.0 (gpui-component-1.2.0.crate),
+sha256 7017d5385745fa2ba3650b64a986dd20dba8a403294d9e2a23e115bbb30a9a48.
 The tarball is unchanged except for the patches below.
 
 P1
   Change: TableState's row context menu builder holds the table weakly
-          and returns the menu untouched once the table is gone. The
-          builder captured a strong Entity<TableState>, and the table keeps
-          that builder through its row_menu keyboard trigger once painted,
-          so a drawn table and its delegate were never freed.
+          and returns the menu untouched once the table is gone. Upstream
+          the builder captures a strong Entity<TableState>, and the table
+          is freed only because its row_menu keyboard handle to the painted
+          trigger is weak. With the patch, no holder of the builder can
+          keep a closed table and its delegate alive.
   Files: src/table/state.rs
-  Upstream: none
+  Upstream: none for the builder
 
 Drop condition: remove this directory, its workspace exclude and both
 [patch.crates-io] entries when a gpui-kit release resolves a
-gpui-component whose row-menu builder holds the table weakly.
+gpui-component whose row-menu builder holds the table weakly. 1.2.0 does
+not: its builder in src/table/state.rs still captures cx.entity().
