@@ -1,8 +1,9 @@
-//! What a dialog hands to a query tab, and why the shell may refuse to open it.
+//! What a dialog or a result hands to a query tab, and why the shell may refuse to open it.
 
 use dbento_core::ConnectionConfig;
 
-/// SQL a dialog wrote for one connection, and that connection as it was when the dialog opened.
+/// SQL written for one connection, and that connection as it was then: when the dialog opened, or
+/// when the result ran.
 #[derive(Debug, Clone)]
 pub struct HandOver {
     /// The connection the SQL was written for, with its settings at that time.
@@ -11,6 +12,9 @@ pub struct HandOver {
     pub sql: String,
     /// Whether to run it at once, rather than only open it.
     pub run: bool,
+    /// The SQL only reads and is not run, so a read-only connection or another transaction mode
+    /// takes it.
+    pub reads_only: bool,
 }
 
 /// Why nothing opened. All but `NoTab` carry the connection's name.
@@ -22,6 +26,8 @@ pub enum HandOverRefused {
     ReadOnly(String),
     /// A session on that name would no longer be the same one.
     Changed(String),
+    /// The same, for SQL made from a result.
+    ChangedSinceRun(String),
     /// The connection opens transactions in another way now.
     Mode(String),
     /// The window is closing.
@@ -40,6 +46,10 @@ impl std::fmt::Display for HandOverRefused {
                 f,
                 "The settings of {name} changed while this was open. Close this and start again."
             ),
+            Self::ChangedSinceRun(name) => write!(
+                f,
+                "The settings of {name} changed since this ran. Run it again."
+            ),
             Self::Mode(name) => write!(
                 f,
                 "The transaction mode of {name} changed while this was open. Close this and start again."
@@ -51,17 +61,24 @@ impl std::fmt::Display for HandOverRefused {
 
 impl std::error::Error for HandOverRefused {}
 
-/// Whether `now`, the connection of that name today, is still the one `then` describes.
+/// Whether `now`, the connection of that name today, is still the one `req` was written for.
 /// `locked` is whether the explorer shows it as read-only.
 pub fn check(
-    then: &ConnectionConfig,
+    req: &HandOver,
     now: Option<&ConnectionConfig>,
     locked: bool,
 ) -> Result<(), HandOverRefused> {
+    let then = &req.config;
     let name = || then.name().to_owned();
     let Some(now) = now else {
         return Err(HandOverRefused::Gone(name()));
     };
+    if req.reads_only {
+        return match then.same_session(now) {
+            true => Ok(()),
+            false => Err(HandOverRefused::ChangedSinceRun(name())),
+        };
+    }
     // Read-only is part of what `same_session` compares, so it goes first to name the reason.
     if locked || now.read_only() {
         return Err(HandOverRefused::ReadOnly(name()));

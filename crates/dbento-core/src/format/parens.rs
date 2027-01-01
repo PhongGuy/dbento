@@ -110,6 +110,10 @@ fn toks_close(sql: &str, toks: Option<&[Tok]>) -> bool {
 }
 
 fn postgres_closes(sql: &str) -> bool {
+    // `scan_tokens` reads through a null pointer when the text holds no token.
+    if sql.trim().is_empty() {
+        return false;
+    }
     scan_tokens(sql).is_ok_and(|tokens| {
         let text = |start: i32, end: i32| {
             let (start, end) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
@@ -184,4 +188,17 @@ fn stands_alone(comment: &str, quotes: MysqlQuotes) -> bool {
         && !code.ends_with('/')
         && toks_left_open(code, &toks) == Some(0)
         && toks.last().is_none_or(|t| t.kind != Kind::LineComment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closes_unopened;
+    use crate::Engine;
+
+    #[test]
+    fn a_postgres_text_without_code_closes_nothing() {
+        for sql in ["", " \n", "-- )", "/* ) */"] {
+            assert!(!closes_unopened(Engine::Postgres, sql), "{sql:?}");
+        }
+    }
 }

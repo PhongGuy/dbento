@@ -1328,6 +1328,10 @@ impl Shell {
         }
         self.save_layout(window, cx);
         self.flush_saved();
+        // Now, so the wait for the sessions covers it and a failure can still be shown.
+        if let Some(settings) = settings_store::store(cx) {
+            settings.update(cx, |s, cx| s.flush(cx));
+        }
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
         // What was typed goes with its dialog, and so does all above it: the window may still be
@@ -1959,7 +1963,7 @@ impl Shell {
             let sidebar = self.sidebar.as_ref();
             sidebar.is_some_and(|s| s.read(cx).shows_lock(c))
         });
-        ddl_handover::check(&req.config, now.as_deref(), locked)?;
+        ddl_handover::check(&req, now.as_deref(), locked)?;
         if self.closing {
             return Err(HandOverRefused::NoTab);
         }
@@ -1974,6 +1978,10 @@ impl Shell {
         // Left unsaved, so closing the tab asks before the SQL is lost.
         tab.update(cx, |t, cx| {
             t.set_sql(&req.sql, window, cx);
+            // A query with conditions added at its end opens on them.
+            if req.reads_only {
+                t.caret_to_end(cx);
+            }
             if req.run {
                 t.run_all(cx);
             }
@@ -2502,6 +2510,12 @@ impl Shell {
                 this.edit_connection(&name, window, cx);
             }
             QueryTabEvent::CloseResults(which) => this.close_results(tab, which, window, cx),
+            QueryTabEvent::AddToQuery(req) => {
+                if let Err(why) = this.hand_over((**req).clone(), |_, _| {}, window, cx) {
+                    let (text, kind) = (why.to_string(), ui::NoticeKind::Warning);
+                    ui::notice(window, cx, ui::Notice { text, kind });
+                }
+            }
             QueryTabEvent::DiskReload => this.take_disk_text(tab, window, cx),
             QueryTabEvent::DiskKeep => tab.update(cx, |t, cx| t.keep_mine(cx)),
             QueryTabEvent::DiskClose => {
