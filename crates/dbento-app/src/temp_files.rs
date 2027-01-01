@@ -8,7 +8,7 @@ use dbento_core::{KeptTemp, KeptWhy, TempRecords};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, InteractiveElement as _, IntoElement as _,
+    Anchor, AnyWindowHandle, App, AppContext as _, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Task,
     TestSupportExt as _, Window, div,
 };
@@ -68,6 +68,8 @@ fn tell(records: TempRecords, left: KeptTemp, more: usize, window: &mut Window, 
         .with_type(NotificationType::Warning)
         // Nothing says the path again, so it stays until the user has read it.
         .autohide(false)
+        // The rows at the top, such as the crash report's, have buttons it would cover there.
+        .placement(Anchor::BottomRight)
         .on_close(move |_, cx| {
             if let Some((records, left)) = untold.take() {
                 in_background(move || records.told(&left), cx).detach();

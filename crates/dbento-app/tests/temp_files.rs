@@ -14,7 +14,7 @@ use dbento_app::temp_files::sweep;
 use dbento_core::export::{ExportFormat, ExportOptions};
 use dbento_core::{ParamValues, StatePaths, TempRecords};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, TestAppContext, point, px, size};
 
 const NOTICE: &str = "temp-files-notice";
 
@@ -297,4 +297,33 @@ fn a_leftover_whose_window_closed_before_its_notice_is_not_told(cx: &mut TestApp
     wait_real(cx, "the sweep", |_| !removed.file.exists());
     cx.run_until_parked();
     assert!(complete.record.exists(), "a later start tells it");
+}
+
+// The crash row has its buttons at the top and stays until it is answered, as this notice does.
+#[gpui_kit::test]
+fn a_leftover_leaves_the_crash_row_in_reach(cx: &mut TestAppContext) {
+    use crate::crash_notice::{RUN, report, seed};
+    use crate::support::rail::bounds;
+    support::init(cx);
+    let (state, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let left = leave(state.path(), user.path(), "a", 'f');
+    seed(state.path(), RUN, &report(1));
+    let (win, _) = support::start(cx, services(state.path()), None).unwrap();
+    wait_real(cx, "both", |cx| {
+        present(cx, win, "crash-banner") && present(cx, win, NOTICE)
+    });
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    for (w, h) in [(1280., 800.), (min_w, min_h)] {
+        cx.simulate_window_resize(win, size(px(w), px(h)));
+        // The notice ends its way in first.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        let notice = bounds(cx, win, NOTICE);
+        let row = bounds(cx, win, "crash-banner");
+        assert!(!notice.intersects(&row), "{w}: {notice:?} over {row:?}");
+        let window = Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)));
+        assert!(notice.is_contained_within(&window), "{w}: {notice:?}");
+    }
+    click_id(cx, win, "crash-dismiss");
+    assert!(!present(cx, win, "crash-banner"));
+    assert!(present(cx, win, NOTICE) && left.record.exists());
 }
