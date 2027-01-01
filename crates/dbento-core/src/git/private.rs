@@ -1232,6 +1232,20 @@ impl PrivateHold {
 /// calls may take together, as it runs on the UI thread.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
+/// Those of `team` in whose place something from the folder `old` would stand, as `look` finds it: the
+/// disk alone knows which names it takes for one. What cannot be looked at may be there.
+fn standing<'a>(
+    team: impl IntoIterator<Item = &'a Vec<u8>>,
+    old: &[u8],
+    look: impl Fn(&[u8]) -> io::Result<Spot>,
+) -> Vec<&'a Vec<u8>> {
+    let is_there = |path: &&Vec<u8>| {
+        let rest = &path[connection_folder(path).len()..];
+        !matches!(look(&[old, rest].concat()), Ok(Spot::Missing))
+    };
+    team.into_iter().filter(is_there).collect()
+}
+
 /// Refuses to rename the folder `old` to `new` where one of its files, private ones included, would
 /// stand where commit `head` or the index has another: a save would send the one for the other, and no
 /// note could tell them apart. Case counts nowhere, as the disk of a teammate may ignore it. A file
@@ -1293,15 +1307,19 @@ fn refuse_to_take_a_place(
             }
         }
     }
+    let goes_home = |rest: &[u8]| {
+        let moved = note.moved.get(&[old.as_bytes(), rest].concat());
+        let to = [new.as_bytes(), rest].concat();
+        moved.is_some_and(|moved| moved.is_gone && moved.from == to)
+    };
+    let standing = standing(team.values(), old.as_bytes(), |path| spot(dir, path));
+    let standing = standing.into_iter();
+    taken.extend(standing.filter(|path| !goes_home(&path[connection_folder(path).len()..])));
     for rest in moving {
-        let (at, to) = (
-            [old.as_bytes(), rest].concat(),
-            [new.as_bytes(), rest].concat(),
-        );
-        let home = note.moved.get(&at).filter(|moved| moved.is_gone);
-        if home.is_some_and(|moved| moved.from == to) {
+        if goes_home(rest) {
             continue;
         }
+        let to = [new.as_bytes(), rest].concat();
         // A file takes the place of a folder with all in it too, and the other way round.
         let key = folded(&to);
         let above = folders_of(&key).map(|(_, folder)| folder);
@@ -2100,6 +2118,36 @@ mod tests {
         fs::create_dir(at("old")).unwrap();
         let gone = look(&come);
         assert!(gone.moved.is_empty() && gone.has_left(old));
+    }
+
+    /// As macOS and Windows look a name up, which git's list of the folder says nothing of.
+    #[test]
+    fn a_disk_that_takes_two_names_for_one_finds_what_stands_in_a_place() {
+        let as_one = |path: &[u8]| {
+            let path = String::from_utf8(path.to_vec()).unwrap();
+            path.to_lowercase().replace("e\u{301}", "\u{e9}")
+        };
+        let team = [
+            "queries/a/q.sql",
+            "queries/a/e\u{301}.sql",
+            "queries/A/sub/R.sql",
+            "queries/a/other.sql",
+        ]
+        .map(|path| path.as_bytes().to_vec());
+        let there = [
+            "queries/B/Q.sql",
+            "queries/B/\u{e9}.sql",
+            "queries/B/Sub/r.sql",
+        ]
+        .map(|path| as_one(path.as_bytes()));
+        let look = |path: &[u8]| {
+            let is_there = there.contains(&as_one(path));
+            Ok(if is_there { Spot::File } else { Spot::Missing })
+        };
+        let found = standing(&team, b"queries/b", look);
+        assert_eq!(found, team[..3].iter().collect::<Vec<_>>());
+        let denied = |_: &[u8]| Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(standing(&team, b"queries/b", denied).len(), team.len());
     }
 
     #[test]

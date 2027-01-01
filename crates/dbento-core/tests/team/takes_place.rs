@@ -63,7 +63,10 @@ fn refused(sb: &Sandbox, w: &Path, old: &str, new: &str, paths: &[&str]) {
         panic!("{old} to {new} was not refused: {got:?}");
     };
     let said = e.to_string();
-    let SyncError::TakesPlace { paths: taken, from } = e else {
+    let SyncError::TakesPlace {
+        paths: taken, from, ..
+    } = e
+    else {
         unreachable!()
     };
     assert_eq!(taken, paths, "{said}");
@@ -297,6 +300,43 @@ fn a_reader_and_a_folder_no_team_syncs_are_never_refused() {
         assert_eq!(read(&w, A), Some(text(B)));
         assert_eq!(read(&w, B), Some(text(A)));
     }
+}
+
+#[test]
+fn a_file_that_moved_from_elsewhere_does_not_go_home_to_another_s_place() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, B]);
+    rename_from(&sb, &w, "b", "d");
+    rename_from(&sb, &w, "a", "c");
+    refused(&sb, &w, "c", "b", &[B]);
+    rename_from(&sb, &w, "c", "a");
+}
+
+#[test]
+fn a_folder_does_not_stand_in_its_own_way_when_only_its_case_changes() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, B]);
+    rename_from(&sb, &w, "a", "A");
+    assert_eq!(read(&w, "queries/A/q.sql"), Some(text(A)));
+}
+
+#[test]
+fn a_file_that_only_the_branch_has_keeps_its_place_too() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, B]);
+    sb.git(&w, &["rm", "-q", "--cached", A]);
+    rename_from(&sb, &w, "a", "c");
+    refused(&sb, &w, "b", "a", &[A]);
+}
+
+/// Git lists no empty folder, so only a look at the disk finds it.
+#[test]
+fn what_git_does_not_list_takes_a_place_too() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &["queries/a/x", B]);
+    rename_from(&sb, &w, "a", "c");
+    fs::create_dir(w.join("queries/b/x")).unwrap();
+    refused(&sb, &w, "b", "a", &["queries/a/x"]);
 }
 
 #[test]
