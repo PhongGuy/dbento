@@ -41,6 +41,7 @@ use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask_closable, ask_on};
 use crate::crash::writes::InFlight;
+use crate::ddl_handover::HandOver;
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftOp, DraftSlot, Moved, OpQueue};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
@@ -62,8 +63,8 @@ use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::quit_save::report;
 use crate::record_form::{ROWS_CHANGED, say_dropped};
 use crate::results_pane::{
-    CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged,
-    clock_hm, format_rows, skip_notice,
+    AddToQuery, CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect,
+    ShownChanged, clock_hm, format_rows, skip_notice,
 };
 use crate::row_color::tag_mark;
 use crate::run_target::run_range;
@@ -756,6 +757,8 @@ pub enum QueryTabEvent {
     DiskClose,
     /// The results pane asked to close these results, by index.
     CloseResults(Vec<usize>),
+    /// The results pane asked to open a result's query with its column filters in a new tab.
+    AddToQuery(Box<HandOver>),
     /// The object tab asked to download its object to a file the user picks.
     DownloadObject(ObjectKey),
     /// The tab's discard question left the screen.
@@ -863,7 +866,7 @@ pub struct QueryTab {
     _open_table: Subscription,
     _drafts_lost: Subscription,
     _catalog: Option<Subscription>,
-    _results_events: [Subscription; 5],
+    _results_events: [Subscription; 6],
     _expand_snippet: Subscription,
 }
 
@@ -1015,6 +1018,9 @@ impl QueryTab {
             }),
             cx.subscribe(&results, |_, _, e: &CloseResults, cx| {
                 cx.emit(QueryTabEvent::CloseResults(e.0.clone()))
+            }),
+            cx.subscribe(&results, |_, _, e: &AddToQuery, cx| {
+                cx.emit(QueryTabEvent::AddToQuery(Box::new(e.0.clone())))
             }),
             // The model does not notify when another result is picked; Count follows the pick.
             cx.subscribe(&results, |_, _, _: &ShownChanged, cx| cx.notify()),

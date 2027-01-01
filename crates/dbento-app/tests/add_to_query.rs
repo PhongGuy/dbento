@@ -1,13 +1,18 @@
 //! The filters of a query's result go into a new tab as SQL, which does not run, or a reason says
 //! why not.
 use crate::support::loaded_filter::{QUERY, T, narrow, queried, queried_with};
-use crate::support::{Opened, files_changed, opened, rewrite, tab_sql};
+use crate::support::rail::bounds;
+use crate::support::{
+    Opened, click_id, files_changed, has_tip, label_of, opened, present, resize, rewrite, tab_sql,
+};
 use dbento_app::ddl_handover::{HandOver, HandOverRefused};
 use dbento_app::runner::Event;
 use dbento_app::tab_model::AddRefused;
 use dbento_core::{ParamName, ParamValue, ParamValues};
 use gpui_kit::{AppContext as _, TestAppContext};
 use std::sync::Arc;
+
+const ADD: &str = "loaded-filters-add";
 
 fn ask(cx: &mut TestAppContext, o: &Opened, stmt: usize) -> Result<HandOver, AddRefused> {
     o.model(cx).read_with(cx, |m, _| m.add_to_query(stmt))
@@ -250,4 +255,87 @@ fn a_closed_result_is_no_longer_there(cx: &mut TestAppContext) {
     assert!(m.update(cx, |m, cx| m.close_result(0, cx)));
     assert!(!m.read_with(cx, |m, _| m.offers_add_to_query(0)));
     assert_eq!(ask(cx, &o, 0).unwrap_err(), AddRefused::Gone);
+}
+
+#[gpui_kit::test]
+fn the_button_opens_the_tab(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    assert!(!present(cx, o.win, ADD), "nothing is filtered");
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    assert_eq!(label_of(cx, o.win, ADD).as_deref(), Some("Add to query"));
+    assert!(has_tip(cx, &o, ADD));
+    assert_eq!(
+        label_of(cx, o.win, "tooltip-text").as_deref(),
+        Some(
+            "Add to query: opens a new tab with this query and the column filters as conditions. Nothing runs. The grid's sort is not included."
+        )
+    );
+    click_id(cx, o.win, ADD);
+    cx.run_until_parked();
+    assert_eq!(tabs(cx, &o), 2);
+    assert!(tab_sql(cx, &o).contains("q.name LIKE '%ann%'"));
+}
+
+#[gpui_kit::test]
+fn a_refusal_shows_a_notice_and_opens_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT id AS a, name AS a FROM t");
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    click_id(cx, o.win, ADD);
+    cx.run_until_parked();
+    let notice = label_of(cx, o.win, "notice").unwrap_or_default();
+    assert!(notice.contains("Two columns are named a"), "{notice}");
+    assert_eq!(tabs(cx, &o), 1);
+}
+
+#[gpui_kit::test]
+fn a_changed_connection_shows_a_notice(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    retarget(cx, &o);
+    click_id(cx, o.win, ADD);
+    cx.run_until_parked();
+    let notice = label_of(cx, o.win, "notice").unwrap_or_default();
+    assert!(notice.contains("changed since this ran"), "{notice}");
+    assert_eq!(tabs(cx, &o), 1);
+}
+
+#[gpui_kit::test]
+fn a_narrow_footer_keeps_the_button_and_its_name(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    for width in [1400., 900., 700.] {
+        resize(cx, &o, width);
+        assert_eq!(
+            label_of(cx, o.win, ADD).as_deref(),
+            Some("Add to query"),
+            "at {width}"
+        );
+        assert!(present(cx, o.win, "loaded-filters-clear"), "at {width}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_button_is_as_large_as_those_above_the_query_at_every_width(cx: &mut TestAppContext) {
+    let o = queried(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    for width in [1400., 900., 480.] {
+        resize(cx, &o, width);
+        let above = bounds(cx, o.win, "query-save").size;
+        let add = bounds(cx, o.win, ADD);
+        let clear = bounds(cx, o.win, "loaded-filters-clear");
+        let footer = bounds(cx, o.win, "result-footer");
+        assert_eq!(add.size, above, "at {width}");
+        assert!(add.right() <= clear.left(), "it comes first at {width}");
+        assert!(
+            add.top() >= footer.top() && clear.right() <= footer.right(),
+            "{add:?} and {clear:?} are cut by {footer:?} at {width}"
+        );
+    }
 }

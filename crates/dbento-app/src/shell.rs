@@ -2502,6 +2502,12 @@ impl Shell {
                 this.edit_connection(&name, window, cx);
             }
             QueryTabEvent::CloseResults(which) => this.close_results(tab, which, window, cx),
+            QueryTabEvent::AddToQuery(req) => {
+                if let Err(why) = this.hand_over((**req).clone(), |_, _| {}, window, cx) {
+                    let (text, kind) = (why.to_string(), ui::NoticeKind::Warning);
+                    ui::notice(window, cx, ui::Notice { text, kind });
+                }
+            }
             QueryTabEvent::DiskReload => this.take_disk_text(tab, window, cx),
             QueryTabEvent::DiskKeep => tab.update(cx, |t, cx| t.keep_mine(cx)),
             QueryTabEvent::DiskClose => {
