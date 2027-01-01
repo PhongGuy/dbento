@@ -155,14 +155,22 @@ fn opens_a_query(engine: Engine, code: &[Code<'_>]) -> bool {
 }
 
 /// What the classification does not look at on MySQL and MariaDB: a comment only one of them runs,
-/// variables of the session, and the words that write a file, lock rows or advance a sequence.
+/// a hint that would reach past the query, variables of the session, and the words that write a
+/// file, lock rows or advance a sequence.
 fn mysql_refusal(sql: &str, toks: &[Tok], code: &[Code<'_>]) -> Result<(), AddToQueryError> {
     let runs = |t: &Tok| {
         let text = &sql[t.range.clone()];
         t.kind == LexKind::BlockComment
             && ["/*!", "/*M!", "/*m!"].iter().any(|o| text.starts_with(o))
     };
-    if toks.iter().any(runs) {
+    // The variable holds for the whole statement: a row limit would count the filtered rows.
+    let sets = |t: &Tok| {
+        let text = &sql[t.range.clone()];
+        t.kind == LexKind::BlockComment
+            && text.starts_with("/*+")
+            && text.to_ascii_lowercase().contains("set_var")
+    };
+    if toks.iter().any(|t| runs(t) || sets(t)) {
         return Err(AddToQueryError::Unreadable);
     }
     let variable =

@@ -463,6 +463,28 @@ fn a_mysql_number_that_runs_into_an_unfinished_exponent_is_refused() {
     }
 }
 
+// The server would apply the variable to the new outermost SELECT, after the filter.
+#[test]
+fn a_mysql_hint_that_sets_a_variable_is_refused() {
+    for sql in [
+        "SELECT /*+ SET_VAR(sql_select_limit=1) */ id FROM t",
+        "SELECT /*+ set_var(sql_select_limit = 1) */ id FROM t",
+        "SELECT /*+ MAX_EXECUTION_TIME(1000)  Set_Var ( sql_select_limit=1 ) */ id FROM t",
+    ] {
+        assert_eq!(wrap(Engine::Mysql, sql), Err(Refused::Unreadable), "{sql}");
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            assert!(wrap(engine, sql).is_ok(), "{engine:?} {sql}");
+        }
+    }
+    for sql in [
+        "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id FROM t",
+        "SELECT id /* no SET_VAR(x=1) here */ FROM t",
+        "SELECT id FROM t WHERE a = '/*+ SET_VAR(x=1) */'",
+    ] {
+        assert!(wrap(Engine::Mysql, sql).is_ok(), "{sql}");
+    }
+}
+
 #[test]
 fn the_name_two_columns_share_stands_in_quotes() {
     let why = Refused::Duplicate {
