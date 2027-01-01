@@ -64,8 +64,12 @@ pub(crate) fn result_condition(
             Kind::sqlite(declared),
             Kind::Text | Kind::LiteDate | Kind::LiteTime
         );
-    // SQLite has no literal for these, and as a text one would equal no stored number.
-    if stored && matches!(&test, ColumnTest::Cmp(_, value) if reads_not_finite(value)) {
+    // SQLite has no literal for these, and as a text one would equal no stored number. A number
+    // past the range of a double it reads as an infinity, which the loaded rows never match.
+    let endless = |value: &str| {
+        reads_not_finite(value) || value.trim().parse::<f64>().is_ok_and(f64::is_infinite)
+    };
+    if stored && matches!(&test, ColumnTest::Cmp(_, value) if endless(value)) {
         return Err(ResultRefusal::Text(Bad::NotANumber));
     }
     let type_name = if stored { "" } else { declared };
@@ -213,6 +217,33 @@ mod tests {
         check(
             Engine::Postgres,
             &[("float8", Some(701), "=inf", Ok("q.c = 'inf'"))],
+        );
+    }
+
+    #[test]
+    fn sqlite_refuses_a_number_it_would_read_as_infinity() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let equal = |sql: &str| db.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap();
+        db.execute_batch("CREATE TABLE t (r REAL)").unwrap();
+        db.execute("INSERT INTO t VALUES (?1)", [f64::INFINITY])
+            .unwrap();
+        assert!(equal("SELECT +r = 1e999 AND +r > 1e308 FROM t"));
+
+        let refused = Err(bad(Bad::NotANumber));
+        let digits = format!("={}", "9".repeat(400));
+        check(
+            Engine::Sqlite,
+            &[
+                ("REAL", None, "1e999", refused),
+                ("REAL", None, "=1e999", refused),
+                ("REAL", None, ">-1e999", refused),
+                ("INTEGER", None, "<+1.5E999", refused),
+                ("", None, "=1e999", refused),
+                ("REAL", None, &digits, refused),
+                ("REAL", None, "=1e308", Ok("+q.c IN (1e308, '1e308')")),
+                ("", None, "1e999", Ok("+q.c LIKE '%1e999%' ESCAPE '!'")),
+                ("TEXT", None, "=1e999", Ok("q.c = '1e999'")),
+            ],
         );
     }
 
