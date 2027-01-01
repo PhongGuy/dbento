@@ -2,6 +2,7 @@
 
 use tokio_postgres::types::Type;
 
+use super::literal::{Number, SqlLiteral};
 use super::{Kind, mysql_base, written};
 use crate::column_filter::{
     CellTest, CmpOp, ColumnTest, FilterTextError as Bad, parse_column_filter, reads_not_finite,
@@ -9,6 +10,7 @@ use crate::column_filter::{
 use crate::introspect::quote_ident;
 use crate::rowedit::EditColumn;
 use crate::rowedit::browse::tail::Tail;
+use crate::sqlite::canonical_number;
 use crate::{ColumnInfo, ColumnMeta, Engine};
 
 /// The condition a filter over a query's result adds.
@@ -75,13 +77,56 @@ pub(crate) fn result_condition(
         return Err(ResultRefusal::Text(Bad::NotANumber));
     }
     let type_name = if stored { "" } else { declared };
-    let sign = if stored { "+" } else { "" };
-    let term = format!("{sign}{level}.{}", quote_ident(engine, column.name()));
+    let name = format!("{level}.{}", quote_ident(engine, column.name()));
+    let term = term(engine, declared, stored, &name, &test);
     let meta = ColumnMeta::new(column.name(), type_name, true, None, None);
     let typed = EditColumn::new(meta, cast_type(column), false);
     let stored_order = stored && matches!(&test, ColumnTest::Cmp(op, _) if op.orders());
-    let sql = written(Tail::plain(engine), &typed, &term, test).map_err(ResultRefusal::Text)?;
+    let real = match &test {
+        ColumnTest::Contains(value) if engine == Engine::Sqlite => shown_real(value),
+        ColumnTest::Contains(_)
+        | ColumnTest::Cmp(..)
+        | ColumnTest::IsNull
+        | ColumnTest::NotNull => None,
+    };
+    let mut sql = written(Tail::plain(engine), &typed, &term, test).map_err(ResultRefusal::Text)?;
+    // LIKE reads SQLite's own spelling of a number, which is not always the one shown.
+    if let Some(number) = real {
+        sql = format!("({sql} OR (typeof({name}) = 'real' AND +{name} = {number}))");
+    }
     Ok(Some(ResultCondition { sql, stored_order }))
+}
+
+/// The SQL that reads the column called `name` as its cells are shown, as far as `test` needs it.
+fn term(engine: Engine, declared: &str, stored: bool, name: &str, test: &ColumnTest) -> String {
+    let compares = matches!(test, ColumnTest::Cmp(..));
+    let searches = matches!(test, ColumnTest::Contains(_));
+    // A number comes before every date, as SQLite sorts them; as its text it would fall among them.
+    let dates_order = Kind::sqlite(declared) == Kind::LiteDate
+        && matches!(test, ColumnTest::Cmp(op, _) if op.orders());
+    let mysql =
+        |base: &str| engine == Engine::Mysql && mysql_base(declared).eq_ignore_ascii_case(base);
+    if stored {
+        format!("+{name}")
+    } else if engine == Engine::Sqlite && compares && !dates_order {
+        // A `UNION` may put numbers in the column, which would equal no text.
+        format!("CAST({name} AS TEXT)")
+    } else if mysql("double") && compares {
+        // A computed double is shown rounded but stored in full, and CONCAT gives the one shown.
+        format!("(CONCAT({name}) + 0e0)")
+    } else if mysql("char") && (compares || searches) {
+        // MariaDB calls a uuid and an address CHAR too, and would compare them by value.
+        format!("CONCAT({name})")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// `text` as a number when it is one just as a stored SQLite REAL is shown. A zero is none, since
+/// one with a sign and one without are equal.
+fn shown_real(text: &str) -> Option<SqlLiteral> {
+    let number = Number::read(text).filter(|n| !n.whole() && !n.zero())?;
+    canonical_number(text).then(|| SqlLiteral::bare(number))
 }
 
 /// The column's Postgres type, in `pg_catalog` only when its oid is one of the system's own, since
@@ -162,6 +207,17 @@ mod tests {
                 ("INT", None, "5", Ok("q.`c` = 5")),
                 ("BIGINT UNSIGNED", None, "-1", Err(bad(Bad::OutOfRange))),
                 ("VARCHAR", None, "ab", Ok("q.`c` LIKE '%ab%' ESCAPE '!'")),
+                ("DOUBLE", None, "0.1", Ok("(CONCAT(q.`c`) + 0e0) = 0.1e0")),
+                ("DOUBLE", None, "null", Ok("q.`c` IS NULL")),
+                ("CHAR", None, "=ab", Ok("CONCAT(q.`c`) = 'ab'")),
+                (
+                    "CHAR",
+                    None,
+                    "ab",
+                    Ok("CONCAT(q.`c`) LIKE '%ab%' ESCAPE '!'"),
+                ),
+                ("CHAR", None, "!null", Ok("q.`c` IS NOT NULL")),
+                ("VARCHAR", None, "=ab", Ok("q.`c` = 'ab'")),
                 ("FLOAT", None, "0.1", Err(ResultRefusal::Rounded)),
                 ("FLOAT", None, "=0.1", Err(ResultRefusal::Rounded)),
                 ("FLOAT UNSIGNED", None, ">1", Err(ResultRefusal::Rounded)),
@@ -186,9 +242,14 @@ mod tests {
                 ("", None, "5", Ok("+q.c LIKE '%5%' ESCAPE '!'")),
                 ("", None, "=5", Ok("+q.c IN (5, '5')")),
                 ("BOOLEAN", None, "=1", Ok("+q.c IN (1, '1')")),
-                ("TEXT", None, "=5", Ok("q.c = '5'")),
-                ("VARCHAR(20)", None, ">b", Ok("q.c > 'b'")),
-                ("DATE", None, "=2026-12-28", Ok("q.c = '2026-12-28'")),
+                ("TEXT", None, "=5", Ok("CAST(q.c AS TEXT) = '5'")),
+                ("VARCHAR(20)", None, ">b", Ok("CAST(q.c AS TEXT) > 'b'")),
+                (
+                    "DATE",
+                    None,
+                    "=2026-12-28",
+                    Ok("CAST(q.c AS TEXT) = '2026-12-28'"),
+                ),
                 ("BLOB", None, "=x", Err(bad(Bad::Bytes))),
                 ("BLOB", None, "!null", Ok("+q.c IS NOT NULL")),
             ],
@@ -212,8 +273,8 @@ mod tests {
                 ("", None, "=inf", refused),
                 ("", None, "inf", Ok("+q.c LIKE '%inf%' ESCAPE '!'")),
                 ("", None, "=info", Ok("+q.c = 'info'")),
-                ("TEXT", None, "=inf", Ok("q.c = 'inf'")),
-                ("DATE", None, "=inf", Ok("q.c = 'inf'")),
+                ("TEXT", None, "=inf", Ok("CAST(q.c AS TEXT) = 'inf'")),
+                ("DATE", None, "=inf", Ok("CAST(q.c AS TEXT) = 'inf'")),
             ],
         );
         check(
@@ -244,8 +305,47 @@ mod tests {
                 ("REAL", None, &digits, refused),
                 ("REAL", None, "=1e308", Ok("+q.c IN (1e308, '1e308')")),
                 ("", None, "1e999", Ok("+q.c LIKE '%1e999%' ESCAPE '!'")),
-                ("TEXT", None, "=1e999", Ok("q.c = '1e999'")),
+                ("TEXT", None, "=1e999", Ok("CAST(q.c AS TEXT) = '1e999'")),
             ],
+        );
+    }
+
+    #[test]
+    fn sqlite_searches_a_shown_real_by_its_value_too() {
+        check(
+            Engine::Sqlite,
+            &[
+                (
+                    "",
+                    None,
+                    "1e16",
+                    Ok("(+q.c LIKE '%1e16%' ESCAPE '!' OR (typeof(q.c) = 'real' AND +q.c = 1e16))"),
+                ),
+                (
+                    "DATE",
+                    None,
+                    "-2.5",
+                    Ok("(q.c LIKE '%-2.5%' ESCAPE '!' OR (typeof(q.c) = 'real' AND +q.c = -2.5))"),
+                ),
+                // Whole, zero, or not as Dbento shows a number.
+                ("", None, "16", Ok("+q.c LIKE '%16%' ESCAPE '!'")),
+                ("", None, "-0.0", Ok("+q.c LIKE '%-0.0%' ESCAPE '!'")),
+                ("", None, "1e+16", Ok("+q.c LIKE '%1e+16%' ESCAPE '!'")),
+                ("", None, "2.50", Ok("+q.c LIKE '%2.50%' ESCAPE '!'")),
+            ],
+        );
+    }
+
+    #[test]
+    fn sqlite_orders_a_number_before_a_date() {
+        let term = "q.c";
+        let want = format!(
+            "CASE typeof({term}) WHEN 'text' THEN replace({term}, 'T', ' ') ELSE {term} END \
+             > '2026-01-02 03:03:00.000000000'"
+        );
+        check(
+            Engine::Sqlite,
+            &[("DATETIME", None, ">2026-01-02 03:03", Ok(&want))],
         );
     }
 

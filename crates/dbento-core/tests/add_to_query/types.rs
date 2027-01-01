@@ -4,7 +4,17 @@ use super::*;
 /// Asserts that on each column of `types` every comparison with a shown value, and a search for it,
 /// finds the field's rows, and that exactly the columns `searched` take no comparison.
 async fn every_operator(s: &mut Session, engine: Engine, label: &str, searched: &[&str]) {
-    let sql = "SELECT * FROM types";
+    every_value(s, engine, label, "SELECT * FROM types", searched).await;
+}
+
+/// The same on each column of `sql`.
+pub(super) async fn every_value(
+    s: &mut Session,
+    engine: Engine,
+    label: &str,
+    sql: &str,
+    searched: &[&str],
+) {
     let w = whole(s, sql).await;
     let mut refused = Vec::new();
     for (col, column) in w.columns.iter().enumerate() {

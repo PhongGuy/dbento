@@ -10,6 +10,7 @@ use dbento_core::{
 
 mod names;
 mod order;
+mod shown;
 mod types;
 
 struct Whole {
@@ -118,6 +119,19 @@ async fn differ(s: &mut Session, engine: Engine, label: &str, cases: &[Differs<'
         let got = wrapped(s, engine, sql, name, filter).await;
         assert_eq!(firsts(got), *database, "{label} wrap {name} [{filter}]");
     }
+}
+/// Asserts that the wrap and the field both find the rows with these first cells.
+async fn finds(
+    s: &mut Session,
+    engine: Engine,
+    label: &str,
+    cases: &[(&str, &str, &str, &[&str])],
+) {
+    let cases: Vec<Differs<'_>> = cases
+        .iter()
+        .map(|(sql, name, filter, ids)| (*sql, *name, *filter, *ids, *ids))
+        .collect();
+    differ(s, engine, label, &cases).await;
 }
 /// Asserts that about a tenth of 6,000 rows come back and that each shows the value asked for.
 async fn random_is_settled(s: &mut Session, engine: Engine, label: &str, sql: &str) {
@@ -263,6 +277,7 @@ const LITE: &str = "CREATE TABLE t(id INTEGER, name TEXT, code TEXT, a INTEGER, 
       (12, NULL, '9', 9, 4.0, 1, '2027-01-01', '2027-01-01 00:00:00', NULL); \
     CREATE TABLE nc(name TEXT COLLATE NOCASE, id INTEGER); \
     INSERT INTO nc VALUES ('ab', 1), ('AB', 2), ('c', 3); \
+    CREATE TABLE rt(name TEXT COLLATE RTRIM); INSERT INTO rt VALUES ('ab'), ('ab  '), ('abc'); \
     CREATE VIEW v_rand AS WITH RECURSIVE g(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM g WHERE id < 6000) \
       SELECT id, abs(random()) % 10 AS r FROM g; \
     CREATE VIEW v_group AS SELECT name, count(*) AS n FROM nc GROUP BY name; \
@@ -304,6 +319,7 @@ async fn sqlite_finds_what_the_field_finds() {
             ("SELECT * FROM v_part", "r", "=2.5"),
             ("SELECT id, id, name FROM t", "name", "Bob"),
             ("SELECT id AS \"a \"\"b\" FROM t", "a \"b", "2"),
+            ("SELECT name AS c FROM t UNION ALL SELECT 5", "c", "=5"),
         ],
     )
     .await;
@@ -336,13 +352,7 @@ async fn sqlite_finds_what_the_field_finds() {
                 &["1", "12", "2"],
             ),
             ("SELECT * FROM nc", "name", "=ab", &["AB", "ab"], &["ab"]),
-            (
-                "SELECT name AS c FROM t UNION ALL SELECT 5",
-                "c",
-                "=5",
-                &[],
-                &["5"],
-            ),
+            ("SELECT * FROM rt", "name", "=ab", &["ab  ", "ab"], &["ab"]),
             (
                 "SELECT 'É' AS c UNION ALL SELECT 'x'",
                 "c",
@@ -499,7 +509,7 @@ async fn mysql_and_mariadb_find_what_the_field_finds() {
                   (2, '10000000-0000-1000-8000-000000000000', '9.0.0.1', '::10')",
             )
             .await;
-            // The result calls all three CHAR, so the field orders their letters.
+            // The result calls all three CHAR, so both sides order their letters.
             let all = "SELECT * FROM addresses";
             let w = whole(&mut s, all).await;
             assert!(
@@ -507,20 +517,14 @@ async fn mysql_and_mariadb_find_what_the_field_finds() {
                 "{:?}",
                 w.columns
             );
-            differ(
+            finds(
                 &mut s,
                 e,
                 &label,
                 &[
-                    (all, "four", ">10.0.0.9", &["1"], &["2"]),
-                    (all, "six", ">::2", &["2"], &[]),
-                    (
-                        all,
-                        "u",
-                        ">00000000-0000-1000-8000-000000000001",
-                        &[],
-                        &["2"],
-                    ),
+                    (all, "four", ">10.0.0.9", &["2"]),
+                    (all, "six", ">::2", &[]),
+                    (all, "u", ">00000000-0000-1000-8000-000000000001", &["2"]),
                 ],
             )
             .await;

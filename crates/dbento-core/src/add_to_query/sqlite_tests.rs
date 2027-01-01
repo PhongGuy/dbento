@@ -113,7 +113,7 @@ fn the_name_of_the_new_level_hides_nothing_of_the_query() {
         let text = wrap(&db, sql, 0, "=x").unwrap();
         assert!(text.contains(&format!("\nWITH {level}(")), "{text}");
         assert!(
-            text.contains(&format!("\nSELECT * FROM {level}\nWHERE {level}.")),
+            text.contains(&format!("\nSELECT * FROM {level}\nWHERE CAST({level}.")),
             "{text}"
         );
     }
