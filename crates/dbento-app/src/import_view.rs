@@ -493,8 +493,8 @@ impl Render for ImportDialog {
 }
 
 impl ImportDialog {
-    // Format and Encoding, then the chosen format's own options; every pick re-reads the
-    // preview.
+    // Format and Encoding, then the chosen format's own options. A pick re-reads the preview,
+    // save for the encoding in use over a preview that was read.
     fn options(
         &self,
         this: &WeakEntity<Self>,
@@ -847,8 +847,9 @@ fn encoding_menu(
         .checked(encoding == current)
         .on_click(move |_, _, cx| {
             let _ = this.update(cx, |dialog, cx| {
-                // Reading the file again drops the mapping, so the encoding in use changes nothing.
-                if dialog.form.encoding != encoding {
+                // Reading the file again drops the mapping, so the encoding in use does it only
+                // after a failed read, which left no mapping to lose.
+                if dialog.form.encoding != encoding || dialog.form.preview_error().is_some() {
                     dialog.change(|f| f.encoding = encoding, cx)
                 }
             });
