@@ -8,6 +8,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 mod a11y_ids;
+mod add_to_query;
 mod add_to_workspace;
 mod ai_check;
 mod ai_hide;

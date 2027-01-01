@@ -91,7 +91,7 @@ mod filter_chip;
 mod follow;
 mod history_step;
 
-pub use filter_chip::filters_text;
+pub use filter_chip::{AddToQuery, filters_text};
 use follow::MenuTarget;
 pub use follow::{Followed, RowsInView, row_pitch};
 
