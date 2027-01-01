@@ -1959,7 +1959,7 @@ impl Shell {
             let sidebar = self.sidebar.as_ref();
             sidebar.is_some_and(|s| s.read(cx).shows_lock(c))
         });
-        ddl_handover::check(&req.config, now.as_deref(), locked)?;
+        ddl_handover::check(&req, now.as_deref(), locked)?;
         if self.closing {
             return Err(HandOverRefused::NoTab);
         }
