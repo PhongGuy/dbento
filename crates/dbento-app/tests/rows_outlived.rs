@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+mod servers;
+
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT); \
                  INSERT INTO t VALUES (1, 'first', 'n'), (2, 'second', 'n');";
 const TYPED: &str = "SELECT count(*) FROM t WHERE note <> 'n'";
@@ -633,23 +635,6 @@ fn rows_kept_in_place_of_a_table_that_did_not_open_say_why(cx: &mut TestAppConte
     refuses(cx, &m, ROWS_FROM_BLOCK, "kept");
 }
 
-/// Postgres has the same tab state over a block, whose rows the server swaps back.
-#[gpui_kit::test]
-fn a_rolled_back_swap_on_postgres_takes_no_save(cx: &mut TestAppContext) {
-    init_tokio(cx);
-    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
-    let _enter = rt.enter();
-    let setup = "CREATE TABLE t(id int PRIMARY KEY, name text, note text); \
-                 INSERT INTO t VALUES (1, 'first', 'n'), (2, 'second', 'n');";
-    let (server, _dir, m) = pg_ready(cx, &rt, setup, "t");
-    swapped_in_block(cx, &m);
-    stage(cx, &m);
-    end(cx, &m, false);
-    refuses(cx, &m, ROWS_FROM_BLOCK, "postgres");
-    let typed = rt.block_on(server.scalar("SELECT count(*) FROM t WHERE note <> 'n'"));
-    assert_eq!(typed.as_deref(), Some("0"));
-}
-
 const PG_T: &str = "CREATE TABLE t(id int PRIMARY KEY, name text, note text); \
                     INSERT INTO t VALUES (1, 'first', 'n'), (2, 'second', 'n');";
 
@@ -1002,31 +987,6 @@ fn a_timestamptz_key_names_its_row_in_any_time_zone(cx: &mut TestAppContext) {
     assert_eq!(pg_typed(&rt, &db), "first");
 }
 
-/// Another database may print its keys in another way, so its table is described for itself.
-#[gpui_kit::test]
-fn a_database_with_its_own_date_style_saves_its_own_row(cx: &mut TestAppContext) {
-    init_tokio(cx);
-    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
-    let _enter = rt.enter();
-    let (a, dir, m) = pg_ready(cx, &rt, DATES, "t");
-    let b = rt.block_on(dbento_testkit::pg_db_at(&a.server_url()));
-    let setup = format!(
-        "{DATES} ALTER DATABASE \"{}\" SET DateStyle = 'SQL, DMY';",
-        b.database()
-    );
-    rt.block_on(async { b.admin().await.batch_execute(&setup).await.unwrap() });
-    let toml = format!("dbento = 1\n{}", b.connection_toml("pg", ""));
-    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
-    let ws = Arc::new(Workspace::open(dir.path()).unwrap());
-    reconnect(cx, &m, ws);
-    saves_after_a_run(cx, &m);
-    assert_eq!(said(cx, &m), None, "nothing to tell");
-    assert_eq!(
-        (pg_typed(&rt, &a), pg_typed(&rt, &b)),
-        ("".into(), "first".into())
-    );
-}
-
 /// With nothing SET, the run after a reconnect is the table's own at once.
 #[gpui_kit::test]
 fn a_reconnect_with_the_same_settings_describes_nothing_again(cx: &mut TestAppContext) {
@@ -1287,6 +1247,38 @@ fn rows_of_a_changed_session_whose_runner_stopped_take_no_save(cx: &mut TestAppC
     run_table(cx, &m);
     saves_after_a_run(cx, &m);
     assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+/// The run that describes a moved connection's table again has no changed columns to tell of, and
+/// gives way to another table on its way.
+#[gpui_kit::test]
+fn a_moved_table_says_nothing_and_gives_way_to_another(cx: &mut TestAppContext) {
+    let both = format!("{T} CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, note TEXT);");
+    for another in [false, true] {
+        let fx = fixture(&both, "");
+        let m = ready(cx, &fx, "t");
+        let b = moved(&fx, &both);
+        reconnect(cx, &m, b);
+        let sql = m.read_with(cx, |m, _| m.browse().unwrap().sql().to_owned());
+        m.update(cx, |m, cx| {
+            if another {
+                m.load_target(RelationRef::new("main", "u"), cx);
+            }
+            m.run(sql, cx);
+            let loads = m.target_pending().map(|rel| rel.name().to_owned());
+            assert_eq!(loads.as_deref(), Some(if another { "u" } else { "t" }));
+        });
+        wait_real(cx, "the table", |cx| {
+            m.read_with(cx, |m, _| {
+                m.target_pending().is_none() && !m.running() && m.editable()
+            })
+        });
+        assert_eq!(said(cx, &m), None, "another: {another}");
+        let shows = m.read_with(cx, |m, _| {
+            m.browse().unwrap().target().relation().name().to_owned()
+        });
+        assert_eq!(shows, if another { "u" } else { "t" });
+    }
 }
 
 /// A save begun before the connection moved commits where it began; its count and its rows say
