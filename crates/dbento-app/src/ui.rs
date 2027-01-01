@@ -390,7 +390,7 @@ pub fn text_menu_item_if(
     menu_row(id, None, label.into(), keys, enabled, cx).disabled(!enabled)
 }
 
-// The row draws its own glyph: the kit forces menu icons to 12 px whatever their size.
+// The row draws its own glyph, in a slot it keeps when it has none, so the labels line up.
 fn menu_row(
     id: &'static str,
     slot: Option<Option<IconName>>,

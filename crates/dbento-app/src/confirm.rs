@@ -312,7 +312,7 @@ pub fn sql_box(
         .border_color(theme::code_edge(cx))
         .bg(theme::editor_fill(cx))
         .child(
-            // The kit Editor ignores its tab index, so a tab group at index 1 puts it after
+            // A tab group at index 1, as the kit Editor's own tab index would make, puts it after
             // the dialog's buttons and Cancel keeps the first focus. The kit sets code 12 px
             // into the editor (padding plus an empty gutter), so the editor starts 4 px left
             // inside this clip to set it 9 px in, like the approval dialog's plain box.

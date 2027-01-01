@@ -1761,8 +1761,8 @@ impl QueryTab {
     }
 
     // Undoing a format or comment toggle reselects the range `replace` was given, so put the
-    // selection from before it back. Remove once gpui-base has a public replace-range API that
-    // records the real pre-edit selection rather than the range selected for the replace.
+    // selection from before it back. The kit's `replace_ranges` takes its range without selecting
+    // it first, so an edit made through that would not need this.
     fn restore_replace_caret(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(undo) = &self.replace_undo else {
             return;
