@@ -37,17 +37,22 @@ pub(super) fn is_empty_id(id: &str) -> bool {
 pub(super) struct Held {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
     pub(super) path: Vec<u8>,
+    /// The git id of what the commit has there.
+    pub(super) id: String,
     /// Whether the commit has 0 bytes there.
     pub(super) empty: bool,
     kind: Kind,
-    /// The commit id of a repository.
-    pub(super) commit: Option<String>,
 }
 
 impl Held {
     /// Whether this is a repository's commit id rather than a file.
     pub(super) fn is_repository(&self) -> bool {
         self.kind == Kind::Repository
+    }
+
+    /// Whether this is a file's own text rather than a link's or a repository's.
+    pub(super) fn is_file(&self) -> bool {
+        self.kind == Kind::File
     }
 }
 
@@ -73,7 +78,7 @@ pub(super) fn held(
             Some(Held {
                 path: entry[tab + 1..].to_vec(),
                 empty: is_empty_id(&id),
-                commit: (kind == Kind::Repository).then(|| id.into_owned()),
+                id: id.into_owned(),
                 kind,
             })
         })

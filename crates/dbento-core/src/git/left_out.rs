@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 use super::ahead::not_ahead;
 use super::commit::{ALWAYS_LOCAL, failed, local, sendable};
 use super::private::read;
-use super::rules::{
-    GITIGNORE, has_rules, in_commit, is_rules, plant, private_folder, text as blob,
-};
+use super::rules::{GITIGNORE, has_rules, in_commit, is_rules, plant, text as blob};
+use super::scratch::private_folder;
 use super::shape::{folders_of, found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
 use super::{Found, GitOptions, SyncError, run};

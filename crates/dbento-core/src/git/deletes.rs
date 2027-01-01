@@ -20,6 +20,7 @@ use super::lock::repo_lock;
 use super::private::{At, Stuck, back as note_back, read};
 use super::push::Tips;
 use super::rules::{GITIGNORE, OldRules, is_rules};
+use super::scratch::private_folder;
 use super::shape::{
     Held, Left, Spot, check_shapes, folders_of, held, is_empty_id, is_plain_file, left,
     pathspec_file, spot, under,
@@ -1195,8 +1196,8 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Brought
     // From here on this goes as a landing that was cut off while it deleted the files: undoing one
     // of those writes what is missing, never over anything, and can be taken up again.
     let opts = &steady(opts);
-    let scratch = tempfile::tempdir()?;
-    let aside = &opts.aside(scratch.path().join("index"));
+    let scratch = private_folder()?;
+    let aside = &opts.aside(&scratch);
     let commit = |parent: &str, opts: &GitOptions| -> Result<String, SyncError> {
         let tree = local(&["write-tree"], dir, aside)?;
         let tree = String::from_utf8_lossy(&tree);
