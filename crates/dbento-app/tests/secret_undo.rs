@@ -26,6 +26,12 @@ const HISTORY: &[&str] = if MAC {
 } else {
     &["ctrl-z", "ctrl-z", "ctrl-shift-z", "ctrl-y", "ctrl-z"]
 };
+/// The keys that redo in an input.
+const REDO: &[&str] = if MAC {
+    &["cmd-shift-z"]
+} else {
+    &["ctrl-shift-z", "ctrl-y"]
+};
 const PROXIED: &str = "[connections.px]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 9\nuser = \"alice\"\n";
 
 type Secret = Entity<InputState>;
@@ -41,14 +47,23 @@ const WAYS: [Left; 3] = [Left::Full, Left::Emptied, Left::Undone];
 
 /// Types a secret with the keyboard into the drawn `input` and leaves it as `left` says.
 fn type_secret(cx: &mut TestAppContext, win: AnyWindowHandle, input: &Secret, left: Left) {
+    type_text(cx, win, input, "Q9z", left);
+}
+fn type_text(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    input: &Secret,
+    text: &str,
+    left: Left,
+) {
     cx.update_window(win, |_, w, cx| {
         input.update(cx, |s, cx| s.focus(w, cx));
         w.render_frame(cx);
-        w.input("Q9z", cx);
-        assert_eq!(input.read(cx).value(), "Q9z", "typed");
+        w.input(text, cx);
+        assert_eq!(input.read(cx).value(), text, "typed");
         match left {
             Left::Full => return,
-            Left::Emptied => (0..3).for_each(|_| w.press("backspace", cx)),
+            Left::Emptied => text.chars().for_each(|_| w.press("backspace", cx)),
             Left::Undone => w.press(UNDO, cx),
         }
         assert_eq!(input.read(cx).value(), "", "{left:?}");
@@ -74,6 +89,10 @@ fn history_keeps(
         }
     })
     .unwrap();
+    // Again once deferred work has run, which could still fill the box.
+    cx.run_until_parked();
+    let text = input.read_with(cx, |s, _| s.value().to_string());
+    assert_eq!(text, want, "{when}, settled");
 }
 
 /// Shows an input whose dialog is gone, so the keys can reach it once more.
@@ -93,12 +112,22 @@ fn gone(cx: &mut TestAppContext, input: &Secret, when: &str) {
     })
     .unwrap();
     history_keeps(cx, win, input, "", when);
-    // The box still takes text and undoes it, so the keys above did reach it.
+    // The box still takes text, undoes and redoes it, so the keys above did reach it.
     cx.update_window(win, |_, w, cx| {
         w.input("new", cx);
         assert_eq!(input.read(cx).value(), "new", "{when}, still a live box");
         w.press(UNDO, cx);
         assert_eq!(input.read(cx).value(), "", "{when}, undo reaches the box");
+        for key in REDO {
+            w.press(key, cx);
+            assert_eq!(
+                input.read(cx).value(),
+                "new",
+                "{when}, {key} reaches the box"
+            );
+            w.press(UNDO, cx);
+            assert_eq!(input.read(cx).value(), "", "{when}, undone after {key}");
+        }
         w.remove_window();
     })
     .unwrap();
@@ -237,36 +266,126 @@ fn masked(cx: &mut TestAppContext, input: &Secret) -> bool {
     input.read_with(cx, |s, _| s.presentation().is_masked())
 }
 
-/// Types into the box of `row` on Postgres, shows it, goes to the engine card `away` and back.
-fn over_and_back(cx: &mut TestAppContext, which: Field, away: usize, says: &str) {
+/// Types `text` into the box on the engine card `home`, goes to the card `away` and back.
+fn over_and_back(cx: &mut TestAppContext, which: Field, text: &str, (home, away): (usize, usize)) {
     let o = opened(cx, "", "", 0);
     for left in WAYS {
         click_id(cx, o.win, "connection-new");
         let input = field(cx, &o, which);
-        engine(cx, &o, 0);
-        type_secret(cx, o.win, &input, left);
-        // In sight, so anything undo brought back could be read. The state's own toggle, which
-        // the eye calls: the passphrase row is scrolled out of view.
+        engine(cx, &o, home);
+        type_text(cx, o.win, &input, text, left);
+        // In sight, so anything undo brought back could be read. Set on the state, since the
+        // passphrase row's eye is scrolled out of view.
         cx.update_window(o.win, |_, w, cx| {
-            input.update(cx, |s, cx| s.toggle_masked(w, cx))
+            input.update(cx, |s, cx| s.set_masked(false, w, cx))
         })
         .unwrap();
-        assert!(!masked(cx, &input), "{left:?}, in sight");
         engine(cx, &o, away);
-        engine(cx, &o, 0);
-        history_keeps(cx, o.win, &input, "", &format!("{left:?}, {says}"));
+        engine(cx, &o, home);
+        let when = format!("{which:?} {left:?}, card {home} over {away}");
+        history_keeps(cx, o.win, &input, "", &when);
         cancel(cx, &o);
     }
 }
 
+// Cards: 0 Postgres, 1 SQLite, 4 SQL Server, 6 MongoDB, 10 libSQL.
 #[gpui_kit::test]
 fn an_engine_without_a_password_leaves_none_to_undo(cx: &mut TestAppContext) {
-    over_and_back(cx, Field::Password, 1, "over SQLite");
+    over_and_back(cx, Field::Password, "Q9z", (0, 1));
 }
 
 #[gpui_kit::test]
 fn an_engine_without_a_client_key_leaves_no_passphrase_to_undo(cx: &mut TestAppContext) {
-    over_and_back(cx, Field::KeyPassphrase, 4, "over SQL Server");
+    over_and_back(cx, Field::KeyPassphrase, "Q9z", (0, 4));
+}
+
+/// A server field, its engine card, a login typed there by hand and a URL to paste over it.
+type Login = (Field, usize, &'static str, &'static str);
+const IN_HOST: Login = (
+    Field::Host,
+    0,
+    "postgres://u:Q9z@h",
+    "postgres://app:N3w@db.co/shop",
+);
+const IN_URI: Login = (
+    Field::Uri,
+    6,
+    "mongodb://u:Q9z@h",
+    "mongodb://app:N3w@db.co/shop",
+);
+const IN_URL: Login = (
+    Field::Url,
+    10,
+    "https://h?authToken=Q9z",
+    "libsql://db.turso.io?authToken=N3w",
+);
+
+fn login_over_and_back(cx: &mut TestAppContext, (which, home, login, _): Login) {
+    over_and_back(cx, which, login, (home, 1));
+}
+#[gpui_kit::test]
+fn an_engine_change_leaves_no_login_typed_as_host_to_undo(cx: &mut TestAppContext) {
+    login_over_and_back(cx, IN_HOST);
+}
+#[gpui_kit::test]
+fn an_engine_change_leaves_no_login_typed_as_uri_to_undo(cx: &mut TestAppContext) {
+    login_over_and_back(cx, IN_URI);
+}
+#[gpui_kit::test]
+fn an_engine_change_leaves_no_login_typed_as_url_to_undo(cx: &mut TestAppContext) {
+    login_over_and_back(cx, IN_URL);
+}
+
+/// Fills the open form from the clipboard, holds the history keys to what the fill left in
+/// `input`, then the same after the form's own Undo, which puts `old` back.
+fn paste_and_back(cx: &mut TestAppContext, o: &Opened, input: &Secret, url: &str, old: &str) {
+    cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+    click_id(cx, o.win, "conn-paste-url");
+    assert!(present(cx, o.win, "conn-url-undo"), "{url} fills the form");
+    let filled = input.read_with(cx, |s, _| s.value().to_string());
+    assert!(!filled.contains("Q9z"), "{url} replaces it: {filled}");
+    history_keeps(cx, o.win, input, &filled, &format!("{url}, over {old:?}"));
+    click_id(cx, o.win, "conn-url-undo");
+    history_keeps(cx, o.win, input, old, &format!("{url}, put back"));
+}
+
+/// Types `text` into the box of `which` on the engine card `card`, then pastes `url`.
+fn pasted_over(
+    cx: &mut TestAppContext,
+    (which, card, text, url): (Field, usize, &'static str, &str),
+) {
+    let o = opened(cx, "", "", 0);
+    for left in WAYS {
+        click_id(cx, o.win, "connection-new");
+        let input = field(cx, &o, which);
+        engine(cx, &o, card);
+        type_text(cx, o.win, &input, text, left);
+        let old = if left == Left::Full { text } else { "" };
+        paste_and_back(cx, &o, &input, url, old);
+        cancel(cx, &o);
+    }
+}
+#[gpui_kit::test]
+fn a_pasted_url_leaves_no_login_typed_as_host_to_undo(cx: &mut TestAppContext) {
+    pasted_over(cx, IN_HOST);
+}
+#[gpui_kit::test]
+fn a_pasted_url_leaves_no_login_typed_as_uri_to_undo(cx: &mut TestAppContext) {
+    pasted_over(cx, IN_URI);
+}
+#[gpui_kit::test]
+fn a_pasted_url_leaves_no_login_typed_as_url_to_undo(cx: &mut TestAppContext) {
+    pasted_over(cx, IN_URL);
+}
+#[gpui_kit::test]
+fn a_url_with_its_own_certificate_leaves_no_passphrase_to_undo(cx: &mut TestAppContext) {
+    let url = "postgres://app@db.co/shop?sslmode=verify-full&sslcert=/c.pem&sslkey=/k.pem";
+    pasted_over(cx, (Field::KeyPassphrase, 0, "Q9z", url));
+}
+#[gpui_kit::test]
+fn a_url_that_drops_the_client_files_leaves_no_passphrase_to_undo(cx: &mut TestAppContext) {
+    let url = "postgres://app@localhost/shop";
+    pasted_over(cx, (Field::KeyPassphrase, 0, "Q9z", url));
 }
 
 #[gpui_kit::test]
@@ -444,10 +563,23 @@ fn team_input(cx: &mut TestAppContext, s: &TeamStarted, which: TeamField) -> Sec
 }
 /// Opens the join dialog with the server and user filled and returns the password's box.
 fn team_form(cx: &mut TestAppContext, s: &TeamStarted, server: &str) -> Secret {
+    team_form_in(cx, s, server, TeamDialogMode::Join)
+}
+fn sign_in(server: &str) -> TeamDialogMode {
+    TeamDialogMode::SignIn {
+        server: server.to_owned(),
+        username: "ada".to_owned(),
+    }
+}
+fn team_form_in(
+    cx: &mut TestAppContext,
+    s: &TeamStarted,
+    server: &str,
+    mode: TeamDialogMode,
+) -> Secret {
     cx.update_window(s.win, |_, w, cx| {
-        s.shell.update(cx, |sh, cx| {
-            sh.open_team_dialog(TeamDialogMode::Join, w, cx)
-        })
+        s.shell
+            .update(cx, |sh, cx| sh.open_team_dialog(mode, w, cx))
     })
     .unwrap();
     wait_real(cx, "the dialog", |cx| present(cx, s.win, "team-server"));
@@ -515,8 +647,14 @@ fn a_closed_team_dialog_keeps_no_password_to_undo(cx: &mut TestAppContext) {
     fx.stub.reply("POST", "/api/v1/session", Reply::Status(401));
     let s = start_on(cx, &fx.ws, Some(fx.hooks()));
     for left in WAYS {
-        for refused in [false, true] {
-            let password = team_form(cx, &s, fx.stub.uri());
+        for (refused, mode) in [
+            (false, TeamDialogMode::Join),
+            (true, TeamDialogMode::Join),
+            (false, sign_in(fx.stub.uri())),
+            (true, sign_in(fx.stub.uri())),
+        ] {
+            let says = format!("{left:?}, {mode:?}, refused: {refused}, closed");
+            let password = team_form_in(cx, &s, fx.stub.uri(), mode);
             type_secret(cx, s.win, &password, Left::Full);
             if refused {
                 click_id(cx, s.win, "team-sign-in");
@@ -533,14 +671,23 @@ fn a_closed_team_dialog_keeps_no_password_to_undo(cx: &mut TestAppContext) {
             })
             .unwrap();
             click_id(cx, s.win, "team-cancel");
-            gone(
-                cx,
-                &password,
-                &format!("{left:?}, refused: {refused}, closed"),
-            );
+            gone(cx, &password, &says);
             wait_real(cx, "the dialog closes", |cx| {
                 !present(cx, s.win, "team-dialog")
             });
         }
     }
+}
+
+#[gpui_kit::test]
+fn a_finished_team_sign_in_keeps_no_password_to_undo(cx: &mut TestAppContext) {
+    let fx = team_fx_with("write", false);
+    let s = start_on(cx, &fx.ws, Some(fx.hooks()));
+    let password = team_form_in(cx, &s, fx.stub.uri(), sign_in(fx.stub.uri()));
+    type_secret(cx, s.win, &password, Left::Full);
+    click_id(cx, s.win, "team-sign-in");
+    wait_real(cx, "the dialog closes", |cx| {
+        s.shell.read_with(cx, |sh, _| sh.team_dialog().is_none())
+    });
+    gone(cx, &password, "signed in again");
 }
