@@ -1,6 +1,7 @@
-//! What a quit writes before the process ends, however the quit was asked for: typed SQL as
-//! drafts, the history still queued, the window's layout and state, the settings and the AI
-//! limits. It also removes the crash reports that were dealt with. Nothing is asked.
+//! What a quit writes before the process ends: for each window still open the typed SQL as
+//! drafts, the history still queued, the layout and the state, then the settings and the AI
+//! limits. A closed window wrote its drafts and state before it went; its history is not waited
+//! for. It also removes the crash reports that were dealt with. Nothing is asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
