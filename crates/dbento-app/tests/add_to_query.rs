@@ -171,6 +171,23 @@ fn a_result_with_two_columns_of_one_name_says_so(cx: &mut TestAppContext) {
     );
 }
 
+// It starts like a query and ends like one, so only how the run classified it stops this.
+#[gpui_kit::test]
+fn a_query_that_writes_is_not_wrapped(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(
+        cx,
+        "WITH x AS (SELECT 1) DELETE FROM t WHERE id = 1 RETURNING id, name",
+    );
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 1, "ann");
+    assert_eq!(
+        refusal(cx, &o, 0),
+        "This query may write or lock rows, so it was not wrapped."
+    );
+}
+
 #[gpui_kit::test]
 fn a_placeholder_stays_one(cx: &mut TestAppContext) {
     let o = opened(cx, T, "", 0);
