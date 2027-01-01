@@ -124,7 +124,7 @@ fn retype(cx: &mut TestAppContext, o: &Opened, field: Field, text: &str) -> Enti
     cx.run_until_parked();
     press(cx, o.win, "ctrl-a");
     type_text(cx, o.win, text);
-    assert_eq!(value(cx, &input), text);
+    assert_eq!(value(cx, &input), text, "typed into {field:?}");
     input
 }
 fn assert_form_kept(cx: &mut TestAppContext, o: &Opened, before: &str) {
@@ -376,7 +376,7 @@ fn no_enter_key_ends_the_team_step(cx: &mut TestAppContext, s: &TeamStarted) {
         for key in ENTERS {
             press(cx, s.win, key);
             assert!(present(cx, s.win, "team-dialog"), "{key} in {typed}");
-            assert_eq!(value(cx, &input), typed);
+            assert_eq!(value(cx, &input), typed, "{key} keeps the text");
             assert!(!dialog.read_with(cx, |d, _| d.signing_in()), "{key}");
             assert!(!present(cx, s.win, "confirm-dialog"), "{key}");
         }
@@ -488,7 +488,7 @@ fn bare(cx: &mut TestAppContext, win: AnyWindowHandle, dress: fn(Dialog, &App) -
     })
     .unwrap();
     cx.run_until_parked();
-    assert!(present(cx, win, "bare"));
+    assert!(present(cx, win, "bare"), "the dialog opened");
 }
 
 #[gpui_kit::test]
