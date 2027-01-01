@@ -10130,8 +10130,9 @@ fn hold_private(plan: &EditPlan, cx: &gpui_kit::App) -> Result<PrivateHold, Stri
     };
     let hold = team_carry_private(hooks.paths(), plan, hooks.git_options());
     hold.map_err(|e| {
-        // That one says itself what to do.
-        if let FolderSyncError::Sync(SyncError::TakesPlace { .. }) = e {
+        // These say themselves what to do.
+        if let FolderSyncError::Sync(SyncError::TakesPlace { .. } | SyncError::SlowCheck { .. }) = e
+        {
             return format!("Nothing was renamed. {e}");
         }
         format!(

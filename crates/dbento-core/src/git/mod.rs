@@ -371,6 +371,22 @@ pub enum SyncError {
         /// Whether a sync can settle it, which one of a member who only reads cannot.
         by_sync: bool,
     },
+    /// The time for a rename was up before it was known whether the files go back to the team's own
+    /// places. Nothing was renamed or noted, and another try takes as long.
+    #[error(
+        "The check whether {} still has what the team has in {} took too long. {}",
+        crate::display_key(from),
+        crate::display_key(to),
+        way_out(*by_sync)
+    )]
+    SlowCheck {
+        /// The folder to rename relative to the workspace, `/`-separated, with a `/` at its end.
+        from: String,
+        /// Its new name in the same form.
+        to: String,
+        /// Whether a sync can settle it, which one of a member who only reads cannot.
+        by_sync: bool,
+    },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
     #[error(
@@ -720,14 +736,19 @@ pub(crate) fn in_use(path: &str, log: &str) -> String {
     )
 }
 
-fn takes_place(paths: &[String], from: &str, by_sync: bool) -> String {
-    // A folder may stand in the way as well as a file.
-    let their = if paths.len() == 1 { "its" } else { "their" };
-    let way = if by_sync {
+/// What ends the refusal of a rename.
+fn way_out(by_sync: bool) -> &'static str {
+    if by_sync {
         "Sync and answer what it asks, then rename again, or choose another name."
     } else {
         "Choose another name."
-    };
+    }
+}
+
+fn takes_place(paths: &[String], from: &str, by_sync: bool) -> String {
+    // A folder may stand in the way as well as a file.
+    let their = if paths.len() == 1 { "its" } else { "their" };
+    let way = way_out(by_sync);
     format!(
         "The team still has {}, and something from {} would take {their} place. {way}",
         few(paths),

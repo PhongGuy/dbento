@@ -1108,6 +1108,7 @@ pub(super) fn ended_by(e: &SyncError) -> Ended {
         | SyncError::FlaggedRules { .. }
         | SyncError::PrivateNote { .. }
         | SyncError::TakesPlace { .. }
+        | SyncError::SlowCheck { .. }
         | SyncError::InUse { .. }
         | SyncError::Locked { .. }
         | SyncError::Unrelated

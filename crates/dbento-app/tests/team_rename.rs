@@ -33,14 +33,22 @@ fn by_form(cx: &mut TestAppContext, s: &TeamStarted) {
 }
 
 fn by_menu(cx: &mut TestAppContext, s: &TeamStarted) {
-    cx.update_window(s.win, |_, w, cx| w.right_click(connection_id("lite"), cx))
+    by_menu_from(cx, s, ("lite", "next"));
+}
+
+fn by_menu_from(
+    cx: &mut TestAppContext,
+    s: &TeamStarted,
+    (old, new): (&'static str, &'static str),
+) {
+    cx.update_window(s.win, |_, w, cx| w.right_click(connection_id(old), cx))
         .unwrap();
     cx.run_until_parked();
     click_id(cx, s.win, "menu-rename");
     wait_real(cx, "the name dialog", |cx| present(cx, s.win, "save-name"));
     cx.update_window(s.win, |_, w, cx| {
         w.press("ctrl-a", cx);
-        w.input("next", cx);
+        w.input(new, cx);
     })
     .unwrap();
     click_id(cx, s.win, "save-ok");
@@ -168,6 +176,38 @@ fn a_form_rename_onto_a_team_s_query_is_refused(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_menu_rename_onto_a_team_s_query_is_refused(cx: &mut TestAppContext) {
     refused_for_the_team_s(cx, by_menu, "confirm-detail");
+}
+
+/// With a reader, as no sync of theirs settles the old name meanwhile.
+#[gpui_kit::test]
+fn a_rename_back_that_takes_too_long_to_check_says_what_helps(cx: &mut TestAppContext) {
+    let (old, new) = ("queries/lite/all.sql", "queries/next/all.sql");
+    let fx = team_fx("read");
+    fx.teammate(old, "all\n");
+    let s = team_started(cx, &fx);
+    wait_real(cx, "the team's query", |_| fx.ws.join(old).exists());
+    wait_view(cx, &s, "a rest", |v| v.state == SyncState::ReadOnly);
+    by_menu(cx, &s);
+    wait_real(cx, "the moved folder", |_| fx.ws.join(new).exists());
+    write(&fx.ws, new, "edited\n");
+    write(
+        &fx.ws,
+        ".git/info/attributes",
+        "queries/lite/* filter=slow\n",
+    );
+    let slow = ["config", "filter.slow.clean", "sleep 5; cat"];
+    fx.origin.git(&fx.ws, &slow);
+    wait_view(cx, &s, "a rest", |v| v.state == SyncState::ReadOnly);
+    by_menu_from(cx, &s, ("next", "lite"));
+    wait_real(cx, "the refusal", |cx| present(cx, s.win, "confirm-detail"));
+    assert_eq!(
+        label_of(cx, s.win, "confirm-detail").as_deref(),
+        Some(
+            "Nothing was renamed. The check whether queries/next/ still has what the team has in \
+             queries/lite/ took too long. Choose another name."
+        )
+    );
+    assert!(fx.ws.join(new).exists() && !fx.ws.join("queries/lite").exists());
 }
 
 #[cfg(unix)]

@@ -286,6 +286,42 @@ fn line_ends_are_judged_by_the_name_a_file_goes_home_to() {
     }
 }
 
+/// Trying again would take as long, so the text has to name a way that helps.
+#[test]
+fn a_check_that_takes_too_long_says_what_helps() {
+    for role in ["write", "read"] {
+        let sb = Sandbox::new();
+        let w = two(&sb, "*.tmp\n", &[A]);
+        let state = bind(&sb, &w, role);
+        try_rename(&sb, &w, &state, ("a", "c")).unwrap();
+        write(&w, C, "edited\n");
+        write(&w, ".git/info/attributes", "queries/a/* filter=slow\n");
+        sb.git(&w, &["config", "filter.slow.clean", "sleep 5; cat"]);
+        let before = disk(&w);
+        let said = try_rename(&sb, &w, &state, ("c", "a")).unwrap_err();
+        assert!(disk(&w) == before, "something has changed");
+        let way = if role == "write" {
+            "Sync and answer what it asks, then rename again, or choose another name."
+        } else {
+            "Choose another name."
+        };
+        assert_eq!(
+            said.to_string(),
+            format!(
+                "The check whether queries/c/ still has what the team has in queries/a/ took too \
+                 long. {way}"
+            )
+        );
+        // Each way it names helps.
+        if role == "write" {
+            synced(&sb, &w);
+            try_rename(&sb, &w, &state, ("c", "a")).unwrap();
+        } else {
+            try_rename(&sb, &w, &state, ("c", "d")).unwrap();
+        }
+    }
+}
+
 /// A file that cannot be read has no text to go by, and it holds up no other.
 #[cfg(unix)]
 #[test]

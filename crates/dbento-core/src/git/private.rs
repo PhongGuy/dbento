@@ -1371,7 +1371,15 @@ fn refuse_to_take_a_place(
         let rest = at.strip_prefix(old.as_bytes());
         moved.is_gone && rest.is_some_and(|rest| moved.from == [new.as_bytes(), rest].concat())
     });
-    let home = unchanged(dir, &back, &saved, opts)?;
+    let home = unchanged(dir, &back, &saved, opts);
+    if let Err(SyncError::Git(GitError::Timeout(_))) = home {
+        return Err(SyncError::SlowCheck {
+            from: shown(old.as_bytes()),
+            to: shown(new.as_bytes()),
+            by_sync: role == Role::Write,
+        });
+    }
+    let home = home?;
     let goes_home = |rest: &[u8]| home.contains(&[old.as_bytes(), rest].concat());
     let standing = standing(team.values(), old.as_bytes(), opts, |path| spot(dir, path));
     let standing = standing?.into_iter();
