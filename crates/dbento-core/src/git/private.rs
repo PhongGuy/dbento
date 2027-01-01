@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use super::base::{Renamed, hold_renamed};
 use super::commit::{
     WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
@@ -23,8 +24,8 @@ use super::rules::hid_by;
 use super::run::git_fed;
 use super::scratch::private_folder;
 use super::shape::{
-    Spot, folders_of, held, is_plain_file, missing_or_readable, on_disk, paths, pathspec_file,
-    refuse_swapped, spot, under,
+    Held, Spot, folders_of, held, is_plain_file, missing_or_readable, on_disk, paths,
+    pathspec_file, refuse_swapped, spot, under,
 };
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
@@ -1285,10 +1286,43 @@ fn in_time(opts: &GitOptions) -> Result<(), SyncError> {
     }
 }
 
+/// The new names of those of `moved` that are still what the last commit, which has `saved`, holds at
+/// the old one: a file of the very text, or a folder for a repository, as a save takes no unrelated
+/// one. The note alone proves nothing, as any file may be at such a new name by now.
+fn unchanged(
+    dir: &Path,
+    moved: &BTreeMap<Vec<u8>, Moved>,
+    saved: &[Held],
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    let saved: BTreeMap<&Vec<u8>, &Held> = saved.iter().map(|held| (&held.path, held)).collect();
+    let (mut same, mut texts) = (BTreeSet::new(), Vec::new());
+    for (at, moved) in moved {
+        in_time(opts)?;
+        match saved.get(&moved.from) {
+            Some(held) if held.is_repository() => {
+                if matches!(spot(dir, at), Ok(Spot::Folder)) {
+                    same.insert(at.clone());
+                }
+            }
+            Some(held) if held.is_file() && is_plain_file(dir, at) => texts.push(Renamed {
+                at,
+                to: &held.path,
+                id: &held.id,
+            }),
+            _ => {}
+        }
+    }
+    let hold = hold_renamed(dir, &texts, opts)?;
+    let hold = texts.iter().zip(hold).filter(|(_, holds)| *holds);
+    same.extend(hold.map(|(text, _)| text.at.to_vec()));
+    Ok(same)
+}
+
 /// Refuses to rename the folder `old` to `new` where one of its files, private ones included, would
 /// stand where commit `head` or the index has another: a save would send the one for the other, and no
 /// note could tell them apart. Case counts nowhere, as the disk of a teammate may ignore it. A file
-/// of the team's that goes back to where it was takes no other's place.
+/// of the team's that goes back to where it was takes no other's place while it is [`unchanged`].
 fn refuse_to_take_a_place(
     dir: &Path,
     note: &Note,
@@ -1298,21 +1332,18 @@ fn refuse_to_take_a_place(
     opts: &GitOptions,
 ) -> Result<(), SyncError> {
     let index = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
-    let mut all: Vec<Vec<u8>> = paths(&index).map(<[u8]>::to_vec).collect();
-    if let Some(head) = head {
-        all.extend(
-            held(dir, head, &["queries/"], opts)?
-                .into_iter()
-                .map(|h| h.path),
-        );
-    }
+    let saved = match head {
+        Some(head) => held(dir, head, &["queries/"], opts)?,
+        None => Vec::new(),
+    };
+    let all = paths(&index).chain(saved.iter().map(|h| h.path.as_slice()));
     let is_in = |path: &[u8], folder: &[u8]| folded(connection_folder(path)) == folder;
     let (from, to) = (folded(old.as_bytes()), folded(new.as_bytes()));
     let mut team: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for path in all {
         // Where the two names differ in case alone, those of the folder itself move away.
-        if is_in(&path, &to) && connection_folder(&path) != old.as_bytes() {
-            team.insert(folded(&path), path);
+        if is_in(path, &to) && connection_folder(path) != old.as_bytes() {
+            team.insert(folded(path), path.to_vec());
         }
     }
     if team.is_empty() {
@@ -1335,11 +1366,13 @@ fn refuse_to_take_a_place(
 
     let unlisted = unlisted(dir, team.values(), old.as_bytes(), opts)?;
     let mut taken: BTreeSet<&Vec<u8>> = unlisted.into_iter().collect();
-    let goes_home = |rest: &[u8]| {
-        let moved = note.moved.get(&[old.as_bytes(), rest].concat());
-        let to = [new.as_bytes(), rest].concat();
-        moved.is_some_and(|moved| moved.is_gone && moved.from == to)
-    };
+    let mut back = note.moved.clone();
+    back.retain(|at, moved| {
+        let rest = at.strip_prefix(old.as_bytes());
+        moved.is_gone && rest.is_some_and(|rest| moved.from == [new.as_bytes(), rest].concat())
+    });
+    let home = unchanged(dir, &back, &saved, opts)?;
+    let goes_home = |rest: &[u8]| home.contains(&[old.as_bytes(), rest].concat());
     let standing = standing(team.values(), old.as_bytes(), opts, |path| spot(dir, path));
     let standing = standing?.into_iter();
     taken.extend(standing.filter(|path| !goes_home(&path[connection_folder(path).len()..])));

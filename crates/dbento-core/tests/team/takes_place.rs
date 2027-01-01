@@ -206,6 +206,107 @@ fn another_file_at_the_name_a_team_s_file_moved_to_does_not_go_home_for_it() {
 }
 
 #[test]
+fn a_private_file_written_at_the_new_name_does_not_go_home_for_the_team_s() {
+    for rules in ["*.tmp\n", "queries/c/\n"] {
+        let sb = Sandbox::new();
+        let w = two(&sb, rules, &[A]);
+        rename_from(&sb, &w, "a", "c");
+        fs::remove_file(w.join(C)).unwrap();
+        write(&w, C, "my own\n");
+        refused(&sb, &w, "c", "a", &[A]);
+        assert_eq!(sb.origin_show(A), Some(text(A)));
+    }
+}
+
+#[test]
+fn an_edited_file_goes_home_once_a_sync_has_settled_its_old_name() {
+    for (rules, hides) in [("*.tmp\n", false), ("queries/c/\n", true)] {
+        let sb = Sandbox::new();
+        let w = two(&sb, rules, &[A, "queries/a/other.sql"]);
+        rename_from(&sb, &w, "a", "c");
+        write(&w, C, "edited\n");
+        refused(&sb, &w, "c", "a", &[A]);
+        if hides {
+            let asked = asks(&sb, &w, &sb.options(), &["queries/a/other.sql", A]);
+            sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+        } else {
+            synced(&sb, &w);
+            assert_eq!(sb.origin_show(C).as_deref(), Some("edited\n"));
+        }
+        rename_from(&sb, &w, "c", "a");
+        assert_eq!(read(&w, A).as_deref(), Some("edited\n"));
+        if hides {
+            let _ = sync(&sb, &w, &sb.options());
+            assert_eq!(held(&sb, &w), ["queries/a/other.sql", A]);
+            assert!(!sb.stored(&bare(&sb), "edited\n"));
+        } else {
+            synced(&sb, &w);
+            assert_eq!(sb.origin_show(A).as_deref(), Some("edited\n"));
+        }
+    }
+}
+
+/// Taking the edit back is the way home where no sync settles it.
+#[test]
+fn a_reader_s_edited_file_goes_home_with_its_old_text() {
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A]);
+    let state = bind(&sb, &w, "read");
+    try_rename(&sb, &w, &state, ("a", "c")).unwrap();
+    write(&w, C, "edited\n");
+    refused_as("read", &sb, &w, ("c", "a"), &[A]);
+    write(&w, C, &text(A));
+    try_rename(&sb, &w, &state, ("c", "a")).unwrap();
+    assert_eq!(read(&w, A), Some(text(A)));
+}
+
+/// What counts is the text git would save at the old name, by the rules for that name.
+#[test]
+fn line_ends_are_judged_by_the_name_a_file_goes_home_to() {
+    let crlf = text(A).replace('\n', "\r\n");
+    for (rule, goes) in [
+        ("*.sql text eol=crlf\n", true),
+        ("queries/a/*.sql text eol=crlf\n", true),
+        ("queries/c/*.sql text eol=crlf\n", false),
+        ("", false),
+    ] {
+        let sb = Sandbox::new();
+        let w = two(&sb, "*.tmp\n", &[A]);
+        let before = origin(&sb);
+        write(&w, ".git/info/attributes", rule);
+        rename_from(&sb, &w, "a", "c");
+        write(&w, C, &crlf);
+        if goes {
+            rename_from(&sb, &w, "c", "a");
+            synced(&sb, &w);
+            assert_eq!(origin(&sb), before, "{rule}");
+        } else {
+            refused(&sb, &w, "c", "a", &[A]);
+        }
+    }
+}
+
+/// A file that cannot be read has no text to go by, and it holds up no other.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_does_not_go_home() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sb = Sandbox::new();
+    let w = two(&sb, "*.tmp\n", &[A, "queries/a/1.sql", "queries/a/z.sql"]);
+    rename_from(&sb, &w, "a", "c");
+    fs::set_permissions(w.join(C), fs::Permissions::from_mode(0o000)).unwrap();
+    // Nothing stops the superuser.
+    if fs::read(w.join(C)).is_ok() {
+        return;
+    }
+    let got = carry(&sb, &w, &plan_of(&w, "c", "a"), &sb.options());
+    let Err(FolderSyncError::Sync(SyncError::TakesPlace { paths, .. })) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(paths, [A]);
+}
+
+#[test]
 fn a_file_that_only_the_index_has_keeps_its_place_too() {
     let sb = Sandbox::new();
     let w = two(&sb, "*.tmp\n", &[B]);
@@ -260,6 +361,19 @@ fn a_repository_goes_there_and_back_and_no_file_takes_its_place() {
     rename_from(&sb, &w, "b", "a");
     synced(&sb, &w);
     assert_eq!(sb.origin_show(theirs).as_deref(), Some("my own\n"));
+}
+
+#[test]
+fn a_private_file_does_not_go_home_for_a_repository() {
+    for path in ["queries/c/sub", "queries/c/sub/mine.sql"] {
+        let sb = Sandbox::new();
+        let w = two(&sb, "*.tmp\n", &[A]);
+        repository(&sb, &w, "queries/a/sub");
+        rename_from(&sb, &w, "a", "c");
+        fs::remove_dir_all(w.join("queries/c/sub")).unwrap();
+        write(&w, path, "my own\n");
+        refused(&sb, &w, "c", "a", &["queries/a/sub"]);
+    }
 }
 
 /// What a disk that ignores case takes for one name is one here on every disk.

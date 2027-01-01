@@ -1,6 +1,7 @@
 //! What both sides of a pull last had in common, told as one commit even when they merged the same
 //! branches by hand and so share several.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Seek as _, Write as _};
 use std::path::Path;
@@ -154,6 +155,82 @@ pub(crate) fn hold_on_disk(
     Ok(hold)
 }
 
+/// A file to compare with what a commit has under another name.
+pub(super) struct Renamed<'a> {
+    /// Where it is now.
+    pub(super) at: &'a [u8],
+    /// The name it would be saved under.
+    pub(super) to: &'a [u8],
+    /// The git id it has to have there.
+    pub(super) id: &'a str,
+}
+
+/// Whether git would save each of `files` under its other name with the id told. Line ends and other
+/// filters go by that name. A file that git cannot read has no id.
+pub(super) fn hold_renamed(
+    dir: &Path,
+    files: &[Renamed],
+    opts: &GitOptions,
+) -> Result<Vec<bool>, SyncError> {
+    // The very bytes of the commit are its text under any name.
+    let at: Vec<&[u8]> = files.iter().map(|file| file.at).collect();
+    let ids = ids_on_disk(dir, &at, false, opts)?;
+    let is = |file: &Renamed, id: Option<String>| id.as_deref() == Some(file.id);
+    let mut hold: Vec<bool> = files.iter().zip(ids).map(|(f, id)| is(f, id)).collect();
+
+    // One call hashes all files whose two names have the same filters, and each other needs its own.
+    let left: Vec<usize> = (0..files.len()).filter(|&i| !hold[i]).collect();
+    let names = left.iter().flat_map(|&i| [files[i].at, files[i].to]);
+    let rules = attributes(dir, names, opts)?;
+    let (same, apart): (Vec<usize>, Vec<usize>) = left
+        .into_iter()
+        .partition(|&i| rules.get(files[i].at) == rules.get(files[i].to));
+    let at: Vec<&[u8]> = same.iter().map(|&i| files[i].at).collect();
+    for (i, id) in same.into_iter().zip(ids_on_disk(dir, &at, true, opts)?) {
+        hold[i] = is(&files[i], id);
+    }
+    for i in apart {
+        let mut name = OsString::from("--path=");
+        name.push(on_disk(Path::new(""), files[i].to));
+        let at = on_disk(Path::new(""), files[i].at).into();
+        let hash = ["hash-object".into(), name, "--".into(), at];
+        let out = run::git(&hash, dir, run::Reach::Local, opts)?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        hold[i] = is(&files[i], out.status.success().then_some(id));
+    }
+    Ok(hold)
+}
+
+/// Git attributes with their values.
+type Attributes = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The git attributes of each of `paths` that has any.
+fn attributes<'a>(
+    dir: &Path,
+    paths: impl Iterator<Item = &'a [u8]>,
+    opts: &GitOptions,
+) -> Result<BTreeMap<Vec<u8>, Attributes>, SyncError> {
+    let mut all: BTreeMap<Vec<u8>, Attributes> = BTreeMap::new();
+    let mut input = tempfile::tempfile()?;
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend([path, b"\0"].concat());
+    }
+    if list.is_empty() {
+        return Ok(all);
+    }
+    input.write_all(&list)?;
+    input.rewind()?;
+    let out = run::git_fed(&["check-attr", "-z", "--all", "--stdin"], dir, input, opts)?;
+    // Each is a path, an attribute and its value, which may be empty.
+    let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    for [path, name, value] in fields.as_chunks().0 {
+        let of = all.entry(path.to_vec()).or_default();
+        of.insert(name.to_vec(), value.to_vec());
+    }
+    Ok(all)
+}
+
 /// What a commit holds at one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InBranch {
@@ -217,13 +294,13 @@ fn ids_on_disk(
                 Err(unexpected("hash-object left a file out"))
             }
         }
-        // One file that git cannot read ends the whole call.
+        // One file that git cannot read ends the whole call. Halves find it in few calls.
         Err(GitError::Failed { .. }) if paths.len() == 1 => Ok(vec![None]),
         Err(GitError::Failed { .. }) => {
-            let each = paths
-                .iter()
-                .map(|path| ids_on_disk(dir, &[*path], filters, opts));
-            Ok(each.collect::<Result<Vec<_>, _>>()?.concat())
+            let (one, other) = paths.split_at(paths.len() / 2);
+            let mut ids = ids_on_disk(dir, one, filters, opts)?;
+            ids.extend(ids_on_disk(dir, other, filters, opts)?);
+            Ok(ids)
         }
         Err(e) => Err(e.into()),
     }
