@@ -1,5 +1,6 @@
 //! Enter alone never confirms a question that guards data, a secret or a write: neither on the
-//! first frame that shows the question, before its safe button takes the focus, nor once it has.
+//! first frame that shows the question, before its safe button takes the focus, nor once it has,
+//! nor after a click has taken the focus away again.
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
@@ -34,14 +35,18 @@ use dbento_core::{
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
-    Subscription, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, Focusable as _, Pixels,
+    Point, Subscription, TestAppContext, Window, point, px,
 };
 
 const T: &str =
     "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b');";
 /// Effect rounds to look for the question in; it opens within a few of the act that asks.
 const ROUNDS: usize = 50;
+/// A point on the title bar, from the window's top left corner.
+const IN_BAR: Point<Pixels> = point(px(300.), px(10.));
+/// A point on the SQL of a question, from its box's top left corner.
+const IN_SQL: Point<Pixels> = point(px(40.), px(16.));
 /// How long work on another thread gets to show up.
 const LATE: Duration = Duration::from_millis(750);
 
@@ -126,16 +131,70 @@ fn press_enter(cx: &mut TestAppContext, win: AnyWindowHandle) {
     cx.run_until_parked();
 }
 
-/// Opens the question once and answers it with Enter alone. An `early` Enter may also be ignored,
-/// so a question still up gets a second one.
+/// When Enter meets the question.
+#[derive(Clone, Copy, PartialEq)]
+enum Meets {
+    FirstFrame,
+    /// Once the safe button has the focus.
+    Settled,
+    /// After a click on the window's title bar, which gives the focus to the dialog itself. Its
+    /// text cannot: the surface shields the dialog from the click.
+    BarClicked,
+    /// After a click in the SQL it shows, which takes the focus without answering to Enter.
+    SqlClicked,
+}
+impl Meets {
+    fn name(self) -> &'static str {
+        match self {
+            Meets::FirstFrame => "first frame",
+            Meets::Settled => "settled",
+            Meets::BarClicked => "title bar clicked",
+            Meets::SqlClicked => "SQL clicked",
+        }
+    }
+}
+
+/// Clicks at `at` in the element `on` of the dialog that holds `button`, and checks that the
+/// focus leaves the buttons, so Enter gets the dialog's default answer.
+fn click_away(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    button: &'static str,
+    on: &'static str,
+    at: Point<Pixels>,
+) {
+    let safe = cx
+        .update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            let path = w.find(button).path().to_vec();
+            let dialog = path
+                .into_iter()
+                .rfind(|id| matches!(id, ElementId::NamedInteger(n, _) if n == "dialog-instance"))
+                .expect("a dialog around the button");
+            let safe = w.focused(cx).expect("the safe button's focus");
+            w.within(dialog).click_at(on, at, cx);
+            safe
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!safe.is_focused(w), "the safe button lets go");
+        assert_eq!(w.find(button).focused(), Some(false), "{button}");
+    })
+    .unwrap();
+}
+
+/// Opens the question once and answers it with Enter alone. The kit ignores an Enter that comes
+/// before a dialog's first focus has settled, so a question still up gets a second one.
 fn enter_once(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     button: &'static str,
-    early: bool,
+    meets: Meets,
     open: impl FnOnce(&mut TestAppContext, &Opening),
 ) {
-    let first = early.then(|| FirstFrame {
+    let first = (meets == Meets::FirstFrame).then(|| FirstFrame {
         win,
         button,
         looking: Rc::default(),
@@ -152,13 +211,18 @@ fn enter_once(
         Some(pressed) => wait_real(cx, "Enter on the first frame", |_| pressed.get()),
         None => wait_real(cx, "the question", |cx| present(cx, win, button)),
     }
+    match meets {
+        Meets::FirstFrame | Meets::Settled => {}
+        Meets::BarClicked => click_away(cx, win, button, "dialog", IN_BAR),
+        Meets::SqlClicked => click_away(cx, win, button, "confirm-sql-editor", IN_SQL),
+    }
     if present(cx, win, button) {
         press_enter(cx, win);
     }
     wait_real(cx, "the question to close", |cx| !present(cx, win, button));
 }
 
-/// [`enter_once`] on the first frame and again once settled; `intact` checks that what the
+/// [`enter_once`] each way Enter can meet the question; `intact` checks that what the
 /// question guards is still there. `button` is the one that would confirm.
 fn enter_keeps(
     cx: &mut TestAppContext,
@@ -167,10 +231,9 @@ fn enter_keeps(
     open: impl Fn(&mut TestAppContext, &Opening),
     intact: impl Fn(&mut TestAppContext, &str),
 ) {
-    for early in [true, false] {
-        enter_once(cx, win, button, early, &open);
-        let when = if early { "first frame" } else { "settled" };
-        intact(cx, when);
+    for meets in [Meets::FirstFrame, Meets::Settled, Meets::BarClicked] {
+        enter_once(cx, win, button, meets, &open);
+        intact(cx, meets.name());
     }
 }
 
@@ -244,21 +307,19 @@ fn runs_nothing(cx: &mut TestAppContext, extra: &str, sql: &str, button: &'stati
     let o = opened(cx, T, extra, 0);
     let m = o.model(cx);
     set_sql(cx, &o, sql);
-    enter_keeps(
-        cx,
-        o.win,
-        button,
-        |cx, q| {
-            q.watch(cx, &m);
-            q.click(cx, "run-all");
-        },
-        |cx, when| {
-            o.idle(cx);
-            let same =
-                o.fx.count("SELECT count(*) FROM t WHERE name IN ('a', 'b')");
-            assert_eq!(same, 2, "{when}");
-        },
-    );
+    let open = |cx: &mut TestAppContext, q: &Opening| {
+        q.watch(cx, &m);
+        q.click(cx, "run-all");
+    };
+    let intact = |cx: &mut TestAppContext, when: &str| {
+        o.idle(cx);
+        let same =
+            o.fx.count("SELECT count(*) FROM t WHERE name IN ('a', 'b')");
+        assert_eq!(same, 2, "{when}");
+    };
+    enter_keeps(cx, o.win, button, open, intact);
+    enter_once(cx, o.win, button, Meets::SqlClicked, open);
+    intact(cx, Meets::SqlClicked.name());
 }
 
 #[gpui_kit::test]
@@ -921,7 +982,7 @@ fn a_host_key_met_while_connecting_is_not_trusted(cx: &mut TestAppContext) {
     let f = rt.block_on(dbento_testkit::ssh_net());
     let toml = host_key_prompt::tunnelled(&f, "tun", f.db_host());
     let r = host_key_prompt::run(cx, &f, &toml, "");
-    enter_once(cx, r.win, "host-key-trust", false, |cx, _| {
+    enter_once(cx, r.win, "host-key-trust", Meets::Settled, |cx, _| {
         r.open(cx, "tun")
     });
     wait_real(cx, "the failure", |cx| {
@@ -933,7 +994,7 @@ fn a_host_key_met_while_connecting_is_not_trusted(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_import_into_production_does_not_start(cx: &mut TestAppContext) {
     let o = import_dialog::opened(cx, "color = \"red\"");
-    enter_once(cx, o.win, "import-ask-run", false, |cx, _| {
+    enter_once(cx, o.win, "import-ask-run", Meets::Settled, |cx, _| {
         import_dialog::run(cx, &o, "id,name\n1,a\n");
     });
     assert!(!present(cx, o.win, "import-progress"));
@@ -943,7 +1004,7 @@ fn an_import_into_production_does_not_start(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_import_is_not_committed(cx: &mut TestAppContext) {
     let o = import_dialog::opened(cx, "");
-    enter_once(cx, o.win, "apply-commit", false, |cx, _| {
+    enter_once(cx, o.win, "apply-commit", Meets::Settled, |cx, _| {
         import_dialog::run(cx, &o, "id,name\n1,a\n");
     });
     wait_real(cx, "the import to end", |_| {
@@ -998,7 +1059,7 @@ fn a_saved_secret_does_not_move_to_another_login(cx: &mut TestAppContext) {
         rename_secret::no_env(),
     );
     a.save(&a.password("nopg"));
-    enter_once(cx, a.win, "rename-secret-move", false, |cx, _| {
+    enter_once(cx, a.win, "rename-secret-move", Meets::Settled, |cx, _| {
         a.outside(cx, &pg("pg2", "x", "y", ""));
     });
     assert!(a.holds(&a.password("nopg")) && !a.holds(&a.password("pg2")));
@@ -1016,7 +1077,7 @@ fn a_waiting_secret_is_not_left_behind(cx: &mut TestAppContext) {
     );
     a.save(&a.password("nopg"));
     store.set_get(Some(rename_secret::unavailable()));
-    enter_once(cx, a.win, "rename-waits-leave", false, |cx, _| {
+    enter_once(cx, a.win, "rename-waits-leave", Meets::Settled, |cx, _| {
         a.outside(cx, &pg("pg2", "x", "x", ""));
     });
     store.set_get(None);
@@ -1076,7 +1137,7 @@ fn a_file_added_to_a_workspace_does_not_open_it(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     support::seed_state(files.path(), &[ws.dir.path()], &[], &[]);
     let o = support::file_opened_in(cx, files, &file);
-    enter_once(cx, o.win, "added-open", false, |cx, q| {
+    enter_once(cx, o.win, "added-open", Meets::Settled, |cx, q| {
         q.click(cx, "add-to-workspace");
         wait_real(cx, "the picker", |cx| present(cx, o.win, "target-dialog"));
         q.click(cx, ("target-row", 0usize));
