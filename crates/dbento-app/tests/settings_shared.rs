@@ -79,6 +79,7 @@ fn failures(cx: &mut TestAppContext, store: &Entity<SettingsStore>) -> Rc<RefCel
     cx.update(|cx| {
         cx.subscribe(store, move |_, e: &SettingsEvent, _| match e {
             SettingsEvent::SaveFailed(e) => told.borrow_mut().push(e.clone()),
+            SettingsEvent::CrashReportsNotSaved(_) => {}
         })
         .detach()
     });

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dbento_core::{CellRef, EditValue, display_key};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
@@ -188,11 +188,13 @@ struct Draft {
     opening: String,
     editor: Entity<EditorState>,
     dirty: bool,
+    // The text last checked while an input method was composing in it; None once that ended.
+    composed: Option<Rope>,
     // Its rows went while it was parked: it only waits to say so in the panel.
     lost: bool,
     check: DraftCheck,
     hidden: bool,
-    _changes: Subscription,
+    _changes: [Subscription; 2],
 }
 
 // What became of the followed tab's parked draft on a refresh.
@@ -997,8 +999,10 @@ impl ValuePanel {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
             Some(CellKey::new(m, at))
         });
+        // Without a cell there is no key to differ, so a value left from a draft is cleared here.
+        let same = key == self.key && (key.is_some() || matches!(self.state, State::Empty));
         // The why line follows a save starting or ending even when the cell is the same.
-        if key == self.key && matches!(unparked, Unparked::Nothing) {
+        if same && matches!(unparked, Unparked::Nothing) {
             // Only its place changed, so what the panel holds of the cell stays, its scroll included.
             if std::mem::replace(&mut self.showing, at) != at {
                 cx.notify();
@@ -1138,6 +1142,9 @@ impl ValuePanel {
                 this.draft_changed(cx);
             }
         });
+        let preedits = cx.observe(&editor, |this, editor, cx| {
+            this.preedit_changed(&editor, cx)
+        });
         self.editor = None;
         self.draft = Some(Draft {
             at,
@@ -1150,10 +1157,28 @@ impl ValuePanel {
             opening,
             editor,
             dirty: false,
+            composed: None,
             lost: false,
             check: DraftCheck::Fine,
-            _changes: changes,
+            _changes: [changes, preedits],
         });
+    }
+
+    // Follows text an input method has not committed, which the editor reports only by notifying.
+    // The end of a composition counts too: a cancelled one takes its text back in silence. The
+    // blinking cursor notifies as well, so the same text again is no change.
+    fn preedit_changed(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        // A parked draft's editor still notifies, and is not the live one.
+        let Some(d) = self.draft.as_mut().filter(|d| d.editor == *editor) else {
+            return;
+        };
+        // Cloning a rope shares its text, so this copies nothing however large the draft is.
+        let editor = editor.read(cx);
+        let composed = editor.is_composing().then(|| editor.text().clone());
+        if d.composed != composed {
+            d.composed = composed;
+            self.draft_changed(cx);
+        }
     }
 
     // Re-checks the draft after each edit; any edit clears a refused Apply's error.

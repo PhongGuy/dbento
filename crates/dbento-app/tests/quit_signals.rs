@@ -51,7 +51,7 @@ fn app_until_a_signal(
     }
 }
 
-async fn pause(cx: &AsyncApp) {
+pub(crate) async fn pause(cx: &AsyncApp) {
     cx.background_executor()
         .timer(Duration::from_millis(100))
         .await;

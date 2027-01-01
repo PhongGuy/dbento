@@ -49,9 +49,14 @@ fn main() {
     if let Some(config) = std::env::var_os("DBENTO_APP_BENCH") {
         dbento_app::bench::main(config.into(), release_memory());
     }
-    // A panic that ends the app, or a signal, must not leave a ProxyCommand behind. A signal
-    // asks GPUI to quit, so the quit hooks keep what was typed, flush settings and stop them.
-    dbento_app::exit::stop_proxies_on_fatal_panic();
+    // DBENTO_STATE_DIR keeps a run's state apart, as `make demo` does.
+    let state_paths = StatePaths::for_state_dir(std::env::var_os(STATE_DIR_VAR));
+    // A panic that ends the app leaves a report there. Neither it nor a signal may leave a
+    // ProxyCommand behind. A signal asks GPUI to quit, so the quit hooks keep what was typed,
+    // flush settings and stop them.
+    let crash_paths = state_paths.clone().map(AppPaths::from);
+    dbento_app::exit::end_after_main_panic(leave_after_a_crash);
+    dbento_app::exit::install_panic_hook(crash_paths.as_ref());
     let quit_requests = dbento_app::exit::quit_on_signals();
     let opens = OpenQueue::new();
     let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
@@ -94,8 +99,7 @@ fn main() {
             }
         })
         .detach();
-        // DBENTO_STATE_DIR keeps a run's state apart, as `make demo` does.
-        let Some(state_paths) = StatePaths::for_state_dir(std::env::var_os(STATE_DIR_VAR)) else {
+        let Some(state_paths) = state_paths else {
             eprintln!("dbento: no home directory for app state");
             return cx.quit();
         };
@@ -146,6 +150,8 @@ fn main() {
                     Ok((window, shell)) => cx.update(|cx| {
                         os_open::attach(window, &shell, cx);
                         cx.activate(true);
+                        #[cfg(feature = "crash-test")]
+                        dbento_app::crash::on_purpose::crash(cx);
                     }),
                     Err(e) => {
                         eprintln!("dbento: {e}");
@@ -159,6 +165,16 @@ fn main() {
     });
     if let Some(code) = dbento_app::exit::signalled() {
         std::process::exit(code);
+    }
+}
+
+// Unwinding out of GPUI crashes again as it drops its windows, so a crash ends here. No exit
+// handler runs, since the threads still at work may be using what one tears down.
+fn leave_after_a_crash() -> ! {
+    #[allow(unsafe_code)]
+    // SAFETY: _exit takes only a code and has no preconditions.
+    unsafe {
+        libc::_exit(101)
     }
 }
 

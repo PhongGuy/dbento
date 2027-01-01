@@ -33,8 +33,9 @@ pub(super) struct Sharing {
     recheck: Option<Task<()>>,
     // The state file could not take this window's changes, so its own memory is newer.
     file_behind: bool,
-    // The workspaces whose session this window has saved, kept from one to the next.
-    saved: HashSet<PathBuf>,
+    // The workspaces whose session this window has saved, each with the number of its last save
+    // among the state's changes; kept from one to the next.
+    saved: HashMap<PathBuf, u64>,
     // Drafts of closed tabs, kept claimed until the session without them is written.
     held: Vec<DraftSlot>,
     // Unclaimed drafts of closed tabs, with their text, until their removal has run.
@@ -238,8 +239,10 @@ impl Shell {
     // another window may have written since; the one known here when the file can't be trusted.
     fn session_on_disk(&mut self, dir: &Path) -> Option<WorkspaceSession> {
         // Only a session saved here can still be on its way to the file.
-        if self.sharing.saved.contains(dir) {
-            self.sharing.file_behind |= !self.flush_saved();
+        if let Some(&save) = self.sharing.saved.get(dir) {
+            // The flush succeeds with nothing to do when a job took the save before it and failed.
+            let landed = self.flush_saved() && self.state_file.kept(save);
+            self.sharing.file_behind |= !landed;
         }
         let file = (!self.sharing.file_behind)
             .then(|| state_at(&self.services.paths.state))
@@ -306,7 +309,7 @@ impl Shell {
 
     /// Saves `session` as the open workspace's, beside the tabs other windows have in it.
     pub(super) fn put_shared_session(&mut self, session: WorkspaceSession, cx: &mut Context<Self>) {
-        self.sharing.saved.insert(session.workspace.clone());
+        let workspace = session.workspace.clone();
         let (in_file, claimed) = (self.file.is_some(), self.sharing.claimed.clone());
         self.update_saved(
             move |s| {
@@ -321,6 +324,8 @@ impl Shell {
             },
             cx,
         );
+        let save = self.state_file.newest();
+        self.sharing.saved.insert(workspace, save);
         // Written once, a tab left closed is any window's, so later saves go by the file.
         for l in &self.left_out {
             self.sharing.claimed.remove(&l.tab.draft);

@@ -179,6 +179,7 @@ mod mysql_values;
 mod nul_text;
 mod objects_pg;
 mod objects_sqlite;
+mod panic_catches;
 mod paths;
 mod pg_cancel_fence;
 mod pg_client_cert;

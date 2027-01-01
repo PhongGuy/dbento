@@ -175,6 +175,8 @@ pub(crate) fn label(id: impl Into<ElementId>, says: String, color: Hsla) -> AnyE
         .flex_shrink(1.)
         .text_color(color)
         .role(Role::Label)
+        // AT-SPI names a Label by its value.
+        .aria_value(says.clone())
         .aria_label(says.clone())
         .test_support()
         .child(says)

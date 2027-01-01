@@ -68,6 +68,7 @@ use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
     ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
+use crate::crash::{self, writes::InFlight};
 use crate::ddl_handover::{self, HandOver, HandOverRefused};
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
@@ -224,7 +225,11 @@ fn tab_disk(tab: &Entity<QueryTab>, cx: &App) -> Option<TabDisk> {
 
 // A failed save of the app state is logged, never fatal.
 fn save_state(file: &ChangeQueue<SavedState>) {
-    if let Err(e) = file.write() {
+    state_saved(file.write());
+}
+
+fn state_saved(result: std::io::Result<()>) {
+    if let Err(e) = result {
         crate::quit_save::report(&format!("cannot save the app state: {e}"));
     }
 }
@@ -763,9 +768,9 @@ pub struct Shell {
     // The welcome view's recent database files, newest first, each with whether it was missing.
     recent_files: Vec<(RecentFile, bool)>,
     // The state file as read at start plus this shell's changes since, which also wait in
-    // `state_file` for a write; `saving` says a writer is running.
+    // `state_file` for a write; `saving` counts the jobs that write it.
     saved: SavedState,
-    saving: bool,
+    saving: usize,
     state_file: Arc<ChangeQueue<SavedState>>,
     // Tables opened in the open workspace, newest first, for the palette.
     recent_tables: Vec<TableRef>,
@@ -1000,18 +1005,23 @@ impl Shell {
                     });
                 }
             }),
-            cx.subscribe_in(&settings, window, |_, _, event, window, cx| match event {
-                SettingsEvent::SaveFailed(error) => ui::notice(
-                    window,
-                    cx,
-                    ui::Notice {
-                        text: format!(
-                            "settings.json could not be saved ({error}). The changes are not saved \
-                             yet; Dbento tries again with the next change."
-                        ),
-                        kind: ui::NoticeKind::Warning,
-                    },
-                ),
+            cx.subscribe_in(&settings, window, |_, settings, event, window, cx| {
+                let text = match event {
+                    SettingsEvent::SaveFailed(error) => format!(
+                        "settings.json could not be saved ({error}). The changes are not saved \
+                         yet; Dbento tries again with the next change."
+                    ),
+                    SettingsEvent::CrashReportsNotSaved(error) => {
+                        let on = settings.read(cx).get().crash_reports;
+                        let choice = if on { "on" } else { "off" };
+                        format!(
+                            "Crash reports are {choice}, but this is not saved ({error}). Dbento \
+                             tries again with the next change."
+                        )
+                    }
+                };
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
             }),
         ];
         let update_events = updates::global(cx)
@@ -1030,6 +1040,9 @@ impl Shell {
                 ]
             })
             .unwrap_or_default();
+        if let Some(notice) = crash::notice::global(cx) {
+            cx.observe(&notice, |_, _, cx| cx.notify()).detach();
+        }
         let os_appearance = cx.observe_window_appearance(window, |this, window, cx| {
             theme::apply(this.appearance, window.appearance(), window, cx);
         });
@@ -1151,7 +1164,7 @@ impl Shell {
             recent_files: recent_file_status(&saved.recent_files),
             state_file,
             saved,
-            saving: false,
+            saving: 0,
             recent_tables: Vec::new(),
             requested: match &target {
                 Some(Target::Workspace(dir)) => Some(dir.clone()),
@@ -1529,27 +1542,32 @@ impl Shell {
     }
 
     // Each change touches only its own fields and is replayed onto the file as it is then,
-    // so another instance's appearance, recents and sessions survive. One writer runs at a
-    // time, off the UI thread, taking every change queued so far: a burst costs one write.
+    // so another instance's appearance, recents and sessions survive. The job starts in the turn
+    // of the change, so a crash in it still waits for the write, and takes every change queued by
+    // the time it runs: of a burst, one write runs and one waits at most.
     fn update_saved(
         &mut self,
         change: impl Fn(&mut SavedState) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         change(&mut self.saved);
-        self.state_file.push(Box::new(change));
-        if std::mem::replace(&mut self.saving, true) {
+        if !self.state_file.push_for_job(Box::new(change)) {
             return;
         }
-        let file = Arc::clone(&self.state_file);
+        let (file, in_flight) = (Arc::clone(&self.state_file), InFlight::start());
+        let write = cx.background_spawn(async move {
+            let _in_flight = in_flight;
+            state_saved(file.write_job());
+        });
+        self.saving += 1;
         cx.spawn(async move |this, cx| {
-            while file.pending() {
-                let file = Arc::clone(&file);
-                cx.background_spawn(async move { save_state(&file) }).await;
-            }
+            write.await;
             let _ = this.update(cx, |s, _| {
-                s.saving = false;
-                s.sharing.session_written();
+                s.saving -= 1;
+                // With no job left, every change so far has had its write.
+                if s.saving == 0 {
+                    s.sharing.session_written();
+                }
             });
         })
         .detach();
@@ -2611,17 +2629,17 @@ impl Shell {
             // A pending browse tab runs when its target lands; one whose target failed asks
             // for it again; any other reused tab re-runs.
             if let Some(tab) = self.tab().cloned() {
-                tab.update(cx, |t, cx| {
-                    let m = t.model().read(cx);
-                    let (browsing, waiting) = (m.browse().is_some(), m.browses());
-                    if !table || browsing {
-                        t.run_all(cx);
-                    } else if !waiting {
-                        t.model()
-                            .clone()
-                            .update(cx, |m, cx| m.load_target(rel.clone(), cx));
-                    }
-                });
+                let model = tab.read(cx).model().clone();
+                let m = model.read(cx);
+                let (browsing, waiting) = (m.browse().is_some(), m.browses());
+                if !table || browsing {
+                    tab.update(cx, |t, cx| t.run_all(cx));
+                } else if !waiting {
+                    // An untouched field closes here, so it holds nothing if the table cannot be
+                    // described and its SQL runs instead.
+                    replace::settle(&tab, window, cx);
+                    model.update(cx, |m, cx| m.load_target(rel.clone(), cx));
+                }
             }
             return;
         }
@@ -9281,7 +9299,11 @@ impl Render for Shell {
             )
             .children(self.team().and_then(|t| team_view::held_back_row(t, cx)))
             .children(self.team().and_then(|t| team_view::left_out_rows(t, cx)))
-            .children(update_banner::banner(&cx.entity(), window, cx))
+            // One of the two at a time: an update can wait for the answer about a crash.
+            .children(
+                crash::notice::banner(cx)
+                    .or_else(|| update_banner::banner(&cx.entity(), window, cx)),
+            )
             .child(
                 div().flex_1().min_h_0().flex().children(rail).child(
                     div()
