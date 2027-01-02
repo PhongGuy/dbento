@@ -22,6 +22,10 @@ const MAX_BYTES: usize = 16 * 1024;
 pub(super) enum Place {
     Type,
     Default,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the constraints that hold one come next")
+    )]
     Check,
 }
 
