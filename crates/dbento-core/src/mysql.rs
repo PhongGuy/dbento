@@ -1713,8 +1713,13 @@ impl Driver for MysqlDriver {
             cancel.end();
             return Err(closing(&script.shared, ExecuteError::SessionClosed));
         };
-        // Rows of an open block never take a save, so nothing is looked at there.
-        let looks = (script.looks.take()).filter(|_| script.transaction_state() == TxnState::Idle);
+        // Only rows of an open block, which take no save, go without a look; an unknown state may
+        // be none.
+        let in_block = matches!(
+            script.transaction_state(),
+            TxnState::Open | TxnState::Failed
+        );
+        let looks = script.looks.take().filter(|_| !in_block);
         let known = lock(&script.shared).printing.take();
         if let Some(looks) = &looks {
             let before = match known {
@@ -3802,6 +3807,7 @@ fn not_locked(e: ExecuteError) -> ExecuteError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rowedit::PrintCheck;
 
     #[test]
     fn ssl_opts_use_the_ca_bytes_not_the_file() {
@@ -5770,6 +5776,77 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), driver.settle())
             .await
             .expect("the settle ends")
+    }
+
+    fn in_utc() -> PrintSettings {
+        PrintSettings {
+            values: vec![("time_zone".to_owned(), "UTC".to_owned())],
+        }
+    }
+
+    // A failed statement can leave the state unknown with the session kept, and its next rows may
+    // still be saved. Only an open block, whose rows take no save, goes without a look.
+    #[tokio::test]
+    async fn only_rows_of_an_open_block_go_without_a_look() {
+        for (state, wanted) in [
+            (TxnState::Idle, true),
+            (TxnState::Unknown, true),
+            (TxnState::Open, false),
+            (TxnState::Failed, false),
+        ] {
+            let (conn, queries) = fake_server(&[], true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            lock(&driver.shared).txn.publish(state);
+            let check = PrintCheck::new(in_utc(), driver.look_at_print());
+            let told = execute_text(&mut driver, "SELECT * FROM t WHERE f(1)").await;
+            assert!(told.is_none(), "{state:?}: {told:?}");
+            let looked = lock(&queries).iter().any(|q| q == PRINT_SQL);
+            assert_eq!(looked, wanted, "{state:?}");
+            // This server tells no settings, so rows that were looked at are not known to fit.
+            assert_eq!(check.differs(), wanted, "{state:?}");
+            assert_eq!(check.alike().await, !wanted, "{state:?}");
+        }
+    }
+
+    // The statement's own limits hold for the look before it.
+    #[tokio::test]
+    async fn a_first_look_that_stalls_or_loses_the_server_ends_the_statement() {
+        let (conn, queries) = fake_server(&[("SELECT @@SESSION", MUTE)], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        driver.timeout = Some(Duration::from_millis(200));
+        let _asked = driver.look_at_print();
+        let told = execute_text(&mut driver, "SELECT 1").await;
+        assert!(matches!(told, Some(ExecuteError::Timeout)), "{told:?}");
+        assert!(lock(&queries).is_empty(), "the statement was sent");
+
+        let (conn, _) = fake_server(&[], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        assert!(execute_text(&mut driver, "LEAVE").await.is_none());
+        let _asked = driver.look_at_print();
+        let told = execute_text(&mut driver, "SELECT 1").await;
+        assert!(
+            matches!(told, Some(ExecuteError::SessionClosed)),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_look_that_stalls_or_loses_the_server_tells_nothing_in_time() {
+        const STALLED: Refusals = &[("SELECT @@SESSION", MUTE)];
+        for (refusals, sql, stalls) in [(STALLED, "SELECT f(1)", true), (&[], "LEAVE", false)] {
+            let (conn, _) = fake_server(refusals, true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            lock(&driver.shared).printing = Some(in_utc());
+            let check = PrintCheck::new(in_utc(), driver.look_at_print());
+            assert!(execute_text(&mut driver, sql).await.is_none());
+            assert!(!check.differs() && check.wants_look(), "{sql}");
+            let asked = Instant::now();
+            let limit = ANSWER_WAIT + Duration::from_secs(5);
+            let found = tokio::time::timeout(limit, driver.look_behind()).await;
+            let found = found.expect("the look ends");
+            assert!(!check.alike_as(found.as_ref()), "{sql}: {found:?}");
+            assert_eq!(asked.elapsed() >= ANSWER_WAIT, stalls, "{sql}");
+        }
     }
 
     #[tokio::test]
