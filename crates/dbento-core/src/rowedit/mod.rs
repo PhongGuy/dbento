@@ -3,6 +3,7 @@
 
 mod apply;
 mod browse;
+mod print;
 mod reread;
 mod sql;
 mod target;
@@ -14,13 +15,16 @@ pub use browse::{
     check_filter, key_filter, keyset_fits, keyset_refusal, referencing_filter,
 };
 pub(crate) use browse::{ResultRefusal, mysql_base, result_condition};
+pub use print::{PrintCheck, PrintSettings};
+pub(crate) use print::{PrintLooks, lock as looks_of};
 pub use reread::{RereadError, reread};
 use sql::Dialect;
 pub(crate) use sql::Param;
 pub use sql::{render_sql, render_sql_loaded};
 pub use target::{EditColumn, EditTarget, NotEditable};
 pub(crate) use target::{
-    mysql_bytes, mysql_edit_target, mysql_inexact, pg_edit_target, sqlite_edit_target,
+    mysql_bytes, mysql_edit_target, mysql_inexact, pg_edit_target, pg_print_settings,
+    sqlite_edit_target,
 };
 
 /// One value written to or matched in a cell.

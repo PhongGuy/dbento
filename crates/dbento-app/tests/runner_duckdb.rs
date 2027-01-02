@@ -63,6 +63,7 @@ async fn run_until_quiet(r: &Runner, sql: &str, at_cap: bool) -> (Receiver<Event
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     });
     let (seen, _) = until_event(&ev, |e| {
         matches!(
