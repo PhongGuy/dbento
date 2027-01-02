@@ -428,7 +428,7 @@ mod tests {
         cx.update(|cx| assert_eq!(cx.global::<Logs>().0.len(), 1));
     }
 
-    // The earlier write ends after a second: too late for a session's end, in time for a close.
+    // The earlier write ends after a second of a close, but not before a session's end gave up.
     #[gpui_kit::test]
     fn only_a_close_waits_a_second_for_an_earlier_write(cx: &mut gpui_kit::TestAppContext) {
         for (closed, expected) in [(false, 0), (true, 1)] {
@@ -440,16 +440,22 @@ mod tests {
                 Arc::clone(&log.history)
             });
             let (holds, held) = std::sync::mpsc::channel();
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            let longest = Duration::from_secs(if closed { 1 } else { 30 });
             let earlier = std::thread::spawn(move || {
                 let _busy = lock(&history);
                 holds.send(()).unwrap();
-                std::thread::sleep(Duration::from_secs(1));
+                let _ = ends.recv_timeout(longest);
             });
             held.recv().unwrap();
             let left = jobs(closed, cx);
             assert_eq!(left.len(), 1);
+            let start = Instant::now();
             left.into_iter().for_each(|job| job());
+            let took = start.elapsed();
             assert_eq!(kept(&path), expected, "closed: {closed}");
+            assert!(took < CLOSED_WAIT, "closed: {closed}: {took:?}");
+            drop(end);
             earlier.join().unwrap();
             cx.update(|_| drop(log));
         }

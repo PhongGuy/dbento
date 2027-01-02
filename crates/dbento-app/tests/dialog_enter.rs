@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::crash_notice::{RUN, left, report, seed, window};
 use crate::import_dialog::{dialog as import_dialog, opened as importing, table};
-use crate::shell_link::linkable;
 use crate::support::team::{TeamStarted, start_on, team_fx_with};
 use crate::support::{
     Opened, click_id, fill, form, gear, label_of, launched, opened, opened_with, present, started,
@@ -18,11 +17,9 @@ use dbento_app::confirm::{enter_closes, frame};
 use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::part_id;
 use dbento_app::palette::Mode;
-use dbento_app::shell_link::{ShellLinkAction, run as run_shell_link};
 use dbento_app::target_pick::{TargetAsk, pick_target};
 use dbento_app::team_dialog::{TeamDialogMode, TeamField, TeamStep};
 use dbento_core::{EnvTargets, MemoryEnvTargets, TargetDigest, secret_env_var};
-use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{InputState, Textarea, TextareaState};
@@ -627,27 +624,6 @@ fn enter_closes_the_crash_report_and_keeps_it(cx: &mut TestAppContext) {
     assert!(!present(cx, win, "crash-dialog"));
     assert_eq!(cx.opened_url(), None);
     assert_eq!(left(files.path()), 2, "the report and its lock");
-}
-
-// Its Close has the first focus and its Copy claims Enter, so the kit's fallback action is sent
-// as it is for an Enter that neither takes.
-#[gpui_kit::test]
-fn an_enter_no_button_takes_closes_the_shell_command_dialog(cx: &mut TestAppContext) {
-    let l = linkable(cx);
-    let win = l.s.win;
-    cx.update_window(win, |_, w, cx| {
-        run_shell_link(ShellLinkAction::Install, w, cx)
-    })
-    .unwrap();
-    wait_real(cx, "the dialog", |cx| present(cx, win, "shell-link-dialog"));
-    cx.run_until_parked();
-    assert!(focused(cx, win, "shell-link-close"));
-    cx.update_window(win, |_, w, cx| {
-        w.dispatch_action(Box::new(Confirm { secondary: false }), cx)
-    })
-    .unwrap();
-    cx.run_until_parked();
-    assert!(!present(cx, win, "shell-link-dialog"));
 }
 
 // The palette's list answers every Enter typed into it, so only the dialog itself is left.

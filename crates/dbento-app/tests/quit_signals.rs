@@ -445,16 +445,17 @@ fn a_closed_window_waits_for_the_history_it_still_has_to_write() {
 #[test]
 fn a_history_that_stays_locked_costs_a_close_a_few_seconds_and_is_told() {
     let mut b = blocked(&["setting"]);
-    let started = Instant::now();
+    // From when the child wrote its file, so a parent that wakes late measures no less.
+    let quit_at = std::fs::metadata(b.dir.path().join("ready")).unwrap();
     let (status, out) = finish(&mut b.child, Duration::from_secs(20));
-    let took = started.elapsed();
+    let took = quit_at.modified().unwrap().elapsed().unwrap();
     assert_eq!(status.code(), Some(0), "{out}");
     assert!(
         out.contains("the last query history was not kept: an earlier write has not ended"),
         "{out}"
     );
-    // Half a second for a parent that saw the quit begin late, three for a busy machine.
-    assert!(took > CLOSED_WAIT - Duration::from_millis(500), "{took:?}");
+    // A tenth of a second for the file's clock, three for a busy machine.
+    assert!(took > CLOSED_WAIT - Duration::from_millis(100), "{took:?}");
     assert!(
         took < quit_save::CLOSED_LIMIT + Duration::from_secs(3),
         "{took:?}"
@@ -465,6 +466,8 @@ fn a_history_that_stays_locked_costs_a_close_a_few_seconds_and_is_told() {
     assert!(saved.contains("15"), "{saved}");
 }
 
+// A guard only: the background write can land by itself while the quit waits for the settings, so
+// this does not prove that the two are written side by side; the lane test does.
 #[test]
 fn settings_that_never_answer_cost_a_close_no_history() {
     let mut b = blocked(&["fifo"]);
