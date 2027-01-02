@@ -5188,6 +5188,10 @@ impl Shell {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
+        // The picker opens on the connection in use, and picking that one must ask nothing.
+        if tab.read(cx).model().read(cx).spec().connection == name {
+            return;
+        }
         if txn_open(tab, cx) {
             let (tab, name) = (tab.clone(), name.to_owned());
             return self.ask_txn(

@@ -66,7 +66,7 @@ pub(crate) fn tunnelled(f: &SshNet, name: &str, db_host: &str) -> String {
 pub(crate) struct Run {
     pub(crate) win: AnyWindowHandle,
     pub(crate) shell: Entity<dbento_app::shell::Shell>,
-    known_hosts: PathBuf,
+    pub(crate) known_hosts: PathBuf,
     _dir: tempfile::TempDir,
     _files: tempfile::TempDir,
 }

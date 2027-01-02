@@ -1,6 +1,6 @@
 use crate::{
     ActiveTheme, ElementExt, Placement,
-    dialog::{ANIMATION_DURATION, Dialog, DialogId, DialogMotion},
+    dialog::{ANIMATION_DURATION, DefaultButtonFocus, Dialog, DialogId, DialogMotion},
     input::AnyInputState,
     native_menu::FallbackMenuOverlay,
     notification::{Notification, NotificationList},
@@ -86,6 +86,10 @@ impl Render for WindowStateHost {
     }
 }
 
+/// Held by a tooltip trigger's element state. The entity is created on hover,
+/// and its release tells [`WindowState`] that the trigger is gone.
+pub(crate) type TooltipTriggerLifetime = std::cell::RefCell<Option<Entity<()>>>;
+
 /// Component-owned window state and presentation; Base owns the actual root.
 pub(crate) struct WindowState {
     pub(crate) active_sheet: Option<ActiveSheet>,
@@ -94,7 +98,11 @@ pub(crate) struct WindowState {
     pub notification: Entity<NotificationList>,
     pub(crate) tooltip_overlay: Entity<gpui_base::TooltipOverlay>,
     tooltip_hovered_trigger: Option<GlobalElementId>,
-    tooltip_trigger_lifetime: std::rc::Weak<()>,
+    /// Bounds of the hovered trigger, for Escape to keep its tooltip
+    /// dismissed as a press does.
+    tooltip_hovered_bounds: Option<Bounds<Pixels>>,
+    /// Hides the tooltip when the hovered trigger's element state is dropped.
+    tooltip_trigger_released: Option<Subscription>,
     /// Bounds of the tooltip trigger last pressed, whose tooltip stays
     /// dismissed until the pointer moves outside them.
     tooltip_pressed_trigger: Option<Bounds<Pixels>>,
@@ -105,6 +113,7 @@ pub(crate) struct WindowState {
     /// Source of stable dialog identities, including their rendered subtrees.
     next_dialog_id: usize,
     _focus_lost: Subscription,
+    _escape: Subscription,
 }
 
 #[derive(Clone)]
@@ -131,9 +140,11 @@ pub(crate) struct ActiveDialog {
     /// `DialogEntrance::None`, reduced motion, and a zero theme duration all
     /// close in a single frame.
     exit_enabled: Rc<Cell<bool>>,
-    /// Set until the first frame that shows the dialog has been drawn, when
-    /// focus moves from the dialog container to its first tab stop.
+    /// Set until the first frame that shows the dialog has been drawn and
+    /// focus has moved from the dialog container to its first tab stop. The
+    /// dialog cannot be confirmed before that.
     initial_focus_pending: Rc<Cell<bool>>,
+    default_button_focus: DefaultButtonFocus,
     /// Retained after closing until its exit transition finishes.
     pub(crate) closing: bool,
 }
@@ -151,6 +162,7 @@ impl ActiveDialog {
         focus_handle: FocusHandle,
         previous_focused_handle: Option<WeakFocusHandle>,
         selection_scope: TextSelectionScopeId,
+        default_button_focus: DefaultButtonFocus,
         builder: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
     ) -> Self {
         Self {
@@ -161,6 +173,7 @@ impl ActiveDialog {
             builder: Rc::new(builder),
             exit_enabled: Rc::new(Cell::new(false)),
             initial_focus_pending: Rc::new(Cell::new(true)),
+            default_button_focus,
             closing: false,
         }
     }
@@ -186,7 +199,8 @@ impl WindowState {
             tooltip_overlay: cx
                 .new(|_| gpui_base::TooltipOverlay::new().render_with(tooltip_renderer())),
             tooltip_hovered_trigger: None,
-            tooltip_trigger_lifetime: std::rc::Weak::new(),
+            tooltip_hovered_bounds: None,
+            tooltip_trigger_released: None,
             tooltip_pressed_trigger: None,
             native_menu_overlay: cx.new(|_| FallbackMenuOverlay::new()),
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
@@ -194,7 +208,30 @@ impl WindowState {
             pending_focus_restore: None,
             next_dialog_id: 0,
             _focus_lost: cx.on_focus_lost(window, Self::restore_modal_focus),
+            _escape: {
+                let handle = window.window_handle();
+                cx.observe_keystrokes(move |state, event, window, cx| {
+                    let keystroke = &event.keystroke;
+                    if window.window_handle() == handle
+                        && keystroke.key == "escape"
+                        && !keystroke.modifiers.modified()
+                    {
+                        state.dismiss_tooltip_from_keyboard(cx);
+                    }
+                })
+            },
         }
+    }
+
+    /// Escape dismisses the tooltip, as WCAG asks of content shown on hover,
+    /// and keeps the hovered trigger's tooltip away until the pointer leaves
+    /// it, as a press does. The key still goes on to whatever handles it.
+    fn dismiss_tooltip_from_keyboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(bounds) = self.tooltip_hovered_bounds {
+            self.tooltip_pressed_trigger = Some(bounds);
+        }
+        self.tooltip_overlay
+            .update(cx, |overlay, cx| overlay.hide(cx));
     }
 
     /// Keeps focus inside the topmost open dialog, or the open sheet when no
@@ -377,6 +414,7 @@ impl WindowState {
 
         for (index, active_dialog) in active_dialogs.iter().enumerate() {
             let mut dialog = Dialog::new(cx);
+            dialog.default_button_focus = Some(active_dialog.default_button_focus.clone());
 
             dialog = (active_dialog.builder)(dialog, window, cx);
 
@@ -385,6 +423,7 @@ impl WindowState {
             //
             // So we keep the focus handle in the `active_dialog`, this is owned by the `WindowState`.
             dialog.focus_handle = active_dialog.focus_handle.clone();
+            dialog.initial_focus_pending = active_dialog.initial_focus_pending.clone();
             dialog.selection_scope = active_dialog.selection_scope;
 
             dialog.layer_ix = index;
@@ -412,8 +451,14 @@ impl WindowState {
                 visibility: sample.progress,
                 closing: active_dialog.closing,
             });
-            if !active_dialog.closing && active_dialog.initial_focus_pending.replace(false) {
-                Self::schedule_initial_focus(active_dialog.focus_handle.clone(), window, cx);
+            if !active_dialog.closing && active_dialog.initial_focus_pending.get() {
+                Self::schedule_initial_focus(
+                    active_dialog.focus_handle.clone(),
+                    dialog.default_button_focus.clone(),
+                    active_dialog.initial_focus_pending.clone(),
+                    window,
+                    cx,
+                );
             }
 
             rendered.push((index, dialog));
@@ -493,8 +538,18 @@ impl WindowState {
     /// container still holds focus after that frame, focus moves to its first
     /// tab stop. A control the application focused itself, while opening or
     /// while building the dialog, keeps focus.
-    fn schedule_initial_focus(container: FocusHandle, window: &mut Window, cx: &mut App) {
+    ///
+    /// The default footer puts Cancel before OK. When OK is the default action
+    /// and Cancel is where focus lands, it moves on to OK, so Enter confirms.
+    fn schedule_initial_focus(
+        container: FocusHandle,
+        default_buttons: Option<DefaultButtonFocus>,
+        pending: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         window.defer(cx, move |window, cx| {
+            pending.set(false);
             if !container.is_focused(window) {
                 return;
             }
@@ -512,6 +567,11 @@ impl WindowState {
                 }
                 visited.push(focused);
                 window.focus_next(cx);
+            }
+            if let Some(buttons) = default_buttons
+                && buttons.cancel.is_focused(window)
+            {
+                buttons.ok.focus(window, cx);
             }
         });
     }
@@ -569,13 +629,14 @@ impl WindowState {
             focus_handle,
             previous_focused_handle,
             selection_scope,
+            DefaultButtonFocus::new(cx),
             build,
         ));
         // Opening a modal confines selection to it; drop any background
         // selection so it cannot linger (or be copied) under the modal.
         gpui_base::TextSelection::clear(window, cx);
         cx.notify();
-        DialogId(id)
+        DialogId(window.window_handle().window_id(), id)
     }
 
     /// Closes the newest dialog that is not already closing.
@@ -635,6 +696,12 @@ impl WindowState {
         cx.notify();
     }
 
+    /// The newest dialog that is not already closing. `window_id` is the window this state belongs to.
+    pub(crate) fn active_dialog(&self, window_id: gpui::WindowId) -> Option<DialogId> {
+        let dialog = self.active_dialogs.iter().rfind(|dialog| !dialog.closing)?;
+        Some(DialogId(window_id, dialog.id))
+    }
+
     /// Closes the dialog `id` returned by [`WindowState::open_dialog`]. Does nothing
     /// when that dialog is already closed or closing.
     ///
@@ -648,10 +715,14 @@ impl WindowState {
         window: &mut Window,
         cx: &mut Context<'_, WindowState>,
     ) {
+        let DialogId(window_id, index) = id;
+        if window_id != window.window_handle().window_id() {
+            return;
+        }
         let Some(ix) = self
             .active_dialogs
             .iter()
-            .position(|dialog| !dialog.closing && dialog.id == id.0)
+            .position(|dialog| !dialog.closing && dialog.id == index)
         else {
             return;
         };
@@ -855,18 +926,21 @@ impl WindowState {
     /// reverse paint order, so a new trigger can enter before the old one leaves.
     pub(crate) fn tooltip_overlay_for_trigger(
         trigger: &GlobalElementId,
-        lifetime: std::rc::Weak<()>,
+        bounds: Bounds<Pixels>,
+        lifetime: &std::rc::Weak<TooltipTriggerLifetime>,
         hovered: bool,
         window: &Window,
         cx: &mut App,
     ) -> Option<Entity<gpui_base::TooltipOverlay>> {
-        Self::entity(window, cx)?.update(cx, |state, _| {
+        Self::entity(window, cx)?.update(cx, |state, cx| {
             if hovered {
                 state.tooltip_hovered_trigger = Some(trigger.clone());
-                state.tooltip_trigger_lifetime = lifetime;
+                state.tooltip_hovered_bounds = Some(bounds);
+                state.tooltip_trigger_released = Some(Self::hide_tooltip_on_release(lifetime, cx));
             } else if state.tooltip_hovered_trigger.as_ref() == Some(trigger) {
                 state.tooltip_hovered_trigger = None;
-                state.tooltip_trigger_lifetime = std::rc::Weak::new();
+                state.tooltip_hovered_bounds = None;
+                state.tooltip_trigger_released = None;
             } else {
                 return None;
             }
@@ -876,35 +950,29 @@ impl WindowState {
 
     /// Hides the tooltip once its hovered trigger has left the tree.
     ///
-    /// Only reads the window state unless the tooltip has to be hidden:
-    /// this runs on every Root render while a trigger is hovered.
-    fn dismiss_removed_tooltip(state: &Entity<Self>, window: &mut Window, cx: &mut App) {
-        let Some(trigger) = state.read(cx).tooltip_hovered_trigger.clone() else {
-            return;
-        };
-        let state = state.downgrade();
-        // Defer until GPUI has retained this frame's element states and dropped
-        // absent ones. A reused cached subtree keeps its trigger alive.
-        window.defer(cx, move |_, cx| {
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            let removed = {
-                let state = state.read(cx);
-                state.tooltip_hovered_trigger.as_ref() == Some(&trigger)
-                    && state.tooltip_trigger_lifetime.upgrade().is_none()
-            };
-            if !removed {
-                return;
-            }
-            state.update(cx, |state, cx| {
-                state.tooltip_hovered_trigger = None;
-                state.tooltip_trigger_lifetime = std::rc::Weak::new();
-                state
-                    .tooltip_overlay
-                    .update(cx, |overlay, cx| overlay.hide(cx));
-            });
+    /// The trigger's element state owns the entity observed here, and GPUI
+    /// drops that state after the first frame without the trigger. A reused
+    /// cached subtree keeps it. This cannot be checked while Root renders:
+    /// GPUI Fast can draw a changed view without rendering Root around it.
+    fn hide_tooltip_on_release(
+        lifetime: &std::rc::Weak<TooltipTriggerLifetime>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let guard = cx.new(|_| ());
+        let released = cx.observe_release(&guard, |state, _, cx| {
+            state.tooltip_hovered_trigger = None;
+            state.tooltip_hovered_bounds = None;
+            state.tooltip_trigger_released = None;
+            state
+                .tooltip_overlay
+                .update(cx, |overlay, cx| overlay.hide(cx));
         });
+        // If the trigger is already gone, the guard drops here and the
+        // tooltip hides at the next flush.
+        if let Some(lifetime) = lifetime.upgrade() {
+            lifetime.replace(Some(guard));
+        }
+        released
     }
 
     /// Keeps the tooltip of the trigger at `bounds` dismissed until the
@@ -986,7 +1054,6 @@ impl WindowState {
 
 impl gpui_base::RootPlugin for WindowStateHost {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        WindowState::dismiss_removed_tooltip(&self.state, window, cx);
         window.set_rem_size(cx.theme().font_size);
         let scope = self.state.read(cx).active_text_selection_scope();
         TextSelection::activate_scope(scope, window, cx);
@@ -1263,6 +1330,86 @@ mod tests {
             self.0.set(Some(state.entity_id()));
             div()
         }
+    }
+
+    fn dialog_window(cx: &mut TestAppContext) -> &mut VisualTestContext {
+        cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| FocusHost {
+                base: cx.focus_handle(),
+            });
+            crate::Root::new(view, window, cx)
+        })
+        .1
+    }
+
+    #[gpui::test]
+    fn active_dialog_is_the_top_one_even_if_the_lower_one_has_focus(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let cx = dialog_window(cx);
+        cx.update(|window, cx| {
+            assert_eq!(window.active_dialog(cx), None);
+            let a = window.open_dialog(cx, |dialog, _, _| dialog);
+            let focus_a = window.focused(cx).unwrap();
+            assert_eq!(window.active_dialog(cx), Some(a));
+            let b = window.open_dialog(cx, |dialog, _, _| dialog);
+            assert_eq!(window.active_dialog(cx), Some(b));
+
+            focus_a.focus(window, cx);
+            assert_eq!(window.active_dialog(cx), Some(b));
+            assert!(focus_a.is_focused(window));
+
+            window.close_dialog(cx);
+            assert_eq!(window.active_dialog(cx), Some(a));
+            window.close_dialog(cx);
+            assert_eq!(window.active_dialog(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn dialog_ids_are_not_reused_or_shared_between_windows(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let foreign =
+            dialog_window(cx).update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog));
+        let cx = dialog_window(cx);
+        cx.update(|window, cx| {
+            let trigger = cx.focus_handle();
+            trigger.focus(window, cx);
+            let id = window.open_dialog(cx, |dialog, _, _| dialog);
+            assert_ne!(id, foreign);
+            window.close_dialog_by_id(foreign, cx);
+            assert_eq!(window.active_dialog(cx), Some(id));
+
+            window.blur(cx);
+            window.close_dialog(cx);
+            assert!(trigger.is_focused(window));
+
+            let next = window.open_dialog(cx, |dialog, _, _| dialog);
+            assert_ne!(next, id);
+            window.close_dialog_by_id(id, cx);
+            assert_eq!(window.active_dialog(cx), Some(next));
+        });
+    }
+
+    #[gpui::test]
+    fn active_dialog_skips_exiting_dialogs(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let cx = dialog_window(cx);
+        let (a, b) = cx.update(|window, cx| {
+            let a = window.open_dialog(cx, |dialog, _, _| dialog);
+            let b = window.open_dialog(cx, |dialog, _, _| dialog);
+            (a, b)
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            assert_eq!(window.active_dialog(cx), Some(b));
+            window.close_dialog(cx);
+            assert!(WindowState::read(window, cx).active_dialogs[1].closing);
+            assert_eq!(window.active_dialog(cx), Some(a));
+            window.close_dialog(cx);
+            assert_eq!(window.active_dialog(cx), None);
+            assert!(!window.has_active_dialog(cx));
+        });
     }
 
     /// Two dialogs over a base element. Closing the buried one keeps focus on the top

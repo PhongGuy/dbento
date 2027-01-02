@@ -614,9 +614,9 @@ impl NewIndexDialog {
                 .disabled(self.columns.is_none()),
         )
         .dropdown_menu(move |menu, window, _| {
-            // The kit never shortens a menu, so a wide table's scrolls within the window.
-            let fit = window.bounds().size.height - px(2. * 8.);
-            let menu = menu.max_h(fit).scrollable(true);
+            // The kit stops a menu of more than 20 rows at half the window; a wide table's may
+            // take all the height there is, and the kit keeps it inside the window.
+            let menu = menu.max_h(window.bounds().size.height);
             column_menu(menu, &picker, n, &columns, picked.as_deref())
         });
         let order = self.orders().then(|| {

@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{
     LONG, Opened, expanded_of, fixture, label_of, launched, opened, present, wait_real,
 };
+use crate::txn_prompts::open_txn;
 use dbento_app::query_tab::connection_chip_text;
 use dbento_app::tab_model::{SWITCH_WHILE_RUNNING, SwitchBlocked};
 use dbento_core::RelationKind;
@@ -337,4 +338,24 @@ fn the_chip_reports_its_menu_open_until_escape_or_a_pick(cx: &mut TestAppContext
     click(cx, &o, pick(1));
     assert!(!present(cx, o.win, pick(0)), "the pick closed it");
     assert_eq!(state(cx), Some(false), "closed after a pick");
+}
+
+#[gpui_kit::test]
+fn picking_the_connection_in_use_asks_nothing_about_its_transaction(cx: &mut TestAppContext) {
+    let o = open_txn(cx);
+    let m = o.model(cx);
+    // The menu opens on the connection in use, so either key picks that one again.
+    for key in ["enter", "space"] {
+        click(cx, &o, "query-connection");
+        cx.update_window(o.win, |_, w, cx| w.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !present(cx, o.win, ("query-connection-pick", 0usize)),
+            "{key} picks and closes the menu"
+        );
+        assert!(!present(cx, o.win, "txn-ask-cancel"), "{key} asks");
+        assert_eq!(connection(cx, &o), "lite");
+        assert!(m.read_with(cx, |m, _| m.txn().open()), "{key}");
+    }
 }

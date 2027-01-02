@@ -52,8 +52,8 @@ fn without_a_dialog_no_copy_sits_above_dialogs(cx: &mut TestAppContext) {
     assert!(!support::present(cx, win, "window-controls-over-dialogs"));
 }
 
-// The kit's own controls carry no role, so the copy over them is what assistive technology
-// and the pilot's session tree see, each a named button.
+// The kit's own controls carry no accessibility id, so the copy over them is what the pilot's
+// session tree finds, each a named button.
 fn assert_named_controls(cx: &mut TestAppContext, win: AnyWindowHandle) {
     for (id, name) in [
         ("window-minimize", "Minimize"),

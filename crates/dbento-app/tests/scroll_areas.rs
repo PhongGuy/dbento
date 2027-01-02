@@ -2,7 +2,9 @@
 //! an area that scrolls without the shared wrapper.
 
 use crate::scroll_layout::{bounds, click_at, wheel};
-use crate::support::{click_id, form, launched, opened};
+use crate::support::{click_id, form, launched, opened, present};
+use gpui_kit::component::Theme;
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Pixels, TestAppContext, px, size};
 
@@ -452,4 +454,48 @@ fn the_ai_page_scrolls_in_the_settings_body_of_a_small_window(cx: &mut TestAppCo
         last.top() >= body.top() && last.bottom() <= window_bottom(cx, win),
         "{last:?} in {body:?}"
     );
+}
+
+/// The bar hides until the user scrolls, whatever the desktop's own setting is.
+fn hide_bars_at_rest(cx: &mut TestAppContext) {
+    cx.update(|cx| Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_wheel_over_the_settings_body_shows_its_bar(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    hide_bars_at_rest(cx);
+    click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-keyboard");
+    let (wheeled, clicked) =
+        wheel_then_click_the_track(cx, o.win, "settings-body", "settings-page-keyboard");
+    assert_eq!(wheeled, px(-40.));
+    assert!(clicked < px(-100.), "the track took no click: {clicked:?}");
+}
+
+#[gpui_kit::test]
+fn a_wheel_over_the_palette_shows_its_bar(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    hide_bars_at_rest(cx);
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-shift-p", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let third = ("palette-row", 2usize);
+    let start = bounds(cx, o.win, third).top();
+    wheel(cx, o.win, third, 0., -20.);
+    assert_eq!(bounds(cx, o.win, third).top() - start, px(-20.));
+    let list = bounds(cx, o.win, "palette");
+    click_at(
+        cx,
+        o.win,
+        "palette",
+        list.size.width - px(6.),
+        list.size.height - px(12.),
+    );
+    assert!(
+        present(cx, o.win, "palette"),
+        "the click ran a row instead of reaching the track"
+    );
+    assert!(!present(cx, o.win, third), "the list did not move");
 }

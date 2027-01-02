@@ -12,13 +12,13 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
                  INSERT INTO t VALUES (1, 'b'), (2, 'a');";
 const T_SQL: &str = "SELECT *\nFROM main.t\nORDER BY id ASC";
 
-fn t(cx: &mut TestAppContext) -> Opened {
+pub(crate) fn t(cx: &mut TestAppContext) -> Opened {
     let o = launched(cx, T, "");
     o.open_relation(cx, "t", RelationKind::Table);
     o.wait_browse(cx, T_SQL);
     o
 }
-fn stage_z(cx: &mut TestAppContext, o: &Opened) {
+pub(crate) fn stage_z(cx: &mut TestAppContext, o: &Opened) {
     let m = o.model(cx);
     assert!(
         m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)),
