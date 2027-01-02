@@ -82,6 +82,7 @@ pub enum ColumnFill {
     /// The value of this SQL expression.
     Default(String),
     /// The next number of the column's own sequence, unless the row brings one.
+    /// Postgres makes such a column NOT NULL, whatever [`ColumnDraft::nullable`] says.
     Identity,
 }
 

@@ -99,6 +99,22 @@ fn every_problem_comes_back_in_form_order() {
 }
 
 #[test]
+fn one_column_reports_its_name_its_type_and_then_its_default() {
+    let mut d = table(vec![col("", "int;")]);
+    d.columns[0].fill = ColumnFill::Default("abc".into());
+    for engine in [Postgres, Sqlite] {
+        assert_eq!(
+            problems(engine, &d),
+            [
+                (F::ColumnName(0), K::NoColumnName),
+                (F::ColumnType(0), K::Semicolon),
+                (F::ColumnFill(0), K::BareWord),
+            ]
+        );
+    }
+}
+
+#[test]
 fn names_follow_the_engines_rules() {
     let long = "\u{e9}".repeat(32);
     let d = TableDraft::new("app", &long, vec![col(&long, "int"), col("a\0", "int")]);
@@ -201,7 +217,7 @@ fn full() -> TableDraft {
     ]);
     d.columns[0].nullable = false;
     d.primary_key = Some(KeyDraft::new(vec![0]));
-    let mut unique = KeyDraft::new(vec![1, 2]);
+    let mut unique = KeyDraft::new(vec![2, 1]);
     unique.name = Some("u q".into());
     d.uniques = vec![unique, KeyDraft::new(vec![2])];
     d.checks = vec![CheckDraft::new(" c > 0 ")];
@@ -221,7 +237,7 @@ fn constraints_follow_the_columns() {
     let want = |target: &str, own: &str| {
         format!(
             "CREATE TABLE app.t (\n    id INTEGER NOT NULL,\n    \"b b\" TEXT,\n    c INTEGER,\n    \
-             PRIMARY KEY (id),\n    CONSTRAINT \"u q\" UNIQUE (\"b b\", c),\n    UNIQUE (c),\n    \
+             PRIMARY KEY (id),\n    CONSTRAINT \"u q\" UNIQUE (c, \"b b\"),\n    UNIQUE (c),\n    \
              CHECK (c > 0),\n    FOREIGN KEY (c) REFERENCES {target} (x) ON DELETE CASCADE \
              ON UPDATE SET NULL,\n    FOREIGN KEY (id) REFERENCES {own}\n)"
         )
@@ -243,6 +259,27 @@ fn constraints_follow_the_columns() {
             "SET DEFAULT"
         ]
     );
+}
+
+#[test]
+fn named_keys_keep_their_order_and_pair_their_columns() {
+    let mut d = full();
+    let mut primary = KeyDraft::new(vec![2, 0]);
+    primary.name = Some("p k".into());
+    d.primary_key = Some(primary);
+    (d.uniques, d.checks) = (vec![], vec![]);
+    let mut key = ForeignKeyDraft::new(vec![2, 1], RelationRef::new("app", "p"));
+    key.name = Some("f k".into());
+    key.target_columns = vec!["y y".into(), "x".into()];
+    d.foreign_keys = vec![key];
+    for (engine, target) in [(Postgres, "app.p"), (Sqlite, "p")] {
+        let text = sql(engine, &d);
+        let constraints = format!(
+            ",\n    CONSTRAINT \"p k\" PRIMARY KEY (c, id),\n    \
+             CONSTRAINT \"f k\" FOREIGN KEY (c, \"b b\") REFERENCES {target} (\"y y\", x)\n)"
+        );
+        assert!(text.ends_with(&constraints), "{text}");
+    }
 }
 
 #[test]
@@ -571,4 +608,75 @@ async fn no_default_escapes_when_backslashes_do() {
         problems(Postgres, &d),
         [(F::ColumnFill(0), K::BackslashQuote)]
     );
+}
+
+#[test]
+fn every_problem_of_a_table_form_has_its_message() {
+    for (kind, message) in [
+        (K::Nul, "This cannot hold a NUL character"),
+        (
+            K::TooLong { bytes: 64 },
+            "This name is 64 bytes; Postgres cuts names after 63",
+        ),
+        (
+            K::Reserved,
+            "SQLite keeps names that start with sqlite_ for itself",
+        ),
+        (K::OuterSpace, "This name starts or ends with a space"),
+        (K::Unpicked, "Pick a column"),
+        (K::NotOffered, "This engine does not offer that"),
+        (
+            K::NotOneStatement,
+            "The names here do not make one statement",
+        ),
+        (K::Empty, "Fill this in"),
+        (K::TooLarge, "This is longer than 16 KiB"),
+        (
+            K::Unlexable,
+            "This leaves a quote or comment open, or holds a character SQL does not know",
+        ),
+        (K::Comment, "Leave comments out here"),
+        (K::Semicolon, "A semicolon would end the statement"),
+        (K::Brackets, "The brackets do not match"),
+        (K::Comma, "A comma outside brackets starts another item"),
+        (K::Parameter, "A parameter cannot be used here"),
+        (
+            K::BackslashQuote,
+            "Write this text as E'...' with each backslash doubled",
+        ),
+        (
+            K::NotAType,
+            "This is more than a type. Use the other fields, or add it in the tab",
+        ),
+        (K::DefaultNotNull, "Use the nullable box for NOT NULL"),
+        (K::BareWord, "Text needs single quotes: 'abc'"),
+        (K::NoTableName, "Give the table a name"),
+        (K::NoColumnName, "Give the column a name"),
+        (K::NoTableColumns, "Add at least one column"),
+        (K::SameColumnName, "Another column has this name"),
+        (K::RepeatedInKey, "This key already has that column"),
+        (K::NoTarget, "Pick the table this key points to"),
+        (
+            K::TargetCount,
+            "Pick as many target columns as columns, or none for its primary key",
+        ),
+        (
+            K::OtherSchema,
+            "SQLite cannot point to a table in another schema",
+        ),
+        (
+            K::NullableKey,
+            "SQLite lets this key column hold NULL. Clear Nullable to refuse it",
+        ),
+        (
+            K::UnknownQuoted,
+            "No column has the name in double quotes, so SQLite reads it as text",
+        ),
+        (
+            K::Unreadable,
+            "Dbento can't read this, so the server will decide",
+        ),
+    ] {
+        assert_eq!(kind.to_string(), message, "{kind:?}");
+    }
 }
