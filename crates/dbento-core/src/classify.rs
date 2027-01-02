@@ -30,12 +30,14 @@ pub(crate) mod merge;
 pub(crate) mod mssql;
 mod reach;
 mod settings;
+mod steady;
 mod temporary;
 mod unparsed;
 
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
 pub use settings::changes_session;
+pub(crate) use steady::mysql_steady;
 pub use temporary::makes_only_temporary;
 pub(crate) use unparsed::{
     MissingTarget, mysql_broke_before_the_tail, mysql_missing_target, mysql_refusal_ran_nothing,

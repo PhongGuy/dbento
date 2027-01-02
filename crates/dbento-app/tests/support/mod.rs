@@ -696,8 +696,29 @@ pub async fn slow_pg_spec(
 ) -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec, Relay) {
     let (db, dir, mut spec) = pg_spec("").await;
     let relay = Relay::slow(db.host().to_owned(), db.port(), delay).await;
-    let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
     let toml = db.connection_toml("pg", "");
+    spec.workspace = routed(&dir, &toml, (db.host(), db.port()), &relay);
+    (db, dir, spec, relay)
+}
+/// `my_spec` over such a link.
+pub async fn slow_my_spec(
+    db: &dbento_testkit::MyDb,
+    delay: std::time::Duration,
+) -> (tempfile::TempDir, RunnerSpec, Relay) {
+    let (dir, mut spec) = my_spec(db, "");
+    let relay = Relay::slow(db.host().to_owned(), db.port(), delay).await;
+    let toml = db.connection_toml("my", "");
+    spec.workspace = routed(&dir, &toml, (db.host(), db.port()), &relay);
+    (dir, spec, relay)
+}
+/// The workspace in `dir` with the connection `toml` sent through `relay` instead of `direct`.
+fn routed(
+    dir: &tempfile::TempDir,
+    toml: &str,
+    direct: (&str, u16),
+    relay: &Relay,
+) -> Arc<Workspace> {
+    let direct = format!("host = \"{}\"\nport = {}\n", direct.0, direct.1);
     assert!(toml.contains(&direct), "{toml}");
     let routed = format!("host = \"127.0.0.1\"\nport = {}\n", relay.port);
     std::fs::write(
@@ -705,8 +726,7 @@ pub async fn slow_pg_spec(
         format!("dbento = 1\n{}", toml.replace(&direct, &routed)),
     )
     .unwrap();
-    spec.workspace = Arc::new(Workspace::open(dir.path()).unwrap());
-    (db, dir, spec, relay)
+    Arc::new(Workspace::open(dir.path()).unwrap())
 }
 
 /// A runner spec on `db` as connection `my` with `extra` TOML lines; the env closure answers

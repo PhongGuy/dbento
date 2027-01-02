@@ -2256,13 +2256,29 @@ impl Session {
         self.engine().capabilities()
     }
 
-    /// Has the next script look whether its rows print under `like`, without a round trip of its
-    /// own. None on an engine without that look.
+    /// Has the next script look whether its rows print under `like`; only on MySQL may that cost a
+    /// round trip, and only when a setting may have moved. None on an engine without that look.
+    /// Ask only for a read of the table `like` was noted for: a view may hide a function.
     pub fn check_print(&mut self, like: PrintSettings) -> Option<PrintCheck> {
-        let SessionInner::Postgres(d) = &mut self.inner else {
+        let looks = if let SessionInner::Postgres(d) = &mut self.inner {
+            d.look_at_print()
+        } else if let SessionInner::Mysql(d) = &mut self.inner {
+            d.look_at_print()
+        } else {
             return None;
         };
-        Some(PrintCheck::new(like, d.look_at_print()))
+        Some(PrintCheck::new(like, looks))
+    }
+
+    /// Whether the script `check` belongs to printed its rows as expected; asked once its result
+    /// has settled. On MySQL this may ask the server, which cannot be asked while rows arrive.
+    pub async fn printed_alike(&mut self, check: PrintCheck) -> bool {
+        if let SessionInner::Mysql(d) = &mut self.inner
+            && check.wants_look()
+        {
+            return check.alike_as(d.look_behind().await.as_ref());
+        }
+        check.alike().await
     }
 
     /// Checks `values` with `check_params`, then starts the script with them; empty values is

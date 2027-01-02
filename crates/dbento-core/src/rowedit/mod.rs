@@ -15,8 +15,8 @@ pub use browse::{
     check_filter, key_filter, keyset_fits, keyset_refusal, referencing_filter,
 };
 pub(crate) use browse::{ResultRefusal, mysql_base, result_condition};
+pub(crate) use print::{ANSWER_WAIT, PrintLooks, lock as looks_of};
 pub use print::{PrintCheck, PrintSettings};
-pub(crate) use print::{PrintLooks, lock as looks_of};
 pub use reread::{RereadError, reread};
 use sql::Dialect;
 pub(crate) use sql::Param;

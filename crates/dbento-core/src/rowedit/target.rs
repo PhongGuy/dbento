@@ -2,6 +2,7 @@
 //! the columns that identify one row.
 
 use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, quote_ident};
+use crate::mysql::MY_PINNED;
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{self as my_catalog, rel_filter};
 use crate::postgres::{PgDriver, cell};
@@ -160,6 +161,8 @@ pub struct EditTarget {
     only: bool,
     returning: bool,
     pins: Vec<(String, String)>,
+    /// What else shapes printed text and is only compared, never taken on by an apply session.
+    unpinned: Vec<(String, String)>,
     pub(super) not_editable: Option<NotEditable>,
 }
 
@@ -181,6 +184,7 @@ impl EditTarget {
             only,
             returning: true,
             pins: Vec::new(),
+            unpinned: Vec::new(),
             not_editable: None,
         }
     }
@@ -206,12 +210,8 @@ impl EditTarget {
     /// The settings the session that described the target printed keys under, for
     /// `Session::check_print`; empty on an engine that has no such check.
     pub fn print_settings(&self) -> PrintSettings {
-        if self.engine == Engine::Postgres {
-            PrintSettings {
-                values: self.pins.clone(),
-            }
-        } else {
-            PrintSettings::default()
+        PrintSettings {
+            values: [self.pins.clone(), self.unpinned.clone()].concat(),
         }
     }
 
@@ -790,16 +790,8 @@ pub(crate) async fn mysql_edit_target(
     }
     let locators = identity.iter().filter(|n| invisible(n)).cloned().collect();
 
-    let settings = d
-        .catalog("SELECT @@SESSION.time_zone, @@SESSION.sql_mode")
-        .await?;
-    let pins = match settings.first() {
-        Some(row) => vec![
-            ("time_zone".to_owned(), my_catalog::text(row, 0)?),
-            ("sql_mode".to_owned(), my_catalog::text(row, 1)?),
-        ],
-        None => Vec::new(),
-    };
+    let mut pins = d.print_settings().await?.values;
+    let unpinned = pins.split_off(MY_PINNED);
     let mut target = EditTarget::new(
         rel.clone(),
         Engine::Mysql,
@@ -809,6 +801,7 @@ pub(crate) async fn mysql_edit_target(
         false,
     );
     target.returning = false;
+    target.unpinned = unpinned;
     target.pins = pins;
     target.not_editable = reason;
     Ok(target)

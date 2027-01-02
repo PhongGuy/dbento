@@ -1164,10 +1164,14 @@ async fn run(
         // A run that executed nothing printed nothing, and one that a Close ends has no listener.
         let asks = cx.executed.load(Ordering::Relaxed) > 0 && keeps_session(&after);
         let printing = lock(&cx.printing).take();
-        if let Some(check) = printing.filter(|_| asks)
-            && !check.alike().await
-        {
-            let _ = events.send(Event::PrintedOtherwise { run_id }).await;
+        if let Some(check) = printing.filter(|_| asks) {
+            let alike = match session.as_mut() {
+                Some(s) => s.printed_alike(check).await,
+                None => check.alike().await,
+            };
+            if !alike {
+                let _ = events.send(Event::PrintedOtherwise { run_id }).await;
+            }
         }
         if settings_changed {
             // Only a session that switched pays for asking where it now is, once it settled.

@@ -2,7 +2,7 @@
 //! the setting changed: in a function, as the database's default, or while the rows were read.
 use super::*;
 
-const WHY: &str = "These rows may have been read under other session settings than the table was described \
+pub(super) const WHY: &str = "These rows may have been read under other session settings than the table was described \
     under. Saving is off so no edit lands in the wrong row; copy what you typed, then run the \
     table again.";
 
@@ -47,11 +47,11 @@ fn parked(
     (db, dir, m)
 }
 /// Whether the run is over, and not only paused or parked.
-fn ended(m: &TabModel) -> bool {
+pub(super) fn ended(m: &TabModel) -> bool {
     !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
 }
 /// Saves, and commits if it comes to that.
-fn save_settles(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+pub(super) fn save_settles(cx: &mut TestAppContext, m: &Entity<TabModel>) {
     m.update(cx, |m, cx| m.save(cx));
     settles(cx, m);
 }
@@ -65,7 +65,7 @@ fn settles(cx: &mut TestAppContext, m: &Entity<TabModel>) {
         })
     });
 }
-fn parks(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+pub(super) fn parks(cx: &mut TestAppContext, m: &Entity<TabModel>) {
     wait_real(cx, "the cap", |cx| {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
