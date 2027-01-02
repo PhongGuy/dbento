@@ -140,9 +140,10 @@ pub fn frame(dialog: Dialog, width: Pixels, edge: Option<Hsla>, cx: &App) -> Dia
 }
 
 /// Lets Enter close `dialog` where no control takes it: only for a dialog that holds no typed
-/// text, no running work and no answer that would be unsafe to skip.
+/// text, no running work and no answer that would be unsafe to skip. The dialog's `on_close` is
+/// not called, so one that has any does the same work in an `on_ok` of its own.
 pub fn enter_closes(dialog: Dialog) -> Dialog {
-    dialog.on_ok(|_, _, _| true)
+    dialog.on_ok(answers(|_, _| true))
 }
 
 /// The `on_ok` of a dialog that Enter answers: `accept` sends the answer and says whether it was

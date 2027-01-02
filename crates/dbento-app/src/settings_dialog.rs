@@ -1501,11 +1501,7 @@ impl Render for SettingsView {
                     .h(px(32.))
                     .primary()
                     .label("Close")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.cancel_recording(cx);
-                        this.ai_commit_typed(window, cx);
-                        cx.emit(SettingsViewEvent::Close);
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsViewEvent::Close))),
             );
         v_flex()
             .id("settings-dialog")

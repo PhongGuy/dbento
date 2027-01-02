@@ -19,7 +19,9 @@ use gpui_kit::{
 };
 use tokio::sync::oneshot;
 
-use crate::confirm::{ChoiceStyle, answers, dialog_top, footer, text_frame, title_row, with_keys};
+use crate::confirm::{
+    ChoiceStyle, answers, dialog_top, enter_closes, footer, text_frame, title_row, with_keys,
+};
 use crate::{theme, ui};
 
 /// One question for the person; dropping `answer` cancels it, and its closing means the asker left.
@@ -355,10 +357,9 @@ fn withdrawn_frame(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog 
         .label("Close")
         .h(px(32.))
         .on_click(|_, window, cx| window.close_dialog(cx));
-    text_frame(dialog, cx)
+    enter_closes(text_frame(dialog, cx))
         .margin_top(dialog_top(window))
         .overlay_closable(false)
-        .on_ok(|_, _, _| true)
         .child(
             v_flex()
                 .child(title_row(None, TITLE, cx))

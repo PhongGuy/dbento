@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// What the platform says of a repeat: X11 reports it as one more fresh press.
-const REPORTED: [bool; 2] = [true, false];
+pub(crate) const REPORTED: [bool; 2] = [true, false];
 /// Past the kit's wait before a closed dialog hands the focus back.
 const FOCUS_BACK: Duration = Duration::from_millis(300);
 
@@ -33,7 +33,7 @@ fn stroke(cx: &TestAppContext, key: &str) -> Keystroke {
     let os = cx.read(|cx| cx.platform_info().os);
     Keystroke::parse_with_os(key, os).unwrap()
 }
-fn down(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str, is_held: bool) {
+pub(crate) fn down(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str, is_held: bool) {
     let event = KeyDownEvent {
         keystroke: stroke(cx, key),
         is_held,
@@ -46,7 +46,7 @@ fn down(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str, is_held: bool)
     .unwrap();
     cx.run_until_parked();
 }
-fn up(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
+pub(crate) fn up(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
     let event = KeyUpEvent {
         keystroke: stroke(cx, key),
     };
@@ -57,12 +57,12 @@ fn up(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
     .unwrap();
     cx.run_until_parked();
 }
-fn tap(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
+pub(crate) fn tap(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
     down(cx, win, key, false);
     up(cx, win, key);
 }
 /// Three repeats, each with a frame of its own.
-fn repeats(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str, reported: bool) {
+pub(crate) fn repeats(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str, reported: bool) {
     for _ in 0..3 {
         down(cx, win, key, reported);
     }
@@ -71,14 +71,14 @@ fn modifiers(cx: &mut TestAppContext, win: AnyWindowHandle, held: Modifiers) {
     VisualTestContext::from_window(win, cx).simulate_modifiers_change(held);
 }
 /// Draws the frames a dialog's first focus takes to settle.
-fn settle(cx: &mut TestAppContext, win: AnyWindowHandle) {
+pub(crate) fn settle(cx: &mut TestAppContext, win: AnyWindowHandle) {
     for _ in 0..3 {
         cx.update_window(win, |_, w, cx| w.render_frame(cx))
             .unwrap();
         cx.run_until_parked();
     }
 }
-fn wait(cx: &mut TestAppContext, win: AnyWindowHandle, time: Duration) {
+pub(crate) fn wait(cx: &mut TestAppContext, win: AnyWindowHandle, time: Duration) {
     cx.executor().advance_clock(time);
     settle(cx, win);
 }
@@ -88,7 +88,7 @@ fn editor(cx: &mut TestAppContext, o: &Opened) -> Entity<EditorState> {
         .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone())
 }
 /// Puts `sql` in the editor, the caret at its start and the focus in it.
-fn write(cx: &mut TestAppContext, o: &Opened, sql: &str) -> Entity<EditorState> {
+pub(crate) fn write(cx: &mut TestAppContext, o: &Opened, sql: &str) -> Entity<EditorState> {
     let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
     let e = editor(cx, o);
     cx.update_window(o.win, |_, w, cx| {
@@ -102,7 +102,7 @@ fn write(cx: &mut TestAppContext, o: &Opened, sql: &str) -> Entity<EditorState> 
     settle(cx, o.win);
     e
 }
-fn lines(cx: &mut TestAppContext, e: &Entity<EditorState>) -> usize {
+pub(crate) fn lines(cx: &mut TestAppContext, e: &Entity<EditorState>) -> usize {
     e.read_with(cx, |e, _| e.value().matches('\n').count())
 }
 fn run_id(cx: &mut TestAppContext, o: &Opened) -> u64 {
@@ -110,7 +110,11 @@ fn run_id(cx: &mut TestAppContext, o: &Opened) -> u64 {
 }
 
 /// Opens the name dialog holding `text`; its Enter sends that.
-fn name_dialog(cx: &mut TestAppContext, win: AnyWindowHandle, text: &str) -> Receiver<String> {
+pub(crate) fn name_dialog(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    text: &str,
+) -> Receiver<String> {
     let reply = cx
         .update_window(win, |_, w, cx| ask_name(text, w, cx))
         .unwrap();
@@ -144,7 +148,7 @@ fn question() -> Ask {
         cancel: 0,
     }
 }
-const WAITS: Result<String, TryRecvError> = Err(TryRecvError::Empty);
+pub(crate) const WAITS: Result<String, TryRecvError> = Err(TryRecvError::Empty);
 
 /// The prompt a held key opened stays and runs nothing; a fresh Enter then runs it once.
 fn prompt_waits(cx: &mut TestAppContext, o: &Opened, was: u64, what: &str) {
@@ -219,9 +223,9 @@ fn a_run_key_whose_release_is_never_told_leaves_enter_alive(cx: &mut TestAppCont
 }
 
 /// The answers a dialog has sent, counted without taking them.
-type Sent = Box<dyn Fn() -> usize>;
+pub(crate) type Sent = Box<dyn Fn() -> usize>;
 /// A dialog some work opens late: the element that shows it is open, and how to open it.
-type Opener = (&'static str, fn(&mut Window, &mut App) -> Sent);
+pub(crate) type Opener = (&'static str, fn(&mut Window, &mut App) -> Sent);
 /// Every dialog whose Enter sends an answer.
 const ANSWERED: [Opener; 6] = [
     ("ssh-prompt-field-0", |w, cx| {
@@ -253,8 +257,8 @@ const ANSWERED: [Opener; 6] = [
         sent(confirm::ask(question(), w, cx))
     }),
 ];
-/// A dialog that Enter closes with nothing picked, by the kit's own close.
-const CLOSED: Opener = ("target-dialog", |w, cx| {
+/// A dialog that Enter closes with nothing picked.
+pub(crate) const CLOSED: Opener = ("target-dialog", |w, cx| {
     let ask = TargetAsk {
         title: "Open".into(),
         preview: None,
@@ -267,7 +271,7 @@ fn sent<T: 'static>(reply: Receiver<T>) -> Sent {
     Box::new(move || reply.len())
 }
 /// Opens `dialog` on top and lets its first focus settle.
-fn show(cx: &mut TestAppContext, win: AnyWindowHandle, (id, open): Opener) -> Sent {
+pub(crate) fn show(cx: &mut TestAppContext, win: AnyWindowHandle, (id, open): Opener) -> Sent {
     let top = |cx: &mut TestAppContext| {
         cx.update_window(win, |_, w, cx| w.active_dialog(cx))
             .unwrap()
@@ -280,12 +284,12 @@ fn show(cx: &mut TestAppContext, win: AnyWindowHandle, (id, open): Opener) -> Se
 }
 /// Clicks the title bar, which takes the focus off a dialog's buttons, so the dialog itself gets
 /// Enter.
-fn off_the_buttons(cx: &mut TestAppContext, win: AnyWindowHandle) {
+pub(crate) fn off_the_buttons(cx: &mut TestAppContext, win: AnyWindowHandle) {
     let bar = gpui_kit::point(px(300.), px(10.));
     VisualTestContext::from_window(win, cx).simulate_click(bar, Modifiers::default());
     settle(cx, win);
 }
-fn focus(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<FocusHandle> {
+pub(crate) fn focus(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<FocusHandle> {
     cx.update_window(win, |_, w, cx| w.focused(cx)).unwrap()
 }
 
@@ -460,24 +464,34 @@ fn another_keys_release_leaves_the_hold(cx: &mut TestAppContext) {
     assert_eq!(reply.try_recv(), WAITS);
 }
 
-// The kit's own close gives the focus back late, so the release of the press that closed the
-// dialog reaches nothing, with motion or without.
+// What had the focus before the dialog is gone, so nothing takes it as the dialog leaves, and the
+// release of the press that closed the dialog reaches nobody. Without motion the dialog's own
+// focus lasts until the next frame, so there it is dropped by hand.
 #[gpui_kit::test]
 fn a_release_nothing_saw_is_taken_for_granted_after_two_seconds(cx: &mut TestAppContext) {
     for motion in [false, true] {
         for reported in REPORTED {
-            for (gap, answer) in [(1999, WAITS), (2000, Ok("under".into()))] {
+            for (gap, typed) in [(1999, 0), (2000, 1)] {
                 let what = format!("{gap} ms, motion: {motion}, reported as held: {reported}");
-                let o = launched(cx, "", "");
+                let o = opened(cx, "", "", 0);
                 cx.update(|cx| cx.set_reduce_motion(!motion));
-                let under = name_dialog(cx, o.win, "under");
+                let e = write(cx, &o, "");
+                cx.update_window(o.win, |_, w, cx| cx.focus_handle().focus(w, cx))
+                    .unwrap();
                 drop(show(cx, o.win, CLOSED));
                 off_the_buttons(cx, o.win);
-                tap(cx, o.win, "enter");
+                down(cx, o.win, "enter", false);
+                if !motion {
+                    cx.update_window(o.win, |_, w, cx| w.blur(cx)).unwrap();
+                }
+                assert_eq!(focus(cx, o.win), None, "{what}");
+                up(cx, o.win, "enter");
                 wait(cx, o.win, Duration::from_millis(gap));
                 assert!(!present(cx, o.win, CLOSED.0), "{what}");
+                cx.update_window(o.win, |_, w, cx| e.update(cx, |e, cx| e.focus(w, cx)))
+                    .unwrap();
                 down(cx, o.win, "enter", reported);
-                assert_eq!(under.try_recv(), answer, "{what}");
+                assert_eq!(lines(cx, &e), typed, "{what}");
             }
         }
     }
