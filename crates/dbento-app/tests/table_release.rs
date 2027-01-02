@@ -1,6 +1,7 @@
 //! A kit table that has been drawn is freed once its last handle goes, and the vendored kit
 //! crates are the ones resolved: gpui-component, whose row-menu builder holds the table weakly,
-//! and gpui-base, whose scrollbar shows for every scroll.
+//! gpui-base, whose scrollbar shows for every scroll, and gpui_platform_linux, which passes on
+//! every key release on X11.
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -131,5 +132,50 @@ fn the_vendored_gpui_base_is_still_the_one_resolved() {
     assert!(
         !registry,
         "vendor patch not applied: gpui-base resolves from the registry"
+    );
+}
+
+// The registry's 0.3.0 loses key releases on X11; the vendored copy does not.
+#[test]
+fn the_vendored_gpui_platform_linux_is_still_the_one_resolved() {
+    let (version, registry) = locked("gpui_platform_linux");
+    assert_eq!(
+        version, "0.3.0",
+        "do the hand check in its DBENTO-PATCHES without the patches, then drop or re-vendor vendor/gpui_platform_linux"
+    );
+    assert!(
+        !registry,
+        "vendor patch not applied: gpui_platform_linux resolves from the registry"
+    );
+}
+
+// Only a real X server sends these events, so both patches are read in the source.
+#[test]
+fn the_vendored_x11_client_keeps_every_key_release() {
+    let client = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/gpui_platform_linux/src/linux/x11/client.rs"
+    ))
+    .expect("the vendored X11 client");
+    for (patch, line) in [
+        (
+            "P1, held keys repeat without releases",
+            "let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;",
+        ),
+        (
+            "P1, the server is asked for it",
+            "xcb_connection.xkb_per_client_flags(",
+        ),
+        (
+            "P2, a second release keeps the first",
+            "events.extend(last_key_release.replace(event));",
+        ),
+    ] {
+        let found = client.lines().filter(|l| l.trim() == line).count();
+        assert_eq!(found, 1, "{patch}: see DBENTO-PATCHES beside it");
+    }
+    assert!(
+        !client.contains("last_key_release = Some(event);"),
+        "P2: a second release overwrites the first"
     );
 }
