@@ -353,6 +353,25 @@ fn a_hostile_constraint_name_stays_a_name() {
 }
 
 #[test]
+fn a_hostile_target_stays_a_name() {
+    let evil = "p\" (x));\nDROP TABLE x; --";
+    let quoted = "\"p\"\" (x));\nDROP TABLE x; --\"";
+    let mut d = table(vec![col("a", "int")]);
+    let mut key = ForeignKeyDraft::new(vec![0], RelationRef::new("app", evil));
+    key.target_columns = vec![evil.into()];
+    d.foreign_keys = vec![key];
+    for (engine, schema) in [(Postgres, "app."), (Sqlite, "")] {
+        assert_eq!(
+            sql(engine, &d),
+            format!(
+                "CREATE TABLE app.t (\n    a int,\n    \
+                 FOREIGN KEY (a) REFERENCES {schema}{quoted} ({quoted})\n)"
+            )
+        );
+    }
+}
+
+#[test]
 fn a_sqlite_key_that_may_hold_null_warns() {
     let key = |types: &[&str], nullable: bool| {
         let mut d = table(
@@ -625,10 +644,7 @@ fn every_problem_of_a_table_form_has_its_message() {
         (K::OuterSpace, "This name starts or ends with a space"),
         (K::Unpicked, "Pick a column"),
         (K::NotOffered, "This engine does not offer that"),
-        (
-            K::NotOneStatement,
-            "The names here do not make one statement",
-        ),
+        (K::NotOneStatement, "The names here do not make one statement"),
         (K::Empty, "Fill this in"),
         (K::TooLarge, "This is longer than 16 KiB"),
         (
