@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use crate::confirm::{
-    Ask, Choice, ChoiceStyle, dialog_top, footer, text_frame, title_row, with_keys,
+    Ask, Choice, ChoiceStyle, answers, dialog_top, footer, text_frame, title_row, with_keys,
 };
 use crate::host_keys::{Gated, with_trust};
 use crate::link::ConnectFailure;
@@ -335,7 +335,7 @@ pub fn ask_ai_password(
             text_frame(dialog, cx)
                 .margin_top(dialog_top(window))
                 .overlay_closable(false)
-                .on_ok(move |_, window, cx| answer(window, cx))
+                .on_ok(answers(answer))
                 .on_cancel(move |_, window, cx| refuse(window, cx))
                 .child(
                     v_flex()

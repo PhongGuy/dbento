@@ -111,7 +111,7 @@ impl Global for RegistryWatched {}
 pub fn init_kit(cx: &mut App) {
     gpui_kit::base::LayoutDirection::Ltr.set_global(cx);
     gpui_kit::init(cx);
-    // After the kit's own plugins, since it asks them which dialog is on top.
+    // After the kit's init, which sets up the dialogs it asks each window about.
     crate::key_hold::install(cx);
 }
 

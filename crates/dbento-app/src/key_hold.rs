@@ -14,9 +14,9 @@ use gpui_kit::{
     Stateful, Subscription, Window,
 };
 
-// Where a release may have reached no one, a key silent this long counts as let go. One second
-// clears the longest usual delay before a held key repeats, about 0.6 s.
-const SILENCE: Duration = Duration::from_secs(1);
+// Where a release may have reached no one, a key silent this long counts as let go. Meant to
+// outlast the delay before a held key first repeats, which each system lets the user set.
+const SILENCE: Duration = Duration::from_secs(2);
 
 /// Guards every window opened after this. Runs once, after the kit's own init.
 pub fn install(cx: &mut App) {
@@ -66,8 +66,8 @@ impl KeyHold {
                 }),
                 // A key let go in another window is never reported here.
                 cx.observe_window_activation(window, |hold, _, _| *hold.held.borrow_mut() = None),
-                // Told after each frame that leaves no drawn element focused, whether nothing
-                // has the focus or a closed dialog still does.
+                // Told when a frame takes the focus from a drawn element to none. A press that
+                // starts with none is judged as it comes.
                 cx.on_focus_lost(window, |hold, _, _| {
                     if let Some(held) = hold.held.borrow_mut().as_mut() {
                         held.unseen = true;
@@ -120,6 +120,14 @@ fn spent(slot: &Slot, press: &Keystroke, window: &mut Window, cx: &mut App) -> b
 }
 
 impl RootPlugin for KeyHold {
+    // Seen on each frame as well as each press, so a dialog that comes and goes between two
+    // repeats ends the press too.
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(held) = self.held.borrow_mut().as_mut() {
+            held.spent |= held.dialog != window.active_dialog(cx);
+        }
+    }
+
     // It draws nothing, so the inspector never picks it.
     fn has_open_layers(&self, _: &App) -> bool {
         false

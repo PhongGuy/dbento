@@ -1,11 +1,15 @@
 //! Enter, Space or Escape held down while a dialog opens or closes does nothing more until it is
-//! let go, and a fresh press always counts.
+//! let go. A fresh press counts at once, unless the release before it may have gone unheard.
 use crate::query_params::first;
-use crate::support::{Opened, click_id, label_of, launched, opened, present, wait_real};
+use crate::support::{
+    Opened, click_id, label_of, launched, opened, palette_rows, present, wait_real,
+};
 use async_channel::{Receiver, TryRecvError};
 use dbento_app::ai_check::ask_ai_password;
 use dbento_app::confirm::{self, Ask, Choice, TextAsk, ask_text, frame};
 use dbento_app::export_dialog::{ExportAsk, ask_export};
+use dbento_app::palette::Mode;
+use dbento_app::params_dialog::{ParamRow, ask_params};
 use dbento_app::ssh_prompt::ask_ssh_prompt;
 use dbento_app::target_pick::{TargetAsk, pick_target};
 use dbento_core::SshPromptRequest;
@@ -13,9 +17,9 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{EditorState, Textarea, TextareaState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, InputEvent as _, InteractiveElement as _,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement as _, TestAppContext,
-    TestSupportExt as _, VisualTestContext, Window, div, px,
+    AnyWindowHandle, App, AppContext as _, Entity, FocusHandle, InputEvent as _,
+    InteractiveElement as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement as _,
+    TestAppContext, TestSupportExt as _, VisualTestContext, Window, div, px,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -112,7 +116,7 @@ fn name_dialog(cx: &mut TestAppContext, win: AnyWindowHandle, text: &str) -> Rec
         .unwrap();
     settle(cx, win);
     let open = cx.update_window(win, |_, w, cx| w.has_active_dialog(cx));
-    assert!(open.unwrap());
+    assert!(open.unwrap(), "the name dialog opened");
     reply
 }
 fn ask_name(text: &str, w: &mut Window, cx: &mut App) -> Receiver<String> {
@@ -201,10 +205,10 @@ fn a_held_run_key_never_answers_the_parameters(cx: &mut TestAppContext) {
     }
 }
 
-// macOS reports no release of a key pressed with Cmd, so only the second without a press tells.
+// macOS reports no release of a key pressed with Cmd, so only two seconds without a press tell.
 #[gpui_kit::test]
 fn a_run_key_whose_release_is_never_told_leaves_enter_alive(cx: &mut TestAppContext) {
-    for (gap, left) in [(999, 0), (1000, 1)] {
+    for (gap, left) in [(1999, 0), (2000, 1)] {
         let o = opened(cx, "", "", 0);
         down(cx, o.win, "super-enter", false);
         let reply = name_dialog(cx, o.win, "one");
@@ -214,15 +218,18 @@ fn a_run_key_whose_release_is_never_told_leaves_enter_alive(cx: &mut TestAppCont
     }
 }
 
-/// A dialog some work opens late, by the element that shows it is open.
-type Opener = (&'static str, fn(&mut Window, &mut App));
-const DIALOGS: [Opener; 5] = [
+/// The answers a dialog has sent, counted without taking them.
+type Sent = Box<dyn Fn() -> usize>;
+/// A dialog some work opens late: the element that shows it is open, and how to open it.
+type Opener = (&'static str, fn(&mut Window, &mut App) -> Sent);
+/// Every dialog whose Enter sends an answer.
+const ANSWERED: [Opener; 6] = [
     ("ssh-prompt-field-0", |w, cx| {
         let asked = SshPromptRequest::new("tun", "a@h:22", None, "", "", &[("Code: ", true)]);
-        keep(ask_ssh_prompt(&asked.unwrap(), w, cx), cx);
+        sent(ask_ssh_prompt(&asked.unwrap(), w, cx))
     }),
     ("ai-password-field", |w, cx| {
-        keep(ask_ai_password("pg", "reader", w, cx), cx)
+        sent(ask_ai_password("pg", "reader", w, cx))
     }),
     ("export-dialog", |w, cx| {
         let ask = ExportAsk {
@@ -232,31 +239,59 @@ const DIALOGS: [Opener; 5] = [
             filtered: false,
             whole: None,
         };
-        keep(ask_export(ask, w, cx), cx)
+        sent(ask_export(ask, w, cx))
     }),
-    ("save-name", |w, cx| keep(ask_name("one", w, cx), cx)),
-    // Enter closes this one with nothing picked.
-    ("target-dialog", |w, cx| {
-        let ask = TargetAsk {
-            title: "Open".into(),
-            preview: None,
-            groups: Vec::new(),
-            choose: "Choose".into(),
+    ("save-name", |w, cx| sent(ask_name("one", w, cx))),
+    ("params-dialog", |w, cx| {
+        let row = ParamRow {
+            label: ":n".into(),
+            prefill: None,
         };
-        keep(pick_target(ask, w, cx), cx)
+        sent(ask_params(vec![row], w, cx).0)
+    }),
+    ("confirm-dialog", |w, cx| {
+        sent(confirm::ask(question(), w, cx))
     }),
 ];
-// Waits for the answer as the app does: a dialog whose asker left may close by itself.
-fn keep<T: 'static>(reply: Receiver<T>, cx: &mut App) {
-    cx.spawn(async move |_| {
-        let _ = reply.recv().await;
-    })
-    .detach();
+/// A dialog that Enter closes with nothing picked, by the kit's own close.
+const CLOSED: Opener = ("target-dialog", |w, cx| {
+    let ask = TargetAsk {
+        title: "Open".into(),
+        preview: None,
+        groups: Vec::new(),
+        choose: "Choose".into(),
+    };
+    sent(pick_target(ask, w, cx))
+});
+fn sent<T: 'static>(reply: Receiver<T>) -> Sent {
+    Box::new(move || reply.len())
+}
+/// Opens `dialog` on top and lets its first focus settle.
+fn show(cx: &mut TestAppContext, win: AnyWindowHandle, (id, open): Opener) -> Sent {
+    let top = |cx: &mut TestAppContext| {
+        cx.update_window(win, |_, w, cx| w.active_dialog(cx))
+            .unwrap()
+    };
+    let under = top(cx);
+    let sent = cx.update_window(win, |_, w, cx| open(w, cx)).unwrap();
+    settle(cx, win);
+    assert_ne!(top(cx), under, "{id} opened");
+    sent
+}
+/// Clicks the title bar, which takes the focus off a dialog's buttons, so the dialog itself gets
+/// Enter.
+fn off_the_buttons(cx: &mut TestAppContext, win: AnyWindowHandle) {
+    let bar = gpui_kit::point(px(300.), px(10.));
+    VisualTestContext::from_window(win, cx).simulate_click(bar, Modifiers::default());
+    settle(cx, win);
+}
+fn focus(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<FocusHandle> {
+    cx.update_window(win, |_, w, cx| w.focused(cx)).unwrap()
 }
 
 #[gpui_kit::test]
 fn a_dialog_that_opens_under_a_held_enter_waits_for_a_fresh_one(cx: &mut TestAppContext) {
-    for (id, open) in DIALOGS {
+    for (id, open) in ANSWERED.into_iter().chain([CLOSED]) {
         for reported in REPORTED {
             let what = format!("{id}, reported as held: {reported}");
             let o = opened(cx, "", "", 0);
@@ -264,12 +299,11 @@ fn a_dialog_that_opens_under_a_held_enter_waits_for_a_fresh_one(cx: &mut TestApp
             down(cx, o.win, "enter", false);
             repeats(cx, o.win, "enter", reported);
             assert_eq!(lines(cx, &e), 4, "{what}: typed into the editor");
-            cx.update_window(o.win, |_, w, cx| open(w, cx)).unwrap();
-            settle(cx, o.win);
-            assert!(present(cx, o.win, id), "{what}");
+            let sent = show(cx, o.win, (id, open));
             repeats(cx, o.win, "enter", reported);
             up(cx, o.win, "enter");
             assert!(present(cx, o.win, id), "{what}: it stays open");
+            assert_eq!(sent(), 0, "{what}");
             tap(cx, o.win, "enter");
             assert!(!present(cx, o.win, id), "{what}: a fresh Enter answers");
             assert_eq!(lines(cx, &e), 4, "{what}");
@@ -426,25 +460,128 @@ fn another_keys_release_leaves_the_hold(cx: &mut TestAppContext) {
     assert_eq!(reply.try_recv(), WAITS);
 }
 
-// The release of the press that closed a dialog reaches nothing: with motion the window has no
-// focus by then, without it the focus is still on the dialog that is gone.
+// The kit's own close gives the focus back late, so the release of the press that closed the
+// dialog reaches nothing, with motion or without.
 #[gpui_kit::test]
-fn a_release_nothing_saw_is_taken_for_granted_after_a_second(cx: &mut TestAppContext) {
+fn a_release_nothing_saw_is_taken_for_granted_after_two_seconds(cx: &mut TestAppContext) {
     for motion in [false, true] {
         for reported in REPORTED {
-            for (gap, answer) in [(999, WAITS), (1000, Ok("under".into()))] {
+            for (gap, answer) in [(1999, WAITS), (2000, Ok("under".into()))] {
                 let what = format!("{gap} ms, motion: {motion}, reported as held: {reported}");
                 let o = launched(cx, "", "");
                 cx.update(|cx| cx.set_reduce_motion(!motion));
                 let under = name_dialog(cx, o.win, "under");
-                let over = name_dialog(cx, o.win, "over");
+                show(cx, o.win, CLOSED);
+                off_the_buttons(cx, o.win);
                 tap(cx, o.win, "enter");
-                assert_eq!(over.try_recv(), Ok("over".into()), "{what}");
                 wait(cx, o.win, Duration::from_millis(gap));
+                assert!(!present(cx, o.win, CLOSED.0), "{what}");
                 down(cx, o.win, "enter", reported);
                 assert_eq!(under.try_recv(), answer, "{what}");
             }
         }
+    }
+}
+
+// Quick presses, with the clock standing still: every one of these closes lets the release be
+// heard.
+
+#[gpui_kit::test]
+fn two_escapes_close_two_stacked_dialogs(cx: &mut TestAppContext) {
+    for motion in [false, true] {
+        let o = launched(cx, "", "");
+        cx.update(|cx| cx.set_reduce_motion(!motion));
+        let under = name_dialog(cx, o.win, "under");
+        let over = name_dialog(cx, o.win, "over");
+        tap(cx, o.win, "escape");
+        assert_eq!((over.len(), under.len()), (0, 0));
+        tap(cx, o.win, "escape");
+        let open = cx.update_window(o.win, |_, w, cx| w.has_active_dialog(cx));
+        assert!(!open.unwrap(), "motion: {motion}");
+    }
+}
+
+#[gpui_kit::test]
+fn two_enters_answer_two_stacked_dialogs(cx: &mut TestAppContext) {
+    for motion in [false, true] {
+        let o = launched(cx, "", "");
+        cx.update(|cx| cx.set_reduce_motion(!motion));
+        let under = name_dialog(cx, o.win, "under");
+        let over = name_dialog(cx, o.win, "over");
+        tap(cx, o.win, "enter");
+        assert_eq!(over.try_recv(), Ok("over".into()), "motion: {motion}");
+        assert_eq!(under.try_recv(), WAITS, "motion: {motion}");
+        tap(cx, o.win, "enter");
+        assert_eq!(under.try_recv(), Ok("under".into()), "motion: {motion}");
+    }
+}
+
+#[gpui_kit::test]
+fn enter_in_the_palette_then_in_the_editor_adds_a_line(cx: &mut TestAppContext) {
+    for motion in [false, true] {
+        let o = opened(cx, "", "", 0);
+        cx.update(|cx| cx.set_reduce_motion(!motion));
+        let e = write(cx, &o, "SELECT 1");
+        let shell = o.shell.clone();
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.open_palette(Mode::Commands, w, cx))
+        })
+        .unwrap();
+        settle(cx, o.win);
+        cx.update_window(o.win, |_, w, cx| w.input("toggle comment", cx))
+            .unwrap();
+        wait_real(cx, "the command", |cx| {
+            let first = palette_rows(cx, o.win).into_iter().next();
+            first.is_some_and(|row| row.to_lowercase().contains("comment"))
+        });
+        tap(cx, o.win, "enter");
+        let text = |cx: &mut TestAppContext| e.read_with(cx, |e, _| e.value().to_string());
+        assert_eq!(text(cx), "-- SELECT 1", "motion: {motion}: the command ran");
+        tap(cx, o.win, "enter");
+        assert_eq!(lines(cx, &e), 1, "motion: {motion}");
+    }
+}
+
+#[gpui_kit::test]
+fn enter_answers_a_dialog_once_and_gives_the_focus_back(cx: &mut TestAppContext) {
+    for motion in [false, true] {
+        for dialog in ANSWERED {
+            let what = format!("{}, motion: {motion}", dialog.0);
+            let o = launched(cx, "", "");
+            cx.update(|cx| cx.set_reduce_motion(!motion));
+            let under = name_dialog(cx, o.win, "under");
+            let before = focus(cx, o.win);
+            assert!(before.is_some(), "{what}");
+            let sent = show(cx, o.win, dialog);
+            if matches!(dialog.0, "export-dialog" | "confirm-dialog") {
+                off_the_buttons(cx, o.win);
+            }
+            down(cx, o.win, "enter", false);
+            assert_eq!(sent(), 1, "{what}: answered");
+            assert_eq!(focus(cx, o.win), before, "{what}: the focus is back");
+            up(cx, o.win, "enter");
+            assert_eq!(under.try_recv(), WAITS, "{what}: only this one closed");
+            tap(cx, o.win, "enter");
+            assert_eq!(sent(), 1, "{what}: once");
+            assert_eq!(under.try_recv(), Ok("under".into()), "{what}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_dialog_that_came_and_went_between_two_repeats_ends_the_press(cx: &mut TestAppContext) {
+    for reported in REPORTED {
+        let o = opened(cx, "", "", 0);
+        let e = write(cx, &o, "");
+        let back = focus(cx, o.win);
+        down(cx, o.win, "enter", false);
+        show(cx, o.win, CLOSED);
+        cx.update_window(o.win, |_, w, cx| w.close_dialog(cx))
+            .unwrap();
+        settle(cx, o.win);
+        assert_eq!(focus(cx, o.win), back);
+        repeats(cx, o.win, "enter", reported);
+        assert_eq!(lines(cx, &e), 1, "reported as held: {reported}");
     }
 }
 

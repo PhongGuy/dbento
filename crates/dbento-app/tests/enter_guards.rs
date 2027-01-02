@@ -194,9 +194,6 @@ fn enter_once(
     meets: Meets,
     open: impl FnOnce(&mut TestAppContext, &Opening),
 ) {
-    // The press that closed the last question had its release go unheard, so Enter counts as held
-    // for a second more.
-    cx.executor().advance_clock(Duration::from_secs(1));
     let first = (meets == Meets::FirstFrame).then(|| FirstFrame {
         win,
         button,
