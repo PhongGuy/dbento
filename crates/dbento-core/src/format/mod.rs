@@ -17,7 +17,7 @@ use crate::duck_lex::{Lexeme, Token, Tokens, strip_unicode_spaces};
 use crate::ranges::{MssqlBatch, mssql_ranges};
 use crate::tsql::{TsqlKind, tsql_tokens};
 use lex::Kind;
-pub(crate) use lex::{Kind as LexKind, Tok, lex};
+pub(crate) use lex::{Kind as LexKind, Tok, lex, lex_escaped};
 pub(crate) use parens::{closes_unopened, open_somewhere, stops_short, tokens_hold_no_marks};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
