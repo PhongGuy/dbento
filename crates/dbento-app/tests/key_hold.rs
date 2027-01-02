@@ -471,7 +471,7 @@ fn a_release_nothing_saw_is_taken_for_granted_after_two_seconds(cx: &mut TestApp
                 let o = launched(cx, "", "");
                 cx.update(|cx| cx.set_reduce_motion(!motion));
                 let under = name_dialog(cx, o.win, "under");
-                show(cx, o.win, CLOSED);
+                drop(show(cx, o.win, CLOSED));
                 off_the_buttons(cx, o.win);
                 tap(cx, o.win, "enter");
                 wait(cx, o.win, Duration::from_millis(gap));
@@ -575,7 +575,7 @@ fn a_dialog_that_came_and_went_between_two_repeats_ends_the_press(cx: &mut TestA
         let e = write(cx, &o, "");
         let back = focus(cx, o.win);
         down(cx, o.win, "enter", false);
-        show(cx, o.win, CLOSED);
+        drop(show(cx, o.win, CLOSED));
         cx.update_window(o.win, |_, w, cx| w.close_dialog(cx))
             .unwrap();
         settle(cx, o.win);
