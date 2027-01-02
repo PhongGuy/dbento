@@ -165,14 +165,16 @@ async fn timed(
     let (start, mut first) = (Instant::now(), None);
     r.send(told(run_id, sql, 500, like));
     loop {
-        match crate::support::next_event(&r.events()).await {
-            Event::Batch { .. } => {
-                first.get_or_insert_with(|| start.elapsed());
-            }
-            Event::Paused { run_id, .. } => r.send(Command::Pull { run_id }),
-            Event::ParkedAtCap { run_id, .. } => r.send(Command::Stop { run_id }),
-            Event::RunDone { .. } => return (first.expect("rows"), start.elapsed()),
-            e => assert!(!otherwise(&e), "the settings are unchanged"),
+        let e = crate::support::next_event(&r.events()).await;
+        assert!(!otherwise(&e), "the settings are unchanged");
+        if matches!(e, Event::Batch { .. }) {
+            first.get_or_insert_with(|| start.elapsed());
+        } else if let Event::Paused { run_id, .. } = e {
+            r.send(Command::Pull { run_id });
+        } else if let Event::ParkedAtCap { run_id, .. } = e {
+            r.send(Command::Stop { run_id });
+        } else if done(&e) {
+            return (first.expect("rows"), start.elapsed());
         }
     }
 }

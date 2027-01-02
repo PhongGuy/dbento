@@ -22,10 +22,10 @@ async fn looked(s: &mut Session, like: &PrintSettings, sql: &str) -> (bool, bool
 
 async fn text(s: &mut Session, sql: &str) -> String {
     let ran = run(s, sql, Limits::default()).await;
-    match &ran[0].as_ref().unwrap().rows[0][0] {
-        Cell::Text(t) => t.clone(),
-        other => panic!("{other:?}"),
-    }
+    let Cell::Text(t) = &ran[0].as_ref().unwrap().rows[0][0] else {
+        panic!("{sql} gives no text");
+    };
+    t.clone()
 }
 
 #[tokio::test]
