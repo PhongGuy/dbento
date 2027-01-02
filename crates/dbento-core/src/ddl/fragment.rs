@@ -22,10 +22,6 @@ const MAX_BYTES: usize = 16 * 1024;
 pub(super) enum Place {
     Type,
     Default,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the constraints that hold one come next")
-    )]
     Check,
 }
 
@@ -75,6 +71,18 @@ pub(super) fn check(engine: Engine, place: Place, text: &str) -> Result<Accepted
         Place::Type => check_type(engine, text, &tokens),
         Place::Default | Place::Check => check_expression(engine, place, text, &tokens),
     }
+}
+
+/// The double-quoted words of an accepted SQLite `text`, without their quotes. One before a dot
+/// names a table, so it is left out.
+pub(super) fn quoted_words(text: &str) -> Vec<String> {
+    let tokens = sqlite_tokens(text).unwrap_or_default();
+    let quoted = tokens.iter().enumerate().filter_map(|(i, token)| {
+        let word = token.text.strip_prefix('"')?.strip_suffix('"')?;
+        let qualifies = tokens.get(i + 1).is_some_and(|next| next.text == ".");
+        (!qualifies).then(|| word.replace("\"\"", "\""))
+    });
+    quoted.collect()
 }
 
 /// Checks that `text` is a type and no more. The tokens alone rule out every clause that starts

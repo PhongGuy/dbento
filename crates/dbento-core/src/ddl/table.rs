@@ -2,8 +2,8 @@
 
 use super::fragment::{self, Place};
 use super::{
-    DdlField, DdlProblem, DdlProblemKind, DdlText, has_outer_space, is_one_statement,
-    name_problems, same_name, support,
+    ConstraintPart, ConstraintRow, DdlField, DdlProblem, DdlProblemKind, DdlText, has_outer_space,
+    is_one_statement, name_problems, same_name, support,
 };
 use crate::{Engine, RelationRef, quote_ident};
 
@@ -197,7 +197,8 @@ impl FkAction {
 }
 
 /// The `CREATE TABLE` statement for `draft` on `engine`, or every problem with it at once in
-/// form order: the table's name, then each column's name, type and fill.
+/// form order: the table's name, each column's name, type and fill, then the primary key, uniques,
+/// checks and foreign keys.
 pub fn create_table(engine: Engine, draft: &TableDraft) -> Result<DdlText, Vec<DdlProblem>> {
     let Some(offered) = support(engine) else {
         return Err(vec![DdlProblem::new(
@@ -229,6 +230,8 @@ pub fn create_table(engine: Engine, draft: &TableDraft) -> Result<DdlText, Vec<D
         }
         if !column.nullable {
             item.push_str(" NOT NULL");
+        } else if engine == Engine::Sqlite && is_nullable_key(draft, i) {
+            writer.warning(DdlField::Column(i), DdlProblemKind::NullableKey);
         }
         let at = DdlField::ColumnFill(i);
         match &column.fill {
@@ -245,6 +248,23 @@ pub fn create_table(engine: Engine, draft: &TableDraft) -> Result<DdlText, Vec<D
         }
         items.push(item);
     }
+    if let Some(key) = &draft.primary_key {
+        items.push(writer.key(
+            ConstraintRow::PrimaryKey,
+            "PRIMARY KEY",
+            key,
+            &draft.columns,
+        ));
+    }
+    for (i, key) in draft.uniques.iter().enumerate() {
+        items.push(writer.key(ConstraintRow::Unique(i), "UNIQUE", key, &draft.columns));
+    }
+    for (i, check) in draft.checks.iter().enumerate() {
+        items.push(writer.check(ConstraintRow::Check(i), check, &draft.columns));
+    }
+    for (i, key) in draft.foreign_keys.iter().enumerate() {
+        items.push(writer.foreign_key(ConstraintRow::ForeignKey(i), key, draft));
+    }
 
     let schema = quote_ident(engine, &draft.schema);
     let sql = format!(
@@ -252,6 +272,20 @@ pub fn create_table(engine: Engine, draft: &TableDraft) -> Result<DdlText, Vec<D
         items.join(",\n    ")
     );
     writer.finish(sql)
+}
+
+/// Whether the column at `position` is in the primary key and SQLite would take NULL there. A lone
+/// INTEGER is the row id, which SQLite numbers instead.
+fn is_nullable_key(draft: &TableDraft, position: usize) -> bool {
+    let Some(key) = &draft.primary_key else {
+        return false;
+    };
+    let is_row_id = key.columns.len() == 1
+        && draft
+            .columns
+            .get(position)
+            .is_some_and(|c| c.type_text.trim_ascii().eq_ignore_ascii_case("INTEGER"));
+    key.columns.contains(&position) && !is_row_id
 }
 
 /// Turns each field into its text and keeps what is wrong with it, so that no text gets into the
@@ -303,6 +337,126 @@ impl Writer {
         }
     }
 
+    /// A primary key or unique constraint, where `keyword` says which.
+    fn key(
+        &mut self,
+        row: ConstraintRow,
+        keyword: &str,
+        key: &KeyDraft,
+        columns: &[ColumnDraft],
+    ) -> String {
+        let name = self.constraint_name(row, key.name.as_deref());
+        let own = self.key_columns(row, &key.columns, columns);
+        format!("{name}{keyword} ({own})")
+    }
+
+    fn check(&mut self, row: ConstraintRow, check: &CheckDraft, columns: &[ColumnDraft]) -> String {
+        let name = self.constraint_name(row, check.name.as_deref());
+        let at = part(row, ConstraintPart::Expression);
+        let text = self.text(at, Place::Check, &check.expression);
+        if self.engine == Engine::Sqlite && !text.is_empty() {
+            let is_column = |word: &String| {
+                columns
+                    .iter()
+                    .any(|c| same_name(Engine::Sqlite, &c.name, word))
+            };
+            if !fragment::quoted_words(&text).iter().all(is_column) {
+                self.warning(at, DdlProblemKind::UnknownQuoted);
+            }
+        }
+        format!("{name}CHECK {text}")
+    }
+
+    fn foreign_key(
+        &mut self,
+        row: ConstraintRow,
+        key: &ForeignKeyDraft,
+        draft: &TableDraft,
+    ) -> String {
+        let name = self.constraint_name(row, key.name.as_deref());
+        let own = self.key_columns(row, &key.columns, &draft.columns);
+        let target = self.target(row, &key.target, &draft.schema);
+        let mut text = format!("{name}FOREIGN KEY ({own}) REFERENCES {target}");
+
+        let at = part(row, ConstraintPart::TargetColumns);
+        if key.target_columns.iter().any(|c| c.contains('\0')) {
+            self.problem(at, DdlProblemKind::Nul);
+        }
+        if key.target_columns.iter().any(String::is_empty) {
+            self.problem(at, DdlProblemKind::Unpicked);
+        } else if !key.target_columns.is_empty() {
+            if key.target_columns.len() != key.columns.len() {
+                self.problem(at, DdlProblemKind::TargetCount);
+            }
+            let names = self.list(key.target_columns.iter().map(String::as_str));
+            text.push_str(&format!(" ({names})"));
+        }
+        for (event, action) in [("DELETE", key.on_delete), ("UPDATE", key.on_update)] {
+            if action != FkAction::NoAction {
+                text.push_str(&format!(" ON {event} {}", action.name()));
+            }
+        }
+        text
+    }
+
+    /// The table a foreign key points to. SQLite looks only in the new table's own schema and
+    /// takes no other there. The name exists already, so no rule for new names holds.
+    fn target(&mut self, row: ConstraintRow, target: &RelationRef, schema: &str) -> String {
+        let at = part(row, ConstraintPart::Target);
+        let sqlite = self.engine == Engine::Sqlite;
+        if target.name().is_empty() {
+            self.problem(at, DdlProblemKind::NoTarget);
+        } else if target.name().contains('\0') || target.schema().contains('\0') {
+            self.problem(at, DdlProblemKind::Nul);
+        } else if sqlite && !same_name(self.engine, target.schema(), schema) {
+            self.problem(at, DdlProblemKind::OtherSchema);
+        }
+        let name = quote_ident(self.engine, target.name());
+        if sqlite {
+            name
+        } else {
+            format!("{}.{name}", quote_ident(self.engine, target.schema()))
+        }
+    }
+
+    /// `CONSTRAINT name` with the space after it, or nothing when the engine picks the name.
+    fn constraint_name(&mut self, row: ConstraintRow, name: Option<&str>) -> String {
+        let at = part(row, ConstraintPart::Name);
+        name.map(|name| {
+            let name = self.name(at, name, DdlProblemKind::Empty);
+            format!("CONSTRAINT {name} ")
+        })
+        .unwrap_or_default()
+    }
+
+    /// The names of the key columns at `positions`, each of which must be one of `columns`.
+    fn key_columns(
+        &mut self,
+        row: ConstraintRow,
+        positions: &[usize],
+        columns: &[ColumnDraft],
+    ) -> String {
+        let at = part(row, ConstraintPart::Columns);
+        let picked: Option<Vec<&str>> = positions
+            .iter()
+            .map(|p| columns.get(*p).map(|c| c.name.as_str()))
+            .collect();
+        let Some(names) = picked.filter(|names| !names.is_empty()) else {
+            self.problem(at, DdlProblemKind::Unpicked);
+            return String::new();
+        };
+        let mut places = positions.iter().enumerate();
+        if places.any(|(i, p)| positions.iter().take(i).any(|q| q == p)) {
+            self.problem(at, DdlProblemKind::RepeatedInKey);
+        }
+        self.list(names.into_iter())
+    }
+
+    fn list<'a>(&self, names: impl Iterator<Item = &'a str>) -> String {
+        let quoted: Vec<String> = names.map(|n| quote_ident(self.engine, n)).collect();
+        quoted.join(", ")
+    }
+
     fn finish(mut self, sql: String) -> Result<DdlText, Vec<DdlProblem>> {
         if self.problems.is_empty() && !is_one_statement(self.engine, &sql) {
             self.problem(DdlField::Statement, DdlProblemKind::NotOneStatement);
@@ -316,4 +470,8 @@ impl Writer {
             Err(self.problems)
         }
     }
+}
+
+fn part(row: ConstraintRow, part: ConstraintPart) -> DdlField {
+    DdlField::Constraint { row, part }
 }

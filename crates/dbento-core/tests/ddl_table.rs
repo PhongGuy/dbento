@@ -1,7 +1,9 @@
 //! The CREATE TABLE builder: exact text and problems per engine, and round trips on real databases.
 use dbento_core::Engine::{self, Postgres, Sqlite};
+use dbento_core::RelationRef;
 use dbento_core::ddl::{
-    ColumnDraft, ColumnFill, DdlField as F, DdlProblemKind as K, TableDraft, create_table, support,
+    CheckDraft, ColumnDraft, ColumnFill, ConstraintPart as P, ConstraintRow as R, DdlField as F,
+    DdlProblemKind as K, FkAction, ForeignKeyDraft, KeyDraft, TableDraft, create_table, support,
 };
 
 fn col(name: &str, type_text: &str) -> ColumnDraft {
@@ -180,5 +182,239 @@ fn a_refused_not_null_says_how_to_keep_null_out() {
     assert_eq!(
         K::CheckNotNull.to_string(),
         "NOT NULL here tests the whole expression. Write it apart: a > 0 AND a IS NOT NULL"
+    );
+}
+
+const NONE: [(F, K); 0] = [];
+
+fn at(row: R, part: P) -> F {
+    F::Constraint { row, part }
+}
+
+fn full() -> TableDraft {
+    let mut d = table(vec![
+        col("id", "INTEGER"),
+        col("b b", "TEXT"),
+        col("c", "INTEGER"),
+    ]);
+    d.columns[0].nullable = false;
+    d.primary_key = Some(KeyDraft::new(vec![0]));
+    let mut unique = KeyDraft::new(vec![1, 2]);
+    unique.name = Some("u q".into());
+    d.uniques = vec![unique, KeyDraft::new(vec![2])];
+    d.checks = vec![CheckDraft::new(" c > 0 ")];
+    let mut key = ForeignKeyDraft::new(vec![2], RelationRef::new("app", "p p"));
+    key.target_columns = vec!["x".into()];
+    key.on_delete = FkAction::Cascade;
+    key.on_update = FkAction::SetNull;
+    d.foreign_keys = vec![
+        key,
+        ForeignKeyDraft::new(vec![0], RelationRef::new("app", "t")),
+    ];
+    d
+}
+
+#[test]
+fn constraints_follow_the_columns() {
+    let want = |target: &str, own: &str| {
+        format!(
+            "CREATE TABLE app.t (\n    id INTEGER NOT NULL,\n    \"b b\" TEXT,\n    c INTEGER,\n    \
+             PRIMARY KEY (id),\n    CONSTRAINT \"u q\" UNIQUE (\"b b\", c),\n    UNIQUE (c),\n    \
+             CHECK (c > 0),\n    FOREIGN KEY (c) REFERENCES {target} (x) ON DELETE CASCADE \
+             ON UPDATE SET NULL,\n    FOREIGN KEY (id) REFERENCES {own}\n)"
+        )
+    };
+    assert_eq!(sql(Postgres, &full()), want("app.\"p p\"", "app.t"));
+    assert_eq!(
+        sql(Sqlite, &full()),
+        want("\"p p\"", "t"),
+        "SQLite takes no schema there"
+    );
+    let names = FkAction::ALL.map(FkAction::name);
+    assert_eq!(
+        names,
+        [
+            "NO ACTION",
+            "RESTRICT",
+            "CASCADE",
+            "SET NULL",
+            "SET DEFAULT"
+        ]
+    );
+}
+
+#[test]
+fn constraint_problems_name_their_row_and_part() {
+    let mut d = full();
+    d.primary_key = Some(KeyDraft::new(vec![]));
+    d.uniques = vec![KeyDraft::new(vec![1, 1]), KeyDraft::new(vec![9])];
+    d.uniques[0].name = Some(String::new());
+    d.checks = vec![CheckDraft::new(""), CheckDraft::new("c > 0), CHECK (1 = 1")];
+    d.foreign_keys[0].columns = vec![0, 2];
+    d.foreign_keys[1].target = RelationRef::new("app", "");
+    assert_eq!(
+        problems(Postgres, &d),
+        [
+            (at(R::PrimaryKey, P::Columns), K::Unpicked),
+            (at(R::Unique(0), P::Name), K::Empty),
+            (at(R::Unique(0), P::Columns), K::RepeatedInKey),
+            (at(R::Unique(1), P::Columns), K::Unpicked),
+            (at(R::Check(0), P::Expression), K::Empty),
+            (at(R::Check(1), P::Expression), K::Brackets),
+            (at(R::ForeignKey(0), P::TargetColumns), K::TargetCount),
+            (at(R::ForeignKey(1), P::Target), K::NoTarget),
+        ]
+    );
+    let mut d = full();
+    d.foreign_keys[0].target = RelationRef::new("other", "p");
+    assert_eq!(
+        problems(Sqlite, &d),
+        [(at(R::ForeignKey(0), P::Target), K::OtherSchema)]
+    );
+    assert!(create_table(Postgres, &d).is_ok());
+    d.foreign_keys[0].target = RelationRef::new("APP", "p\0");
+    d.foreign_keys[0].target_columns = vec![String::new()];
+    assert_eq!(
+        problems(Sqlite, &d),
+        [
+            (at(R::ForeignKey(0), P::Target), K::Nul),
+            (at(R::ForeignKey(0), P::TargetColumns), K::Unpicked),
+        ]
+    );
+}
+
+#[test]
+fn a_check_the_parser_cannot_read_warns() {
+    let mut d = table(vec![col("a", "int")]);
+    d.checks = vec![CheckDraft::new("1 2 3")];
+    for engine in [Postgres, Sqlite] {
+        let row = at(R::Check(0), P::Expression);
+        assert_eq!(warnings(engine, &d), [(row, K::Unreadable)], "{engine:?}");
+    }
+}
+
+#[test]
+fn a_hostile_constraint_name_stays_a_name() {
+    let mut d = table(vec![col("a", "int")]);
+    let mut check = CheckDraft::new("a > 0");
+    check.name = Some("x\" CHECK (1); --".into());
+    d.checks = vec![check];
+    for engine in [Postgres, Sqlite] {
+        let text = sql(engine, &d);
+        assert!(
+            text.contains("CONSTRAINT \"x\"\" CHECK (1); --\" CHECK (a > 0)"),
+            "{text}"
+        );
+    }
+    d.checks[0].name = Some("x".repeat(64));
+    assert_eq!(
+        problems(Postgres, &d),
+        [(at(R::Check(0), P::Name), K::TooLong { bytes: 64 })]
+    );
+}
+
+#[test]
+fn a_sqlite_key_that_may_hold_null_warns() {
+    let key = |types: &[&str], nullable: bool| {
+        let mut d = table(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| col(&format!("c{i}"), t))
+                .collect(),
+        );
+        d.columns.iter_mut().for_each(|c| c.nullable = nullable);
+        d.primary_key = Some(KeyDraft::new((0..types.len()).collect()));
+        d
+    };
+    assert_eq!(
+        warnings(Sqlite, &key(&["TEXT"], true)),
+        [(F::Column(0), K::NullableKey)]
+    );
+    assert_eq!(
+        warnings(Sqlite, &key(&["INT"], true)),
+        [(F::Column(0), K::NullableKey)]
+    );
+    assert_eq!(
+        warnings(Sqlite, &key(&["integer"], true)),
+        NONE,
+        "the row id"
+    );
+    assert_eq!(warnings(Sqlite, &key(&["TEXT"], false)), NONE);
+    assert_eq!(
+        warnings(Sqlite, &key(&["INTEGER", "INTEGER"], true)),
+        [
+            (F::Column(0), K::NullableKey),
+            (F::Column(1), K::NullableKey)
+        ]
+    );
+    assert_eq!(warnings(Postgres, &key(&["text"], true)), NONE);
+}
+
+#[test]
+fn a_quoted_word_that_names_no_column_warns_on_sqlite() {
+    let check = |text: &str| {
+        let mut d = table(vec![col("My a", "INT"), col("q\"x", "INT")]);
+        d.checks = vec![CheckDraft::new(text)];
+        d
+    };
+    let row = at(R::Check(0), P::Expression);
+    for text in ["\"nope\" > 1", "\"My a\" > 1 AND \"nope\" = 'x'"] {
+        assert_eq!(
+            warnings(Sqlite, &check(text)),
+            [(row, K::UnknownQuoted)],
+            "{text}"
+        );
+        assert_eq!(
+            warnings(Postgres, &check(text)),
+            NONE,
+            "Postgres refuses it itself"
+        );
+    }
+    for text in [
+        "\"my A\" > 1",
+        "\"q\"\"x\" > 1",
+        "'\"nope\"' <> 'a'",
+        "nope > 1",
+        "\"t\".\"My a\" > 1",
+    ] {
+        assert_eq!(warnings(Sqlite, &check(text)), NONE, "{text}");
+    }
+}
+
+#[test]
+fn a_position_past_the_columns_is_a_problem_in_every_key() {
+    for past in [3, usize::MAX] {
+        for columns in [vec![past], vec![0, past, past]] {
+            let mut d = full();
+            d.primary_key = Some(KeyDraft::new(columns.clone()));
+            d.uniques = vec![KeyDraft::new(columns.clone())];
+            d.foreign_keys = vec![ForeignKeyDraft::new(columns, RelationRef::new("app", "p"))];
+            for engine in [Postgres, Sqlite] {
+                assert_eq!(
+                    problems(engine, &d),
+                    [R::PrimaryKey, R::Unique(0), R::ForeignKey(0)]
+                        .map(|row| (at(row, P::Columns), K::Unpicked)),
+                    "{engine:?} {past}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_warning_sits_among_its_columns_own() {
+    let mut d = table(vec![col("a", "VARCHAR(MAX)"), col("b ", "TEXT")]);
+    d.columns[0].fill = ColumnFill::Default("1 2 3".into());
+    d.primary_key = Some(KeyDraft::new(vec![1, 0]));
+    assert_eq!(
+        warnings(Sqlite, &d),
+        [
+            (F::ColumnType(0), K::Unreadable),
+            (F::Column(0), K::NullableKey),
+            (F::ColumnFill(0), K::Unreadable),
+            (F::ColumnName(1), K::OuterSpace),
+            (F::Column(1), K::NullableKey),
+        ]
     );
 }

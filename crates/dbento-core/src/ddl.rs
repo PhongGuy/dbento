@@ -356,6 +356,24 @@ pub enum DdlProblemKind {
     /// An earlier column already has this name.
     #[error("Another column has this name")]
     SameColumnName,
+    /// An earlier place in the key already holds this column.
+    #[error("This key already has that column")]
+    RepeatedInKey,
+    /// A foreign key has no table picked.
+    #[error("Pick the table this key points to")]
+    NoTarget,
+    /// A foreign key names another number of target columns than it has columns.
+    #[error("Pick as many target columns as columns, or none for its primary key")]
+    TargetCount,
+    /// A SQLite foreign key names a table outside the new table's schema.
+    #[error("SQLite cannot point to a table in another schema")]
+    OtherSchema,
+    /// A column of a SQLite primary key may hold NULL. Only ever a warning.
+    #[error("SQLite lets this key column hold NULL. Clear Nullable to refuse it")]
+    NullableKey,
+    /// A SQLite check has a double-quoted word that is no column. Only ever a warning.
+    #[error("No column has the name in double quotes, so SQLite reads it as text")]
+    UnknownQuoted,
     /// The parser cannot read the text. Only ever a warning.
     #[error("Dbento can't read this, so the server will decide")]
     Unreadable,
