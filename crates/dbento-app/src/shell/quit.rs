@@ -13,14 +13,14 @@ type TabText = (EntityId, String, String);
 
 impl Shell {
     /// What a quit still has to write, the most wanted first: every tab's draft, the active
-    /// tab's ahead, then the queued history, which has the statements still running as cut short,
-    /// then the layout (with a `window`) and state, whose write may wait for another process.
+    /// tab's ahead, then the layout (with a `window`) and state, whose write may wait for another
+    /// process. Statements still running go into the history log as cut short, for the quit to write.
     pub(crate) fn quit_jobs(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Vec<Job> {
-        // First and in memory only, so the history written below has what is still running.
+        // In memory only: the quit writes the history once every window has queued its own.
         for tab in &self.tabs {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.end_for_quit(cx));
@@ -44,7 +44,6 @@ impl Shell {
         if let Some(window) = window {
             self.save_layout(window, cx);
         }
-        jobs.push(self.history_log.read(cx).flush_job());
         let state = Arc::clone(&self.state_file);
         jobs.push(Box::new(move || save_state(&state)));
         jobs

@@ -4,7 +4,7 @@ use crate::update_arm::{IMAGE, prepare, rig_with};
 use dbento_app::app::{AppPaths, SavedState, WindowState};
 use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
 use dbento_app::persist::load_json;
-use dbento_app::quit_save::{self, Job, run_bounded};
+use dbento_app::quit_save::{self, Job, run_bounded, run_lanes};
 use dbento_app::updates::Launcher;
 use dbento_core::update::Relaunch;
 use dbento_core::{History, HistoryEntry, HistoryFilter, HistoryOutcome};
@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 fn drafts(o: &Opened) -> Vec<Draft> {
@@ -145,6 +145,28 @@ fn a_blocked_job_costs_only_the_limit_and_the_jobs_before_it_ran() {
     assert!(took >= Duration::from_millis(200), "gave up after {took:?}");
     assert!(took < Duration::from_secs(2), "waited {took:?}");
     assert!(seen.try_recv().is_ok(), "the job before it ran");
+}
+
+#[test]
+fn a_stuck_lane_costs_only_itself_and_the_lanes_share_one_limit() {
+    let (_hold, held) = mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    let stuck = || -> Vec<Job> {
+        let held = Arc::clone(&held);
+        vec![Box::new(move || {
+            let held = held.lock().unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        })]
+    };
+    let (ran, seen) = mpsc::channel();
+    let last: Vec<Job> = vec![Box::new(move || ran.send(()).unwrap())];
+    let limit = Duration::from_secs(2);
+    let started = Instant::now();
+    let ended = run_lanes(vec![stuck(), stuck(), stuck(), last], limit);
+    let took = started.elapsed();
+    assert_eq!(ended, [false, false, false, true]);
+    assert!(seen.try_recv().is_ok(), "the lane beside them ran");
+    assert!(took >= limit && took < limit * 2, "waited {took:?}");
 }
 
 #[test]

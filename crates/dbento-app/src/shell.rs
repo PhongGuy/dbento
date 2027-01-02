@@ -1047,6 +1047,7 @@ impl Shell {
             theme::apply(this.appearance, window.appearance(), window, cx);
         });
         let history_log = cx.new(|_| HistoryLog::new(services.paths.history.clone()));
+        crate::history::finish_at_quit(&history_log, cx);
         let state_file = Arc::new(ChangeQueue::new(services.paths.state.clone()));
         let approvals = poll_approvals(services.paths.approvals.clone(), window, cx);
         let approval_asks = ask_approvals(services.paths.approvals.clone(), window, cx);
@@ -7054,7 +7055,7 @@ impl Shell {
                 let shell = shell.clone();
                 let muted = cx.theme().muted_foreground;
                 let (width, body_h, top) = settings_geometry(content_size(window));
-                confirm::frame(dialog, width, None, cx)
+                confirm::enter_closes(confirm::frame(dialog, width, None, cx))
                     .margin_top(top)
                     .on_close({
                         let view = view.clone();

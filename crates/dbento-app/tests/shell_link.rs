@@ -4,6 +4,7 @@ use crate::support::{self, Started, click_id, label_of, present, started, wait_r
 use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::shell_link::{self, ShellLinkAction, ShellLinkPaths};
 use dbento_core::shell_link::{PATH_LINE, link_path};
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Pixels, SharedString, TestAppContext, px, size,
@@ -284,6 +285,24 @@ fn close_holds_the_first_focus_and_enter_and_escape_close(cx: &mut TestAppContex
         cx.update_window(win, |_, w, cx| w.press(key, cx)).unwrap();
         assert!(!present(cx, win, "shell-link-dialog"), "{key} left it open");
     }
+}
+
+// Its Close has the first focus and its Copy claims Enter, so the kit's fallback action is sent
+// as it is for an Enter that neither takes.
+#[gpui_kit::test]
+fn an_enter_no_button_takes_closes_the_shell_command_dialog(cx: &mut TestAppContext) {
+    let l = linkable(cx);
+    let win = l.s.win;
+    run(cx, win, ShellLinkAction::Install);
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("shell-link-close").focused(), Some(true));
+        w.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!present(cx, win, "shell-link-dialog"));
 }
 
 fn open_commands(cx: &mut TestAppContext, s: &Started, text: &str) {
