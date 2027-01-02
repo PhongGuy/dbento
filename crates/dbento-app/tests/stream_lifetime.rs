@@ -30,6 +30,7 @@ fn run_life(run_id: u64, sql: &str, max_rows: Option<u64>, life: Option<Duration
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 fn parked_at(e: &Event) -> bool {

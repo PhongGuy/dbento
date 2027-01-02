@@ -672,6 +672,8 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
             | Event::Stopped { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }

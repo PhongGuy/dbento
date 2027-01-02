@@ -30,6 +30,7 @@ fn run(run_id: u64, sql: &str) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 fn here() -> tokio::runtime::Handle {
@@ -80,6 +81,8 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -121,6 +124,8 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -175,6 +180,8 @@ async fn the_row_cap_truncates() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -220,6 +227,8 @@ async fn a_failure_ends_the_script() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -270,6 +279,8 @@ async fn connect_failure_is_reported_and_retried() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -365,6 +376,8 @@ async fn cancel_stops_a_long_statement() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -467,6 +480,8 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -528,6 +543,8 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -584,6 +601,8 @@ async fn read_only_refuses_without_asking() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -681,6 +700,8 @@ async fn a_new_run_abandons_a_waiting_statement() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -728,6 +749,8 @@ async fn a_missing_keychain_secret_adds_the_hint() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -782,6 +805,8 @@ async fn a_legacy_password_gets_the_apps_confirm_hint() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -921,6 +946,8 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -961,6 +988,8 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::StatementDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -1056,6 +1085,8 @@ fn ends(events: Vec<Event>) -> Vec<StatementEnd> {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }
@@ -1123,6 +1154,8 @@ async fn mysql_runs_asks_cancels_and_describes_a_keyless_table() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }

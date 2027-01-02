@@ -22,11 +22,11 @@ use dbento_core::{
     CaPem, CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, EditTarget,
     Engine, EnvUse, ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey,
     HintAudience, KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate,
-    Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream,
-    RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TempRecords,
-    TruncatedBy, TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes,
-    connect, proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for,
-    unasked_note, write_question,
+    Outcome, ParamValues, PrintCheck, PrintSettings, ReadOnlyEnforcement, RelationRef, Released,
+    ResultBatch, ResultStream, RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions,
+    SshSecrets, TempRecords, TruncatedBy, TxnError, TxnState, Unguarded, ValueCursor, Workspace,
+    WriteQuestion, Writes, connect, proxy_secret_for, release_secret, resolve_key_passphrase,
+    secret_hint_for, unasked_note, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -93,6 +93,8 @@ pub enum Command {
         params: ParamValues,
         /// The tab is in Manual mode: an idle session opens Dbento's transaction first.
         manual: bool,
+        /// The settings the rows must print under to take a save; None when they take none.
+        printed_like: Option<PrintSettings>,
     },
     /// Commit the session's open transaction; answered by `Transaction`, after a
     /// `TransactionFailed` when it did not commit.
@@ -289,6 +291,16 @@ pub enum Event {
     },
     Stopped {
         message: String,
+    },
+    /// Sent at most once, before `RunDone`: the run's rows printed under other settings than its
+    /// `printed_like`, or nobody can tell.
+    PrintedOtherwise {
+        run_id: u64,
+    },
+    /// Before the rows of a run with `printed_like`: nothing it runs changes how they print, so
+    /// they take a save even when Dbento or the user closes this session under them.
+    PrintsSteadily {
+        run_id: u64,
     },
     /// Sent before `RunDone` once a run has left the session's settings changed, on any
     /// engine; the mark lasts until the session closes. `database` is the session's
@@ -954,6 +966,7 @@ async fn run(
             next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
+        let mut printing = None;
         let (run_id, work) = match command {
             Command::Run {
                 run_id,
@@ -962,10 +975,12 @@ async fn run(
                 confirm_writes,
                 params,
                 manual,
-            } => (
-                run_id,
-                Work::Script(sql, limits, confirm_writes, params, manual),
-            ),
+                printed_like,
+            } => {
+                printing = printed_like;
+                let work = Work::Script(sql, limits, confirm_writes, params, manual);
+                (run_id, work)
+            }
             Command::Explain {
                 run_id,
                 request,
@@ -1050,6 +1065,10 @@ async fn run(
                 continue;
             }
         };
+        let printing = match (printing, session.as_mut()) {
+            (Some(like), Some(s)) if !s.is_read_only() => s.check_print(like),
+            _ => None,
+        };
         let cx = Ctx {
             run_id,
             inbox: &inbox,
@@ -1071,6 +1090,7 @@ async fn run(
             late_cut: Mutex::default(),
             block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
+            printing: Mutex::new(printing),
         };
         let mut settings_changed = false;
         let after = match session.as_mut() {
@@ -1141,6 +1161,14 @@ async fn run(
             }
             None => After::Idle,
         };
+        // A run that executed nothing printed nothing, and one that a Close ends has no listener.
+        let asks = cx.executed.load(Ordering::Relaxed) > 0 && keeps_session(&after);
+        let printing = lock(&cx.printing).take();
+        if let Some(check) = printing.filter(|_| asks)
+            && !check.alike().await
+        {
+            let _ = events.send(Event::PrintedOtherwise { run_id }).await;
+        }
         if settings_changed {
             // Only a session that switched pays for asking where it now is, once it settled.
             let database = match session.as_mut() {
@@ -2202,6 +2230,8 @@ struct Ctx<'a> {
     block_gone: AtomicBool,
     /// A Commit of this run was refused, so the state is reported even when unchanged.
     refused: AtomicBool,
+    /// The look at the settings the run's rows print under, until it is told.
+    printing: Mutex<Option<PrintCheck>>,
 }
 
 impl Ctx<'_> {
@@ -2618,6 +2648,14 @@ async fn run_script(
                 return (cx.did_not_finish(state, After::Idle).await, tail);
             }
         };
+        // Told before the rows, so nobody edits rows that may park for long and then take no save.
+        let otherwise = lock(&cx.printing).take_if(|check| check.differs());
+        let steady = lock(&cx.printing).as_ref().is_some_and(PrintCheck::steady);
+        if otherwise.is_some() {
+            cx.send(Event::PrintedOtherwise { run_id }).await;
+        } else if steady {
+            cx.send(Event::PrintsSteadily { run_id }).await;
+        }
         cx.send(Event::StatementStarted {
             run_id,
             stmt,
@@ -3893,6 +3931,7 @@ mod tests {
             confirm_writes: false,
             params: dbento_core::ParamValues::default(),
             manual: false,
+            printed_like: None,
         }
     }
 
@@ -3957,6 +3996,7 @@ mod tests {
             late_cut: Mutex::default(),
             block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
+            printing: Mutex::default(),
         }
     }
 
@@ -4074,6 +4114,7 @@ mod tests {
             confirm_writes: false,
             params: dbento_core::ParamValues::default(),
             manual: false,
+            printed_like: None,
         });
         until(&ev, |e| matches!(e, Event::Paused { run_id: 1, .. })).await;
         assert_eq!(parks::holding(&file), 1, "the paused read is registered");
@@ -4143,6 +4184,7 @@ mod tests {
             confirm_writes: false,
             params: dbento_core::ParamValues::default(),
             manual: true,
+            printed_like: None,
         });
         until(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
         // Another tab's read that does not let go: registered, its statement mid-result.

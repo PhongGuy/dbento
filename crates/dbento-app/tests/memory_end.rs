@@ -38,6 +38,7 @@ fn run_life(sql: &str, max_rows: Option<u64>, life: Duration) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 fn paused(e: &Event) -> bool {
@@ -106,6 +107,7 @@ fn run_with(sql: &str, limits: AppLimits, manual: bool) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual,
+        printed_like: None,
     }
 }
 /// Rows and heap of all batches in `seen`, then of the last one.
