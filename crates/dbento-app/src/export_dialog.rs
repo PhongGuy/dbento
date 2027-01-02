@@ -14,7 +14,9 @@ use gpui_kit::{
     Styled, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm::{ChoiceStyle, DIALOG_WIDTH, dialog_top, footer, frame, title_row, with_keys};
+use crate::confirm::{
+    ChoiceStyle, DIALOG_WIDTH, answers, dialog_top, footer, frame, title_row, with_keys,
+};
 use crate::labels::group_digits;
 use crate::tab_model::WholeExport;
 use crate::{theme, ui};
@@ -224,14 +226,14 @@ pub fn ask_export(
             };
             let ok = {
                 let tx = tx.clone();
-                move |_: &_, _: &mut Window, _: &mut App| {
+                move |_: &mut Window, _: &mut App| {
                     let _ = tx.try_send(answer());
                     true
                 }
             };
             frame(dialog, DIALOG_WIDTH, None, cx)
                 .margin_top(dialog_top(window))
-                .on_ok(ok)
+                .on_ok(answers(ok))
                 .child(
                     v_flex()
                         .id("export-dialog")

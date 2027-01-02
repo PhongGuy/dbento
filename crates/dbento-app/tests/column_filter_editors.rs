@@ -126,8 +126,10 @@ fn type_letter(cx: &mut TestAppContext, o: &Opened) {
     cx.simulate_input(o.win, "a");
     cx.run_until_parked();
 }
+/// Presses Enter and lets it go.
 fn enter(cx: &mut TestAppContext, o: &Opened) {
-    cx.simulate_keystrokes(o.win, "enter");
+    cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
     cx.run_until_parked();
 }
 fn question(cx: &mut TestAppContext, o: &Opened) -> Option<String> {

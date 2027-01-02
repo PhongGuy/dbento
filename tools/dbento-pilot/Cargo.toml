@@ -40,3 +40,5 @@ tokio-postgres = { path = "../../vendor/tokio-postgres" }
 gpui-component = { path = "../../vendor/gpui-component" }
 # Until a gpui-kit release shows the scrollbar for every wheel and trackpad scroll again.
 gpui-base = { path = "../../vendor/gpui-base" }
+# Until a gpui-kit release passes on every key release on X11, and no release of a key still held.
+gpui_platform_linux = { path = "../../vendor/gpui_platform_linux" }

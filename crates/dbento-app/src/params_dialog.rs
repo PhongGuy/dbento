@@ -13,7 +13,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm::{ChoiceStyle, dialog_top, footer, text_frame, title_row, with_keys};
+use crate::confirm::{ChoiceStyle, answers, dialog_top, footer, text_frame, title_row, with_keys};
 use crate::open_work::{self, DialogSlot, Work};
 use crate::ui;
 
@@ -104,7 +104,7 @@ pub fn ask_params(
             };
             let ok = {
                 let send = send.clone();
-                move |_: &_, _: &mut Window, cx: &mut App| {
+                move |_: &mut Window, cx: &mut App| {
                     send(cx);
                     true
                 }
@@ -130,7 +130,7 @@ pub fn ask_params(
                 });
             text_frame(dialog, cx)
                 .margin_top(dialog_top(window))
-                .on_ok(ok)
+                .on_ok(answers(ok))
                 .child(
                     v_flex()
                         .id("params-dialog")

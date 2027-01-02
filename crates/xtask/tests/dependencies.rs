@@ -101,6 +101,21 @@ fn tiberius_resolves_to_the_vendored_copy() {
     );
 }
 
+// The lock also holds backends that nothing links, each with an X11 client of its own and its own
+// lost key releases, so a kit update could switch to one without the lock showing it.
+#[test]
+fn the_only_linux_backend_is_the_vendored_one() {
+    let packages = packages_on(&RELEASE_TARGETS[..2]);
+    let backends: Vec<_> = (packages.iter())
+        .filter(|p| p.split(' ').next().unwrap().ends_with("linux") && p.starts_with("gpui"))
+        .collect();
+    assert_eq!(backends.len(), 1, "{backends:?}");
+    assert!(
+        backends[0].ends_with("vendor/gpui_platform_linux)"),
+        "{backends:?}"
+    );
+}
+
 #[test]
 fn the_vendored_copy_keeps_its_licences_and_lists_its_patches() {
     let dir = xtask::workspace_root().join("vendor/tiberius");

@@ -1,5 +1,6 @@
 //! What becomes of a limit that is typed or on its way when the AI page goes: leaving saves it,
 //! Escape takes it back, and a quit finishes it.
+use crate::key_hold::off_the_buttons;
 use crate::settings_ai::{field, mine, open_ai, policy};
 use crate::settings_ai_stale::{CHANGED, TOML, error, focus, outside, rows, text};
 use crate::support::crash_child::until;
@@ -12,7 +13,8 @@ use dbento_app::settings_store;
 use dbento_core::Limit;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, Window, point, px,
+    AppContext as _, Entity, FocusHandle, Modifiers, TestAppContext, VisualTestContext, Window,
+    point, px,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -35,6 +37,9 @@ fn in_window(
     f: impl FnOnce(&mut Window, &mut gpui_kit::App),
 ) {
     cx.update_window(s.win, |_, w, cx| f(w, cx)).unwrap();
+}
+fn held_focus(cx: &mut TestAppContext, s: &Started) -> FocusHandle {
+    crate::key_hold::focus(cx, s.win).expect("something has the focus")
 }
 /// A page over a file that allows 3000 rows, with `typed` in that field and not committed.
 fn typed(cx: &mut TestAppContext, typed: &str) -> (Started, Entity<SettingsView>) {
@@ -68,6 +73,28 @@ fn close_saves_a_typed_limit(cx: &mut TestAppContext) {
     click_id(cx, s.win, "settings-close");
     assert!(!present(cx, s.win, "settings-dialog"));
     assert_eq!(max_rows(&s), 1200);
+}
+
+#[gpui_kit::test]
+fn enter_on_the_dialog_saves_a_typed_limit_and_lets_it_open_again(cx: &mut TestAppContext) {
+    let (s, view) = typed(cx, "1200");
+    // A click on the title bar gives the focus to the dialog itself.
+    let field = held_focus(cx, &s);
+    off_the_buttons(cx, s.win);
+    let own = held_focus(cx, &s);
+    assert_ne!(own, field);
+    type_over(cx, &s, &view, Limit::MaxRows, "1300");
+    drop(view);
+    // In one update, so no blur saves the limit before Enter closes the dialog.
+    in_window(cx, &s, |w, cx| {
+        own.focus(w, cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    assert!(!present(cx, s.win, "settings-dialog"));
+    assert_eq!(max_rows(&s), 1300);
+    open_ai(cx, &s);
+    assert!(present(cx, s.win, "settings-dialog"));
 }
 
 #[gpui_kit::test]

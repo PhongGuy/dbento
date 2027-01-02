@@ -1,0 +1,39 @@
+Source: crates.io gpui_platform_linux 0.3.0 (gpui_platform_linux-0.3.0.crate),
+sha256 661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51.
+The tarball is unchanged except for the patches below.
+
+P1
+  Change: The X11 client asks the server for detectable auto-repeat, so a
+          held key repeats as presses with no release between them.
+          Upstream it pairs each repeat's release with the press after it,
+          and a pair split over two reads counts as letting go: a held
+          Enter then answers a dialog that opened under it. A server that
+          refuses is named in the log, and there that can still happen.
+  Files: src/linux/x11/client.rs
+  Upstream: none
+
+P2
+  Change: A key release read while another one waits passes the first one
+          on. Upstream it overwrites it, so of Enter and Ctrl let go
+          together one release reaches nobody, and the next Enter is lost.
+          Accepted: a release within 20 ms before a press of the same key
+          is still dropped, so the second press of a bouncing key counts
+          as part of the first.
+  Files: src/linux/x11/client.rs
+  Upstream: none
+
+Check by hand, as both need a real X server (Xwayland will do):
+  1. Start the app with WAYLAND_DISPLAY unset on a scratch workspace with a
+     SQLite table t. The log must not say "x11: no detectable auto-repeat".
+  2. Write INSERT INTO t VALUES (:n) in the editor. Open the editor's menu
+     with Shift+F10, move to Run, press Enter and hold it for 2 seconds.
+     The parameters dialog must stay open and t must gain no row. 30 times.
+  3. With SELECT :n, press Ctrl+Enter and let both keys go at once. When
+     the dialog is open, tap Enter: it must answer every time. 30 times.
+  Measured 2027-01-02: with the patches 0 of 300 held Enters answered and
+  0 of 445 fresh presses were lost; without them 3 of 30 held ones answered.
+
+Drop condition: remove this directory, its workspace exclude and both
+[patch.crates-io] entries when a gpui-kit release resolves a
+gpui_platform_linux that passes the check above without the patches. 0.3.0
+does not.

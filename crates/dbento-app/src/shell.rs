@@ -7037,7 +7037,7 @@ impl Shell {
         let view = cx.new(|cx| SettingsView::with_ai(Some(ai), window, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             SettingsViewEvent::Close => {
-                if this.settings_view.take().is_some() {
+                if this.drop_settings(window, cx) {
                     window.close_dialog(cx);
                 }
             }
@@ -7055,17 +7055,15 @@ impl Shell {
                 let shell = shell.clone();
                 let muted = cx.theme().muted_foreground;
                 let (width, body_h, top) = settings_geometry(content_size(window));
-                confirm::enter_closes(confirm::frame(dialog, width, None, cx))
+                let entered = shell.clone();
+                confirm::frame(dialog, width, None, cx)
                     .margin_top(top)
-                    .on_close({
-                        let view = view.clone();
-                        move |_, window, cx| {
-                            view.update(cx, |v, cx| {
-                                v.cancel_recording(cx);
-                                v.ai_commit_typed(window, cx);
-                            });
-                            let _ = shell.update(cx, |s, _| s.settings_view = None);
-                        }
+                    .on_ok(confirm::answers(move |window, cx| {
+                        let _ = entered.update(cx, |s, cx| s.drop_settings(window, cx));
+                        true
+                    }))
+                    .on_close(move |_, window, cx| {
+                        let _ = shell.update(cx, |s, cx| s.drop_settings(window, cx));
                     })
                     .content({
                         let view = view.clone();
@@ -7092,6 +7090,19 @@ impl Shell {
             // Typing right after opening searches; Escape still reaches the dialog through it.
             opened.update(cx, |v, cx| v.focus_search(window, cx));
         });
+    }
+
+    // Every way out of Settings ends here: the recording is cancelled, a typed limit saved and
+    // the view let go. Whether there was one.
+    fn drop_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((view, _)) = self.settings_view.take() else {
+            return false;
+        };
+        view.update(cx, |v, cx| {
+            v.cancel_recording(cx);
+            v.ai_commit_typed(window, cx);
+        });
+        true
     }
 
     /// Opens the team dialog in `mode`; does nothing without installed team hooks or while
