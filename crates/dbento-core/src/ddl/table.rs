@@ -515,6 +515,8 @@ mod tests {
         "case when 1 then", "uescape", "e", "u&", "b", "x", "n", "$a", "a$", "`", "[", "\u{a0}not null",
         "\u{b}not null", "\u{b}constraint", "\nnot\nnull", "on conflict", "match", "if not exists",
         "stored", "virtual", "inherits", "partition by", "tablespace", "strict", "rowid",
+        // Texts that close our bracket, or start another item or statement.
+        ") , evil int default (1", ") check (1 = 1", ", evil int", "; select 1",
     ];
     const NAMES: &[&str] = &[
         "a",
@@ -584,7 +586,7 @@ mod tests {
                     statements += 1;
                     compared[place as usize].insert(text.clone());
                     if got != wanted(&d) {
-                        holes.push(format!("{got:?} from\n{}", made.sql));
+                        holes.push(format!("{place:?}: {got:?} from\n{}", made.sql));
                     }
                 }
             }
@@ -701,6 +703,10 @@ mod tests {
         };
         let mut kinds = Vec::new();
         for clause in columns.iter().flat_map(|c| c.constraints.iter()) {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "the writer makes only these here"
+            )]
             kinds.push(match clause.constraint {
                 _ if clause.name.is_some() => "named",
                 ColumnConstraint::NotNull {
