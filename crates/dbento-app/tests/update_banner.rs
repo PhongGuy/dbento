@@ -350,6 +350,10 @@ fn open_with_notes(cx: &mut TestAppContext, notes: Notes) -> Open {
     }
 }
 
+/// Hooks that offer a release whose notes load at once.
+pub(crate) fn offering_notes() -> UpdateHooks {
+    UpdateHooks::checking(checker()).with_notes(notes_hook(Ok(Some(NOTES))))
+}
 /// The app offering a release whose notes are loaded.
 pub(crate) fn with_notes(cx: &mut TestAppContext) -> Open {
     open_with_notes(cx, notes_hook(Ok(Some(NOTES))))

@@ -7,7 +7,15 @@ use crate::classify::leading_keyword;
 use crate::ranges::statement_ranges;
 use crate::{Engine, RelationRef, quote_ident};
 
-/// Postgres cuts a longer name without failing, so the index would get another name than asked.
+mod fragment;
+mod table;
+
+pub use table::{
+    CheckDraft, ColumnDraft, ColumnFill, FkAction, ForeignKeyDraft, KeyDraft, TableDraft,
+    create_table,
+};
+
+/// Postgres cuts a longer name without failing, so the object would get another name than asked.
 const PG_NAME_BYTES: usize = 63;
 
 /// What the DDL dialogs may offer on an engine.
@@ -18,6 +26,8 @@ pub struct DdlSupport {
     pub index_methods: &'static [IndexMethod],
     /// Whether an index can be built without blocking writes.
     pub concurrently: bool,
+    /// Whether a column can number its rows by itself.
+    pub identity: bool,
 }
 
 /// What `engine` offers, or `None` when it has no DDL dialogs.
@@ -33,10 +43,12 @@ pub fn support(engine: Engine) -> Option<DdlSupport> {
                 IndexMethod::Brin,
             ],
             concurrently: true,
+            identity: true,
         }),
         Engine::Sqlite => Some(DdlSupport {
             index_methods: &[],
             concurrently: false,
+            identity: false,
         }),
         Engine::Mysql
         | Engine::Mssql
@@ -202,17 +214,60 @@ pub enum DdlField {
     Concurrently,
     /// The statement as a whole.
     Statement,
+    /// The name of the new column at this position, counted from zero.
+    ColumnName(usize),
+    /// The type of the new column at this position.
+    ColumnType(usize),
+    /// The default or identity of the new column at this position.
+    ColumnFill(usize),
+    /// A part of one of the table's constraints.
+    Constraint {
+        /// The constraint.
+        row: ConstraintRow,
+        /// The part of it.
+        part: ConstraintPart,
+    },
+}
+
+/// A constraint of a new table, counted from zero within its kind.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintRow {
+    /// The primary key.
+    PrimaryKey,
+    /// The unique constraint at this position.
+    Unique(usize),
+    /// The check at this position.
+    Check(usize),
+    /// The foreign key at this position.
+    ForeignKey(usize),
+}
+
+/// A field of a constraint.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintPart {
+    /// The constraint's name.
+    Name,
+    /// The table's own columns in it.
+    Columns,
+    /// The condition of a check.
+    Expression,
+    /// The table a foreign key points to.
+    Target,
+    /// The columns a foreign key points to.
+    TargetColumns,
 }
 
 /// What is wrong with a draft; its text is the message to show.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DdlProblemKind {
-    /// The name is empty.
+    /// The index's name is empty.
     #[error("Give the index a name")]
     NoName,
-    /// The name holds a NUL character.
-    #[error("A name cannot hold a NUL character")]
+    /// The text holds a NUL character.
+    #[error("This cannot hold a NUL character")]
     Nul,
     /// The name is longer than Postgres keeps.
     #[error("This name is {bytes} bytes; Postgres cuts names after 63")]
@@ -248,8 +303,80 @@ pub enum DdlProblemKind {
     #[error("This engine does not offer that")]
     NotOffered,
     /// The finished text does not read as exactly one statement.
-    #[error("The names here do not make one statement")]
+    #[error("This does not make one statement")]
     NotOneStatement,
+    /// The text is blank.
+    #[error("Fill this in")]
+    Empty,
+    /// The text is longer than a field takes.
+    #[error("This is longer than 16 KiB")]
+    TooLarge,
+    /// The text has no end to a quote or comment, or a character outside the language.
+    #[error("This leaves a quote or comment open, or holds a character SQL does not know")]
+    Unlexable,
+    /// The text holds a comment.
+    #[error("Leave comments out here")]
+    Comment,
+    /// The text holds a semicolon outside quotes.
+    #[error("A semicolon would end the statement")]
+    Semicolon,
+    /// The text closes a bracket it did not open, or leaves one open.
+    #[error("The brackets do not match")]
+    Brackets,
+    /// The text holds a comma outside quotes and brackets.
+    #[error("A comma outside brackets starts another item")]
+    Comma,
+    /// The text holds a query parameter.
+    #[error("A parameter cannot be used here")]
+    Parameter,
+    /// Some Postgres sessions would end a string of the text at another quote.
+    #[error("Write this text as E'...' with each backslash doubled")]
+    BackslashQuote,
+    /// The type text goes on past the type, or does not start as one.
+    #[error("This is not just a type. Use the other fields, or add it in the tab")]
+    NotAType,
+    /// A check ends an expression with NOT NULL, which tests the whole of it.
+    #[error("NOT NULL here tests the whole expression. Write it apart: a > 0 AND a IS NOT NULL")]
+    CheckNotNull,
+    /// A default holds NOT NULL, which belongs to the column.
+    #[error("Use the nullable box for NOT NULL")]
+    DefaultNotNull,
+    /// A default is one word or a date without quotes, which SQL reads as a column or a sum.
+    #[error("Text needs single quotes: 'abc'")]
+    BareWord,
+    /// The table's name is empty.
+    #[error("Give the table a name")]
+    NoTableName,
+    /// A new column's name is empty.
+    #[error("Give the column a name")]
+    NoColumnName,
+    /// The table has no columns.
+    #[error("Add at least one column")]
+    NoTableColumns,
+    /// An earlier column already has this name.
+    #[error("Another column has this name")]
+    SameColumnName,
+    /// An earlier place in the key already holds this column.
+    #[error("This key already has that column")]
+    RepeatedInKey,
+    /// A foreign key has no table picked.
+    #[error("Pick the table this key points to")]
+    NoTarget,
+    /// A foreign key names another number of target columns than it has columns.
+    #[error("Pick as many target columns as columns, or none for its primary key")]
+    TargetCount,
+    /// A SQLite foreign key names a table outside the new table's schema.
+    #[error("SQLite cannot point to a table in another schema")]
+    OtherSchema,
+    /// A column of a SQLite primary key may hold NULL. Only ever a warning.
+    #[error("SQLite lets this key column hold NULL. Clear Nullable to refuse it")]
+    NullableKey,
+    /// A SQLite check has a double-quoted word that is no column. Only ever a warning.
+    #[error("No column has the name in double quotes, so SQLite reads it as text")]
+    UnknownQuoted,
+    /// The parser cannot read the text. Only ever a warning.
+    #[error("Dbento can't read this, so the server will decide")]
+    Unreadable,
 }
 
 /// The `CREATE INDEX` statement for `draft` on `engine`, or every problem with it at once in
@@ -261,7 +388,7 @@ pub fn create_index(engine: Engine, draft: &IndexDraft) -> Result<DdlText, Vec<D
             DdlProblemKind::NotOffered,
         )]);
     };
-    let mut problems = name_problems(engine, &draft.name);
+    let mut problems = name_problems(engine, DdlField::Name, &draft.name, DdlProblemKind::NoName);
     // A method the engine lacks is one problem; its limits on the other fields say nothing more.
     let method = draft.method.filter(|m| offered.index_methods.contains(m));
     if method != draft.method {
@@ -295,16 +422,22 @@ pub fn create_index(engine: Engine, draft: &IndexDraft) -> Result<DdlText, Vec<D
         )]);
     }
     let mut warnings = Vec::new();
-    if draft.name.starts_with(' ') || draft.name.ends_with(' ') {
+    if has_outer_space(&draft.name) {
         warnings.push(DdlProblem::new(DdlField::Name, DdlProblemKind::OuterSpace));
     }
     Ok(DdlText { sql, warnings })
 }
 
-fn name_problems(engine: Engine, name: &str) -> Vec<DdlProblem> {
+/// What is wrong with a new `name` in the field `at`, where a missing one is `empty`.
+fn name_problems(
+    engine: Engine,
+    at: DdlField,
+    name: &str,
+    empty: DdlProblemKind,
+) -> Vec<DdlProblem> {
     let mut kinds = Vec::new();
     if name.is_empty() {
-        kinds.push(DdlProblemKind::NoName);
+        kinds.push(empty);
     }
     if name.contains('\0') {
         kinds.push(DdlProblemKind::Nul);
@@ -312,16 +445,30 @@ fn name_problems(engine: Engine, name: &str) -> Vec<DdlProblem> {
     if engine == Engine::Postgres && name.len() > PG_NAME_BYTES {
         kinds.push(DdlProblemKind::TooLong { bytes: name.len() });
     }
+    // SQLite keeps its prefix from tables and indexes only, not from columns or constraints.
     let sqlite_prefix = name
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"));
-    if engine == Engine::Sqlite && sqlite_prefix {
+    if engine == Engine::Sqlite && at == DdlField::Name && sqlite_prefix {
         kinds.push(DdlProblemKind::Reserved);
     }
     kinds
         .into_iter()
-        .map(|kind| DdlProblem::new(DdlField::Name, kind))
+        .map(|kind| DdlProblem::new(at, kind))
         .collect()
+}
+
+fn has_outer_space(name: &str) -> bool {
+    name.starts_with(' ') || name.ends_with(' ')
+}
+
+// SQLite ignores ASCII case in names; Postgres tells quoted A from a.
+fn same_name(engine: Engine, a: &str, b: &str) -> bool {
+    if engine == Engine::Sqlite {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 fn column_problems(
@@ -342,14 +489,6 @@ fn column_problems(
             DdlProblemKind::OneColumn,
         ));
     }
-    // SQLite ignores ASCII case in names; Postgres tells quoted A from a.
-    let same = |a: &str, b: &str| {
-        if engine == Engine::Sqlite {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
-    };
     for (i, column) in columns.iter().enumerate() {
         let at = DdlField::Column(i);
         if column.name.contains('\0') {
@@ -357,7 +496,10 @@ fn column_problems(
         }
         if column.name.is_empty() {
             problems.push(DdlProblem::new(at, DdlProblemKind::Unpicked));
-        } else if columns[..i].iter().any(|c| same(&c.name, &column.name)) {
+        } else if columns[..i]
+            .iter()
+            .any(|c| same_name(engine, &c.name, &column.name))
+        {
             problems.push(DdlProblem::new(at, DdlProblemKind::Repeated));
         }
         if column.descending && method.is_some_and(|m| !m.orders()) {

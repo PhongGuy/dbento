@@ -57,6 +57,7 @@ mod datagrip_queries;
 mod datagrip_read;
 mod dbeaver_read;
 mod ddl;
+mod ddl_table;
 mod derived;
 mod derived_sessions;
 mod direct_opens;

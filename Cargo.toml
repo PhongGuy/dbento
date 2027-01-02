@@ -2,7 +2,7 @@
 members = ["crates/dbento-core", "crates/dbento-workspace", "crates/dbento-rules", "crates/dbento-cli", "crates/dbento-mcp", "crates/dbento-app", "crates/dbento-testkit", "crates/dbento-bench", "crates/xtask"]
 resolver = "3"
 # A path dependency under the root would otherwise become a workspace member.
-exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres", "vendor/gpui-component", "vendor/gpui-base"]
+exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres", "vendor/gpui-component", "vendor/gpui-base", "vendor/gpui_platform_linux"]
 
 [workspace.package]
 version = "0.11.0"
@@ -180,3 +180,5 @@ tokio-postgres = { path = "vendor/tokio-postgres" }
 gpui-component = { path = "vendor/gpui-component" }
 # Until a gpui-kit release shows the scrollbar for every wheel and trackpad scroll again.
 gpui-base = { path = "vendor/gpui-base" }
+# Until a gpui-kit release passes on every key release on X11, and no release of a key still held.
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

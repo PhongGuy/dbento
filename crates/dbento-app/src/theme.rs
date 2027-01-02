@@ -106,10 +106,13 @@ struct RegistryWatched;
 impl Global for RegistryWatched {}
 
 /// Initializes gpui-kit with the layout pinned left to right. Dbento lays out left to right
-/// only, so the direction is set before the kit would read it from the system locale.
+/// only, so the direction is set before the kit would read it from the system locale. Every
+/// window opened after this keeps a held key to the dialog it was pressed in.
 pub fn init_kit(cx: &mut App) {
     gpui_kit::base::LayoutDirection::Ltr.set_global(cx);
     gpui_kit::init(cx);
+    // After the kit's init, which sets up the dialogs it asks each window about.
+    crate::key_hold::install(cx);
 }
 
 /// Registers the bundled fonts and themes, makes the themes the kit's light and dark themes,

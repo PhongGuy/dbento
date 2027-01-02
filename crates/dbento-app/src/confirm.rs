@@ -140,9 +140,24 @@ pub fn frame(dialog: Dialog, width: Pixels, edge: Option<Hsla>, cx: &App) -> Dia
 }
 
 /// Lets Enter close `dialog` where no control takes it: only for a dialog that holds no typed
-/// text, no running work and no answer that would be unsafe to skip.
+/// text, no running work and no answer that would be unsafe to skip. The dialog's `on_close` is
+/// not called, so one that has any does the same work in an `on_ok` of its own.
 pub fn enter_closes(dialog: Dialog) -> Dialog {
-    dialog.on_ok(|_, _, _| true)
+    dialog.on_ok(answers(|_, _| true))
+}
+
+/// The `on_ok` of a dialog that Enter answers: `accept` sends the answer and says whether it was
+/// taken, and the dialog then closes as its button closes it. The kit's own close leaves nothing
+/// focused for a while, so the release of that Enter would reach no one.
+pub fn answers(
+    accept: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static {
+    move |_, window, cx| {
+        if accept(window, cx) {
+            window.close_dialog(cx);
+        }
+        false
+    }
 }
 
 /// The frame of a dialog that asks for text, [`DIALOG_WIDTH`] wide: neutral, since asking
@@ -442,7 +457,7 @@ fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut
             let default = spec.default;
             let ok = {
                 let (tx, handles) = (tx.clone(), Rc::clone(&handles));
-                move |_: &_, window: &mut Window, _: &mut App| {
+                move |window: &mut Window, _: &mut App| {
                     let focused = handles.iter().position(|h| h.is_focused(window));
                     let _ = tx.try_send(enter_answer(default, focused));
                     true
@@ -489,7 +504,7 @@ fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut
             // tab strip and the toolbar's production chip instead of covering them.
             frame(dialog, DIALOG_WIDTH, Some(danger), cx)
                 .margin_top(dialog_top(window))
-                .on_ok(ok)
+                .on_ok(answers(ok))
                 .on_cancel(key(spec.cancel))
                 .child(
                     v_flex()
@@ -838,7 +853,7 @@ pub fn ask_text_confirming(
             };
             let ok = {
                 let send = send.clone();
-                move |_: &_, window: &mut Window, cx: &mut App| send(false, window, cx)
+                move |window: &mut Window, cx: &mut App| send(false, window, cx)
             };
             let dim = theme::dim(cx);
             let danger = cx.theme().danger;
@@ -884,7 +899,7 @@ pub fn ask_text_confirming(
                 });
             text_frame(dialog, cx)
                 .margin_top(dialog_top(window))
-                .on_ok(ok)
+                .on_ok(answers(ok))
                 .child(
                     v_flex()
                         .child(title_row(None, spec.title.clone(), cx))

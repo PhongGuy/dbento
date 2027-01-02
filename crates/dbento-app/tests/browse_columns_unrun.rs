@@ -8,7 +8,8 @@ use dbento_app::app::AppPaths;
 use dbento_app::runner::{Event, SETTINGS_LOST};
 use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
 use dbento_core::{Browse, ColumnFilter, ParamValue, ParamValues, RelationRef, Sort};
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, TestAppContext};
 
 /// The WHERE text, the column filters and the sorted column of the saved session's only tab.
 fn saved(cx: &mut TestAppContext, o: &Opened) -> (Option<String>, Vec<String>, Option<String>) {
@@ -62,6 +63,12 @@ fn asked(cx: &mut TestAppContext, o: &Opened) {
     wait_real(cx, "the prompt for values", |cx| {
         model.read_with(cx, |m, _| m.params_ask().is_some())
     });
+}
+/// Presses Escape and lets it go.
+fn press_escape(cx: &mut TestAppContext, o: &Opened) {
+    cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
 }
 /// Gives every placeholder asked for the value `text`.
 fn answer(cx: &mut TestAppContext, o: &Opened, text: &str) {
@@ -172,7 +179,7 @@ fn a_sort_or_a_chip_whose_run_never_starts_changes_nothing(cx: &mut TestAppConte
             click_id(cx, o.win, "column-filters-clear");
         }
         asked(cx, &o);
-        cx.simulate_keystrokes(o.win, "escape");
+        press_escape(cx, &o);
         let shown = ("t".to_owned(), Some("id = ?".to_owned()), None);
         assert_eq!(browse(cx, &o), shown, "{way}");
         assert_eq!(conditions(cx, &o), ["name ann"], "{way}");
