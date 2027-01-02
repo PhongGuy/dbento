@@ -1,12 +1,18 @@
 //! Checks of the text a person types into a table form: a type, a default or a check.
 
 use pg_query::protobuf::{KeywordKind, Token as PgToken};
+use sqlite3_parser::ast::{Cmd, CreateTableBody, Stmt};
 use sqlite3_parser::dialect::TokenType;
-use sqlite3_parser::lexer::{Scanner, sql::Tokenizer};
+use sqlite3_parser::lexer::{
+    Scanner,
+    sql::{Parser, Tokenizer},
+};
+use sqlite3_parser::{Bump, FallibleIterator as _};
 
 use super::DdlProblemKind;
 use crate::Engine;
 use crate::format::{lex, lex_escaped};
+use crate::parse_stack::{NoTree, with_pg_tree};
 
 /// The longest text a field takes.
 const MAX_BYTES: usize = 16 * 1024;
@@ -61,7 +67,105 @@ pub(super) fn check(engine: Engine, place: Place, text: &str) -> Result<Accepted
     if engine == Engine::Postgres && !reads_alike_everywhere(text) {
         return Err(DdlProblemKind::BackslashQuote);
     }
-    Ok(Accepted::default())
+    match place {
+        Place::Type => check_type(engine, text, &tokens),
+        Place::Default | Place::Check => Ok(Accepted::default()),
+    }
+}
+
+/// Checks that `text` is a type and no more. The tokens alone rule out a clause, even a half one
+/// that our own text would complete, so a type the parser cannot read is still safe to write.
+fn check_type(
+    engine: Engine,
+    text: &str,
+    tokens: &[Token<'_>],
+) -> Result<Accepted, DdlProblemKind> {
+    let starts = tokens.first().is_some_and(Token::starts_type);
+    // After a dot, the first word of our own text would become the second part of the name.
+    let ends = tokens.last().is_some_and(|t| t.text != ".");
+    if !starts || !ends || has_clause_word(tokens) {
+        return Err(DdlProblemKind::NotAType);
+    }
+    let reading = if engine == Engine::Postgres {
+        read_postgres_type(text)
+    } else if loses_its_end(text) {
+        Reading::More
+    } else {
+        read_sqlite_type(text)
+    };
+    match reading {
+        Reading::Type => Ok(Accepted::default()),
+        Reading::More => Err(DdlProblemKind::NotAType),
+        Reading::Unknown => Ok(Accepted {
+            unreadable: true,
+            ..Accepted::default()
+        }),
+    }
+}
+
+/// What a parser makes of a typed type.
+enum Reading {
+    Type,
+    /// A type with a clause behind it.
+    More,
+    Unknown,
+}
+
+/// A cast takes only a type, where a column definition takes clauses too.
+fn read_postgres_type(text: &str) -> Reading {
+    match with_pg_tree(&format!("SELECT CAST(NULL AS {text})"), |_| ()) {
+        Ok(()) => Reading::Type,
+        Err(NoTree::Unread) => Reading::Unknown,
+        Err(NoTree::Unparsable) => {
+            match with_pg_tree(&format!("CREATE TABLE t (c {text})"), |_| ()) {
+                Ok(()) => Reading::More,
+                Err(NoTree::Unparsable | NoTree::Unread) => Reading::Unknown,
+            }
+        }
+    }
+}
+
+fn read_sqlite_type(text: &str) -> Reading {
+    let bump = Bump::new();
+    let sql = format!("CREATE TABLE t (c {text})");
+    match Parser::new(&bump, sql.as_bytes()).next() {
+        Ok(Some(Cmd::Stmt(Stmt::CreateTable {
+            body:
+                CreateTableBody::ColumnsAndConstraints {
+                    columns,
+                    constraints: None,
+                    ..
+                },
+            ..
+        }))) if matches!(columns.as_slice(), [only] if only.constraints.is_empty()) => {
+            Reading::Type
+        }
+        Ok(_) => Reading::More,
+        Err(_) => Reading::Unknown,
+    }
+}
+
+/// Whether SQLite drops the end of this type. Before 3.55 it looks at the letters and not at the
+/// words, so `INTgenerated always` loses its end too.
+fn loses_its_end(text: &str) -> bool {
+    let text = text.trim_ascii_end().to_ascii_lowercase();
+    text.strip_suffix("always")
+        .is_some_and(|rest| rest.trim_ascii_end().ends_with("generated"))
+}
+
+/// Whether a word that starts a column clause stands outside brackets. After a dot it is a name.
+fn has_clause_word(tokens: &[Token<'_>]) -> bool {
+    let (mut depth, mut after_dot) = (0_usize, false);
+    for token in tokens {
+        match token.text {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            _ if depth == 0 && !after_dot && token.is_clause_word() => return true,
+            _ => {}
+        }
+        after_dot = token.text == ".";
+    }
+    false
 }
 
 /// One token that is no comment, as the engine's own lexer reads it.
@@ -173,6 +277,50 @@ impl Token<'_> {
         match self.lexeme {
             Lexeme::Postgres { token, .. } => token == PgToken::Param,
             Lexeme::Sqlite(kind) => kind == TokenType::TK_VARIABLE,
+        }
+    }
+
+    /// Whether a type can start here: at a word or a quoted name, and on SQLite at a string too.
+    fn starts_type(&self) -> bool {
+        match self.lexeme {
+            Lexeme::Postgres { token, keyword } => {
+                keyword != KeywordKind::NoKeyword
+                    || matches!(token, PgToken::Ident | PgToken::Uident)
+            }
+            Lexeme::Sqlite(kind) => {
+                kind != TokenType::TK_BLOB
+                    && self.text.starts_with(|c: char| {
+                        c.is_ascii_alphabetic()
+                            || !c.is_ascii()
+                            || matches!(c, '_' | '"' | '\'' | '`' | '[')
+                    })
+            }
+        }
+    }
+
+    fn is_clause_word(&self) -> bool {
+        match self.lexeme {
+            // These three are reserved too, but stand in types such as `time with time zone`.
+            Lexeme::Postgres { token, keyword } => {
+                keyword == KeywordKind::ReservedKeyword
+                    && !matches!(token, PgToken::Array | PgToken::With | PgToken::To)
+            }
+            Lexeme::Sqlite(kind) => matches!(
+                kind,
+                TokenType::TK_CONSTRAINT
+                    | TokenType::TK_NOT
+                    | TokenType::TK_NULL
+                    | TokenType::TK_NOTNULL
+                    | TokenType::TK_ISNULL
+                    | TokenType::TK_DEFAULT
+                    | TokenType::TK_PRIMARY
+                    | TokenType::TK_UNIQUE
+                    | TokenType::TK_CHECK
+                    | TokenType::TK_REFERENCES
+                    | TokenType::TK_COLLATE
+                    | TokenType::TK_AS
+                    | TokenType::TK_DEFERRABLE
+            ),
         }
     }
 }
@@ -363,5 +511,142 @@ mod tests {
         }
         assert_eq!(refused(Postgres, Place::Type, "\u{b}"), Some(K::Empty));
         assert_eq!(refused(Sqlite, Place::Type, "\u{b}"), Some(K::Unlexable));
+    }
+
+    fn read(engine: Engine, place: Place, text: &str) -> Option<bool> {
+        check(engine, place, text).ok().map(|a| a.unreadable)
+    }
+
+    #[test]
+    fn ordinary_types_are_read() {
+        for text in [
+            "int",
+            "int[]",
+            "int ARRAY",
+            "int array[3]",
+            "varchar(10)",
+            "numeric(10, 2)",
+            "timestamp(3) with time zone",
+            "double precision",
+            "public.\"My t\"",
+            "\"char\"",
+            "interval day to second",
+            "bit varying(3)",
+            "serial",
+            "vector(3)",
+            "geometry(point, 4326)",
+            "public.order",
+        ] {
+            assert_eq!(read(Postgres, Place::Type, text), Some(false), "{text}");
+        }
+        for text in [
+            "",
+            "INT",
+            "VARCHAR(10)",
+            "DECIMAL(10,2)",
+            "UNSIGNED BIG INT",
+            "'abc'",
+            "\"my t\"",
+            "[x y]",
+            "TEXT",
+        ] {
+            assert_eq!(read(Sqlite, Place::Type, text), Some(false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_type_cannot_carry_a_clause() {
+        for engine in [Postgres, Sqlite] {
+            for text in [
+                "int NOT NULL",
+                "int null",
+                "int DEFAULT 1",
+                "int PRIMARY KEY",
+                "int UNIQUE",
+                "int CHECK (1 = 1)",
+                "int REFERENCES x",
+                "int COLLATE \"C\"",
+                "int CONSTRAINT c",
+                "int CONSTRAINT",
+                "int CHECK (",
+                "int default",
+                "public.",
+                "int public .",
+                "int GENERATED ALWAYS AS (1)",
+                "(1)",
+                "(a WITH =)",
+                "123",
+                "+int",
+            ] {
+                let got = refused(engine, Place::Type, text);
+                let open = text.ends_with('(').then_some(K::Brackets);
+                assert_eq!(got, Some(open.unwrap_or(K::NotAType)), "{engine:?} {text}");
+            }
+        }
+        for text in [
+            "int GENERATED ALWAYS AS IDENTITY",
+            "text STORAGE plain",
+            "text COMPRESSION pglz",
+            "int DEFERRABLE",
+            "int USING",
+            "'abc'",
+        ] {
+            assert_eq!(
+                refused(Postgres, Place::Type, text),
+                Some(K::NotAType),
+                "{text}"
+            );
+        }
+        // SQLite cuts a trailing GENERATED ALWAYS off the type without a word.
+        for text in [
+            "INT AS (1)",
+            "INT GENERATED ALWAYS",
+            "int generated\nalways",
+            "INT NOTNULL",
+        ] {
+            assert_eq!(
+                refused(Sqlite, Place::Type, text),
+                Some(K::NotAType),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_the_parser_cannot_read_is_left_to_the_server() {
+        assert_eq!(read(Postgres, Place::Type, "t.a%type"), Some(true));
+        assert_eq!(read(Postgres, Place::Type, "int foo bar"), Some(true));
+        assert_eq!(read(Sqlite, Place::Type, "VARCHAR(MAX)"), Some(true));
+    }
+
+    #[test]
+    fn a_type_is_still_guarded_when_no_tree_can_be_read() {
+        crate::parse_stack::fail_next_reads(4);
+        assert_eq!(
+            refused(Postgres, Place::Type, "int CONSTRAINT c"),
+            Some(K::NotAType)
+        );
+        assert_eq!(read(Postgres, Place::Type, "int"), Some(true));
+        crate::parse_stack::fail_next_reads(0);
+    }
+
+    #[test]
+    fn sqlite_cuts_generated_always_by_its_letters_not_its_words() {
+        for text in [
+            "INTgeneratedalways",
+            "INT xGENERATED  ALWAYS",
+            "INT generatedALWAYS ",
+        ] {
+            assert_eq!(
+                refused(Sqlite, Place::Type, text),
+                Some(K::NotAType),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            read(Sqlite, Place::Type, "\"generated always\""),
+            Some(false)
+        );
+        assert_eq!(read(Sqlite, Place::Type, "INT ALWAYS"), Some(false));
     }
 }

@@ -280,6 +280,9 @@ pub enum DdlProblemKind {
     /// Some Postgres sessions would end a string of the text at another quote.
     #[error("Write this text as E'...' with each backslash doubled")]
     BackslashQuote,
+    /// The type text goes on past the type, or does not start as one.
+    #[error("This is more than a type. Use the other fields, or add it in the tab")]
+    NotAType,
 }
 
 /// The `CREATE INDEX` statement for `draft` on `engine`, or every problem with it at once in
