@@ -297,8 +297,8 @@ pub enum Event {
     PrintedOtherwise {
         run_id: u64,
     },
-    /// Before the rows of a run with `printed_like`: they print that way however it ends, so they
-    /// take a save even when this session is closed under them.
+    /// Before the rows of a run with `printed_like`: nothing it runs changes how they print, so
+    /// they take a save even when Dbento or the user closes this session under them.
     PrintsSteadily {
         run_id: u64,
     },

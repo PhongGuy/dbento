@@ -182,9 +182,9 @@ pub const ROWS_FROM_OLD_SETTINGS: &str = "These rows came from the connection's 
     again.";
 
 /// Why rows take no save that were not, or not surely, printed as their table was described.
-pub const ROWS_PRINTED_OTHERWISE: &str = "These rows were read under other session settings than \
-    the table was described under. Saving is off so no edit lands in the wrong row; copy what you \
-    typed, then run the table again.";
+pub const ROWS_PRINTED_OTHERWISE: &str = "These rows may have been read under other session \
+    settings than the table was described under. Saving is off so no edit lands in the wrong row; \
+    copy what you typed, then run the table again.";
 
 /// What the rows shown have outlived, so that their keys may name other rows by now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

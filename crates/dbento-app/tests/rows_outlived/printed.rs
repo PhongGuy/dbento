@@ -2,7 +2,7 @@
 //! the setting changed: in a function, as the database's default, or while the rows were read.
 use super::*;
 
-const WHY: &str = "These rows were read under other session settings than the table was described \
+const WHY: &str = "These rows may have been read under other session settings than the table was described \
     under. Saving is off so no edit lands in the wrong row; copy what you typed, then run the \
     table again.";
 
@@ -280,6 +280,47 @@ fn an_ordinary_table_cut_at_the_row_limit_saves(cx: &mut TestAppContext) {
     });
     stage(cx, &m);
     save_settles(cx, &m);
+    assert_eq!(pg_typed(&rt, &db), "first");
+}
+
+/// A filter that calls an honest function, in a database whose extension left a function VOLATILE,
+/// does not cost a cut read its saves.
+#[gpui_kit::test]
+fn a_cut_read_filtered_by_a_stable_function_saves(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let setup = format!(
+        "{DATES} ALTER TABLE t ADD pad text; \
+         INSERT INTO t SELECT date '2025-01-01' + g, 'x', 'n', repeat('x', 400) \
+            FROM generate_series(1, 200000) g; \
+         CREATE FUNCTION loose(int, int) RETURNS int LANGUAGE internal VOLATILE AS 'btint4cmp'; \
+         CREATE OPERATOR CLASS loose_ops FOR TYPE int USING btree AS \
+            OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, \
+            FUNCTION 1 loose(int, int);"
+    );
+    let (db, _dir, spec) = rt.block_on(pg_spec(""));
+    rt.block_on(async { db.admin().await.batch_execute(&setup).await.unwrap() });
+    let tuning = RunnerTuning {
+        park_at_cap: Duration::from_millis(100),
+        options: |o| o.bounds.drain = Some(Duration::from_millis(1)),
+        ..RunnerTuning::default()
+    };
+    let m = tuned_tab(cx, spec, tuning);
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(500));
+        let browse = Browse::new(Some("lower(name) <> 'q'".to_owned()), None);
+        m.load_target_browse(RelationRef::new("public", "t"), browse, cx);
+    });
+    wait_real(cx, "the cut", |cx| {
+        m.update(cx, |m, _| {
+            m.pull();
+            m.editable() && ended(m)
+        })
+    });
+    stage(cx, &m);
+    save_settles(cx, &m);
+    assert_eq!(said(cx, &m).filter(|s| s.contains(WHY)), None);
     assert_eq!(pg_typed(&rt, &db), "first");
 }
 
