@@ -384,6 +384,8 @@ fn done_elapsed(seen: &[Event]) -> Duration {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
+            | Event::PrintedOtherwise { .. }
+            | Event::PrintsSteadily { .. }
             | Event::SettingsLost { .. }
             | Event::Unasked { .. }
             | Event::Disconnected { .. }

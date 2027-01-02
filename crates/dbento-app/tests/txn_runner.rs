@@ -229,6 +229,7 @@ async fn commit_stops_a_parked_stream_then_commits() {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     });
     // The INSERT's report comes before the park, so the whole run's events are kept.
     let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Paused { run_id: 1, .. })).await;
@@ -270,6 +271,7 @@ async fn paused_run(
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     });
     pause_of(&ev, 1).await;
     (ev, cancel)
@@ -511,6 +513,7 @@ fn manual_call(run_id: u64, max_rows: Option<u64>) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     }
 }
 
@@ -1530,6 +1533,7 @@ async fn cut_in_the_settle(end: Command) -> (dbento_testkit::PgDb, Vec<Event>) {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     });
     let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Settling { .. })).await;
     sleeping_in(&db, "%slow(x)%").await;
@@ -1750,6 +1754,7 @@ async fn a_mysql_block_stopped_at_the_drain_cap_says_what_was_kept() {
                 confirm_writes: false,
                 params: dbento_core::ParamValues::default(),
                 manual: true,
+                printed_like: None,
             });
             let seen = run_done(&ev, 1).await;
             let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });

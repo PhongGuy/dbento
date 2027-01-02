@@ -267,6 +267,7 @@ mod paths;
 mod plan_view;
 mod preconnect;
 mod preview_tabs;
+mod printed_otherwise;
 mod proxy_form;
 mod queries_dock;
 mod queries_keys;

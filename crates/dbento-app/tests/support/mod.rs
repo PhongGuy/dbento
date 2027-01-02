@@ -512,6 +512,7 @@ pub fn run_cmd(run_id: u64, sql: &str, max_rows: Option<u64>) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 /// A `Run` on a connection that confirms writes, as the tab sends for a production one.
@@ -523,6 +524,7 @@ pub fn prod_cmd(run_id: u64, sql: &str) -> Command {
         confirm_writes: true,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 /// A `Run` from a tab in Manual mode, with the default limits.
@@ -534,6 +536,7 @@ pub fn manual_cmd(run_id: u64, sql: &str, confirm_writes: bool) -> Command {
         confirm_writes,
         params: dbento_core::ParamValues::default(),
         manual: true,
+        printed_like: None,
     }
 }
 pub fn here() -> tokio::runtime::Handle {
@@ -572,6 +575,11 @@ pub struct Relay {
 impl Relay {
     /// Relays to `host:port`.
     pub async fn to(host: String, port: u16) -> Relay {
+        Relay::slow(host, port, std::time::Duration::ZERO).await
+    }
+
+    /// Relays to `host:port`, with everything sent arriving `delay` later in either direction.
+    pub async fn slow(host: String, port: u16, delay: std::time::Duration) -> Relay {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = listener.local_addr().unwrap().port();
         let live = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -589,9 +597,18 @@ impl Relay {
                 let host = host.clone();
                 let pipe = tokio::spawn(async move {
                     let server = tokio::net::TcpStream::connect((host.as_str(), port)).await;
-                    if let Ok(mut server) = server {
+                    let Ok(mut server) = server else { return };
+                    if delay.is_zero() {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        return;
                     }
+                    let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                    let (from_client, to_client) = client.into_split();
+                    let (from_server, to_server) = server.into_split();
+                    tokio::join!(
+                        late(from_client, to_server, delay),
+                        late(from_server, to_client, delay)
+                    );
                 });
                 pipes.lock().unwrap().push(pipe);
             }
@@ -640,10 +657,45 @@ impl Drop for Relay {
         self.cut();
     }
 }
+/// Copies `from` to `to`, each piece `delay` after it came. Pieces on their way do not hold up
+/// the reading, so this adds latency and no limit on throughput.
+async fn late(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    delay: std::time::Duration,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (pass, mut passed) = tokio::sync::mpsc::unbounded_channel();
+    let read = async move {
+        let mut piece = vec![0; 65536];
+        while let Ok(n @ 1..) = from.read(&mut piece).await {
+            let due = tokio::time::Instant::now() + delay;
+            if pass.send((due, piece[..n].to_vec())).is_err() {
+                return;
+            }
+        }
+    };
+    let write = async move {
+        while let Some((due, piece)) = passed.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&piece).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::join!(read, write);
+}
+
 /// `pg_spec` with the connection routed through a `Relay`; `PgDb::admin` stays direct.
 pub async fn relayed_pg_spec() -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec, Relay) {
+    slow_pg_spec(std::time::Duration::ZERO).await
+}
+/// `relayed_pg_spec` over a link where everything arrives `delay` later in either direction.
+pub async fn slow_pg_spec(
+    delay: std::time::Duration,
+) -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec, Relay) {
     let (db, dir, mut spec) = pg_spec("").await;
-    let relay = Relay::to(db.host().to_owned(), db.port()).await;
+    let relay = Relay::slow(db.host().to_owned(), db.port(), delay).await;
     let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
     let toml = db.connection_toml("pg", "");
     assert!(toml.contains(&direct), "{toml}");

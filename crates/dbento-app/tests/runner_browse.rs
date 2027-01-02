@@ -39,6 +39,8 @@ async fn target_connects_and_describes_a_table() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -75,6 +77,8 @@ async fn target_connects_and_describes_a_table() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -162,6 +166,8 @@ async fn target_carries_the_tables_foreign_keys() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
@@ -229,6 +235,8 @@ async fn a_failed_foreign_key_read_still_answers_the_target_without_keys() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }

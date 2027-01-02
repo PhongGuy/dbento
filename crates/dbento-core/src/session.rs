@@ -41,7 +41,8 @@ use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
 use crate::redis::driver::{NO_TABLES, RedisCancel, RedisSession};
 use crate::rowedit::{
-    EditTarget, EditValue, Param, SortValue, mysql_edit_target, pg_edit_target, sqlite_edit_target,
+    EditTarget, EditValue, Param, PrintCheck, PrintSettings, SortValue, mysql_edit_target,
+    pg_edit_target, sqlite_edit_target,
 };
 #[cfg(feature = "s3")]
 use crate::s3::driver::{NO_TABLES as S3_NO_TABLES, S3Session};
@@ -2253,6 +2254,15 @@ impl Session {
     /// What the session's engine supports.
     pub fn capabilities(&self) -> Capabilities {
         self.engine().capabilities()
+    }
+
+    /// Has the next script look whether its rows print under `like`, without a round trip of its
+    /// own. None on an engine without that look.
+    pub fn check_print(&mut self, like: PrintSettings) -> Option<PrintCheck> {
+        let SessionInner::Postgres(d) = &mut self.inner else {
+            return None;
+        };
+        Some(PrintCheck::new(like, d.look_at_print()))
     }
 
     /// Checks `values` with `check_params`, then starts the script with them; empty values is

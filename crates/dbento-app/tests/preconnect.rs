@@ -107,6 +107,8 @@ async fn a_failed_connect_is_reported_and_the_next_run_retries() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }

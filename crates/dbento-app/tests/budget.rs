@@ -32,6 +32,7 @@ fn run(run_id: u64, sql: String, budget: u64) -> Command {
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
         manual: false,
+        printed_like: None,
     }
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -186,6 +187,8 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::RunDone { .. }
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
+        | Event::PrintedOtherwise { .. }
+        | Event::PrintsSteadily { .. }
         | Event::SettingsLost { .. }
         | Event::Unasked { .. }
         | Event::Disconnected { .. }
