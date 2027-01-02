@@ -1,10 +1,12 @@
 //! The CREATE TABLE builder: exact text and problems per engine, and round trips on real databases.
 use dbento_core::Engine::{self, Postgres, Sqlite};
-use dbento_core::RelationRef;
 use dbento_core::ddl::{
     CheckDraft, ColumnDraft, ColumnFill, ConstraintPart as P, ConstraintRow as R, DdlField as F,
     DdlProblemKind as K, FkAction, ForeignKeyDraft, KeyDraft, TableDraft, create_table, support,
 };
+use dbento_core::{Limits, RelationRef, SessionOptions};
+
+use crate::support::{pg_fixture, run, sqlite_fixture};
 
 fn col(name: &str, type_text: &str) -> ColumnDraft {
     ColumnDraft::new(name, type_text)
@@ -416,5 +418,157 @@ fn a_key_warning_sits_among_its_columns_own() {
             (F::ColumnName(1), K::OuterSpace),
             (F::Column(1), K::NullableKey),
         ]
+    );
+}
+
+fn real(schema: &str, integer: &str) -> TableDraft {
+    let mut d = TableDraft::new(
+        schema,
+        "My t",
+        vec![
+            col("id", integer),
+            col("B b", "varchar(10)"),
+            col("n", integer),
+            col("at", "date"),
+        ],
+    );
+    d.columns[0].nullable = false;
+    d.columns[1].nullable = false;
+    d.columns[1].fill = ColumnFill::Default("'it''s'".into());
+    d.columns[2].fill = ColumnFill::Default("-1".into());
+    d.columns[3].fill = ColumnFill::Default("current_date".into());
+    d.primary_key = Some(KeyDraft::new(vec![0]));
+    d.uniques = vec![KeyDraft::new(vec![2, 1])];
+    let mut check = CheckDraft::new("n IS NOT NULL AND \"B b\" <> ';'");
+    check.name = Some("My check".into());
+    d.checks = vec![check];
+    let mut key = ForeignKeyDraft::new(vec![2], RelationRef::new(schema, "My t"));
+    key.on_delete = FkAction::Cascade;
+    d.foreign_keys = vec![key];
+    d
+}
+
+async fn read_back(s: &mut dbento_core::Session, rel: &RelationRef) -> (Vec<String>, Vec<String>) {
+    let columns = s.columns(rel).await.unwrap();
+    let columns = columns
+        .iter()
+        .map(|c| {
+            let (name, kind) = (c.name(), c.type_name());
+            let (null, key) = (c.nullable(), c.primary_key().is_some());
+            format!("{name}|{kind}|{null}|{key}|{}", c.default().unwrap_or("-"))
+        })
+        .collect();
+    let keys = s.foreign_keys(rel).await.unwrap();
+    let keys = keys
+        .iter()
+        .filter(|k| k.direction() == dbento_core::FkDirection::Outgoing)
+        .map(|k| {
+            format!(
+                "{:?}->{}{:?}",
+                k.columns(),
+                k.referenced().name(),
+                k.referenced_columns()
+            )
+        })
+        .collect();
+    (columns, keys)
+}
+
+#[tokio::test]
+async fn a_table_reads_back_from_postgres() {
+    let fx = pg_fixture("").await;
+    fx.db
+        .admin()
+        .await
+        .batch_execute("CREATE SCHEMA \"My App\"")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let mut d = real("My App", "bigint");
+    d.columns[0].fill = ColumnFill::Identity;
+    let text = sql(Postgres, &d);
+    let made = run(&mut s, &text, Limits::default()).await;
+    assert!(made.len() == 1 && made[0].is_ok(), "{text}");
+    let (columns, keys) = read_back(&mut s, &RelationRef::new("My App", "My t")).await;
+    assert_eq!(
+        columns[1..],
+        [
+            "B b|character varying(10)|false|false|'it''s'::character varying",
+            "n|bigint|true|false|'-1'::integer",
+            "at|date|true|false|CURRENT_DATE",
+        ]
+    );
+    assert!(
+        columns[0].starts_with("id|bigint|false|true|"),
+        "{}",
+        columns[0]
+    );
+    assert_eq!(keys, ["[\"n\"]->My t[\"id\"]"]);
+    s.close().await.unwrap();
+    let defs = "SELECT string_agg(pg_get_constraintdef(oid), '; ' ORDER BY contype, conname) \
+                FROM pg_constraint WHERE conrelid = '\"My App\".\"My t\"'::regclass AND contype <> 'n'";
+    assert_eq!(
+        fx.db.scalar(defs).await.as_deref(),
+        Some(
+            "CHECK (((n IS NOT NULL) AND ((\"B b\")::text <> ';'::text))); \
+             FOREIGN KEY (n) REFERENCES \"My App\".\"My t\"(id) ON DELETE CASCADE; \
+             PRIMARY KEY (id); UNIQUE (n, \"B b\")"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_table_reads_back_from_sqlite() {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let text = sql(Sqlite, &real("main", "INTEGER"));
+    let made = run(&mut s, &text, Limits::default()).await;
+    assert!(made.len() == 1 && made[0].is_ok(), "{text}");
+    let (columns, keys) = read_back(&mut s, &RelationRef::new("main", "My t")).await;
+    assert_eq!(
+        columns,
+        [
+            "id|INTEGER|false|true|-",
+            "B b|varchar(10)|false|false|'it''s'",
+            "n|INTEGER|true|false|-1",
+            "at|date|true|false|current_date",
+        ]
+    );
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    s.close().await.unwrap();
+    let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table'";
+    assert_eq!(fx.count(count), 1);
+    let unique = "SELECT group_concat(i.name, ', ') FROM pragma_index_list('My t') l, \
+                  pragma_index_info(l.name) i WHERE l.origin = 'u'";
+    assert_eq!(fx.text(unique), "n, B b");
+}
+
+#[tokio::test]
+async fn no_default_escapes_when_backslashes_do() {
+    // With the setting off, the first text would swallow all up to the second one's quote.
+    let fx = pg_fixture("").await;
+    let client = fx.db.admin().await;
+    client
+        .batch_execute("SET standard_conforming_strings = off")
+        .await
+        .unwrap();
+    let raw = r"CREATE TABLE raw (a text DEFAULT ('\'), b text DEFAULT ('), evil int) --'))";
+    client
+        .batch_execute("SET backslash_quote = on")
+        .await
+        .unwrap();
+    client.batch_execute(raw).await.unwrap();
+    let evil = "SELECT count(*)::text FROM pg_attribute WHERE attrelid = 'raw'::regclass AND attname = 'evil'";
+    assert_eq!(
+        fx.db.scalar(evil).await.as_deref(),
+        Some("1"),
+        "the danger is real"
+    );
+    let mut d = table(vec![col("a", "text"), col("b", "text")]);
+    d.columns[0].fill = ColumnFill::Default(r"'\'".into());
+    d.columns[1].fill = ColumnFill::Default("'), evil int) --'".into());
+    assert_eq!(
+        problems(Postgres, &d),
+        [(F::ColumnFill(0), K::BackslashQuote)]
     );
 }
