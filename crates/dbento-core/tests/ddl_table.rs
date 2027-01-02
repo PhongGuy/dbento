@@ -644,7 +644,7 @@ fn every_problem_of_a_table_form_has_its_message() {
         (K::OuterSpace, "This name starts or ends with a space"),
         (K::Unpicked, "Pick a column"),
         (K::NotOffered, "This engine does not offer that"),
-        (K::NotOneStatement, "The names here do not make one statement"),
+        (K::NotOneStatement, "This does not make one statement"),
         (K::Empty, "Fill this in"),
         (K::TooLarge, "This is longer than 16 KiB"),
         (
@@ -662,7 +662,7 @@ fn every_problem_of_a_table_form_has_its_message() {
         ),
         (
             K::NotAType,
-            "This is more than a type. Use the other fields, or add it in the tab",
+            "This is not just a type. Use the other fields, or add it in the tab",
         ),
         (K::DefaultNotNull, "Use the nullable box for NOT NULL"),
         (K::BareWord, "Text needs single quotes: 'abc'"),

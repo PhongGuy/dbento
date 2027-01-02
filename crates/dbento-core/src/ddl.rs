@@ -303,7 +303,7 @@ pub enum DdlProblemKind {
     #[error("This engine does not offer that")]
     NotOffered,
     /// The finished text does not read as exactly one statement.
-    #[error("The names here do not make one statement")]
+    #[error("This does not make one statement")]
     NotOneStatement,
     /// The text is blank.
     #[error("Fill this in")]
@@ -333,7 +333,7 @@ pub enum DdlProblemKind {
     #[error("Write this text as E'...' with each backslash doubled")]
     BackslashQuote,
     /// The type text goes on past the type, or does not start as one.
-    #[error("This is more than a type. Use the other fields, or add it in the tab")]
+    #[error("This is not just a type. Use the other fields, or add it in the tab")]
     NotAType,
     /// A check ends an expression with NOT NULL, which tests the whole of it.
     #[error("NOT NULL here tests the whole expression. Write it apart: a > 0 AND a IS NOT NULL")]
