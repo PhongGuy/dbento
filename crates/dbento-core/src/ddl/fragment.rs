@@ -69,7 +69,7 @@ pub(super) fn check(engine: Engine, place: Place, text: &str) -> Result<Accepted
     }
     match place {
         Place::Type => check_type(engine, text, &tokens),
-        Place::Default | Place::Check => Ok(Accepted::default()),
+        Place::Default | Place::Check => check_expression(engine, place, text, &tokens),
     }
 }
 
@@ -101,6 +101,76 @@ fn check_type(
             ..Accepted::default()
         }),
     }
+}
+
+/// Checks that `text` says what it seems to say as a default or a check. Brackets go around it, so
+/// one the parser cannot read is still safe to write.
+fn check_expression(
+    engine: Engine,
+    place: Place,
+    text: &str,
+    tokens: &[Token<'_>],
+) -> Result<Accepted, DdlProblemKind> {
+    let default = place == Place::Default;
+    if has_postfix_not_null(tokens) {
+        return Err(if default {
+            DdlProblemKind::DefaultNotNull
+        } else {
+            DdlProblemKind::CheckNotNull
+        });
+    }
+    if default && matches!(tokens, [only] if only.is_bare_word()) {
+        return Err(DdlProblemKind::BareWord);
+    }
+    Ok(Accepted {
+        unreadable: !reads_as_expression(engine, text),
+        bare: default && is_sqlite_literal(tokens),
+    })
+}
+
+/// Whether NOT NULL or NOTNULL stands anywhere without IS. At the start it is refused too: there
+/// it is the expression NULL, a default of NULL or a check that lets every row in.
+fn has_postfix_not_null(tokens: &[Token<'_>]) -> bool {
+    let mut before = None;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.null_word() {
+            Some(NullWord::NotNull) => return true,
+            Some(NullWord::Not)
+                if before != Some(NullWord::Is)
+                    && tokens.get(i + 1).and_then(Token::null_word) == Some(NullWord::Null) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        before = token.null_word();
+    }
+    false
+}
+
+/// Whether SQLite takes these tokens as a default without brackets: one literal, or a sign and a
+/// number.
+fn is_sqlite_literal(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [only] => only.is_sqlite_literal(),
+        [sign, number] => matches!(
+            (sign.lexeme, number.lexeme),
+            (
+                Lexeme::Sqlite(TokenType::TK_PLUS | TokenType::TK_MINUS),
+                Lexeme::Sqlite(TokenType::TK_INTEGER | TokenType::TK_FLOAT)
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn reads_as_expression(engine: Engine, text: &str) -> bool {
+    if engine == Engine::Postgres {
+        return with_pg_tree(&format!("SELECT ({text})"), |_| ()).is_ok();
+    }
+    let bump = Bump::new();
+    let sql = format!("CREATE TABLE t (c, CHECK ({text}))");
+    matches!(Parser::new(&bump, sql.as_bytes()).next(), Ok(Some(_)))
 }
 
 /// What a parser makes of a typed type.
@@ -183,6 +253,15 @@ enum Lexeme {
         keyword: KeywordKind,
     },
     Sqlite(TokenType),
+}
+
+/// The words that IS NOT NULL and its look-alikes are made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NullWord {
+    Is,
+    Not,
+    Null,
+    NotNull,
 }
 
 /// Whether the lexer of `engine` skips `c` between tokens.
@@ -296,6 +375,56 @@ impl Token<'_> {
                     })
             }
         }
+    }
+
+    fn null_word(&self) -> Option<NullWord> {
+        let words = [
+            (PgToken::Is, TokenType::TK_IS, NullWord::Is),
+            (PgToken::Not, TokenType::TK_NOT, NullWord::Not),
+            (PgToken::NullP, TokenType::TK_NULL, NullWord::Null),
+            (PgToken::Notnull, TokenType::TK_NOTNULL, NullWord::NotNull),
+        ];
+        let found = words
+            .into_iter()
+            .find(|(postgres, sqlite, _)| match self.lexeme {
+                Lexeme::Postgres { token, .. } => token == *postgres,
+                Lexeme::Sqlite(kind) => kind == *sqlite,
+            });
+        found.map(|(.., word)| word)
+    }
+
+    /// Whether this token alone names a column and not a value.
+    fn is_bare_word(&self) -> bool {
+        match self.lexeme {
+            // The other keywords are values such as `true` and `current_user`, or no expression.
+            Lexeme::Postgres { token, keyword } => {
+                matches!(token, PgToken::Ident | PgToken::Uident)
+                    || matches!(
+                        keyword,
+                        KeywordKind::UnreservedKeyword | KeywordKind::ColNameKeyword
+                    )
+            }
+            Lexeme::Sqlite(_) => {
+                let truth = ["true", "false"];
+                self.starts_type()
+                    && !self.is_sqlite_literal()
+                    && !truth.iter().any(|t| self.text.eq_ignore_ascii_case(t))
+            }
+        }
+    }
+
+    fn is_sqlite_literal(&self) -> bool {
+        matches!(
+            self.lexeme,
+            Lexeme::Sqlite(
+                TokenType::TK_INTEGER
+                    | TokenType::TK_FLOAT
+                    | TokenType::TK_STRING
+                    | TokenType::TK_BLOB
+                    | TokenType::TK_NULL
+                    | TokenType::TK_CTIME_KW
+            )
+        )
     }
 
     fn is_clause_word(&self) -> bool {
@@ -648,5 +777,226 @@ mod tests {
             Some(false)
         );
         assert_eq!(read(Sqlite, Place::Type, "INT ALWAYS"), Some(false));
+    }
+
+    #[test]
+    fn a_postfix_not_null_is_refused() {
+        for engine in [Postgres, Sqlite] {
+            for text in [
+                "a > 0 NOT NULL",
+                "(a > 0 not\nnull)",
+                "a NOTNULL",
+                "f((a notnull))",
+            ] {
+                assert_eq!(
+                    refused(engine, Place::Check, text),
+                    Some(K::CheckNotNull),
+                    "{text}"
+                );
+            }
+            for text in ["0 NOT NULL", "(0 NOT NULL)", "0 NOTNULL"] {
+                assert_eq!(
+                    refused(engine, Place::Default, text),
+                    Some(K::DefaultNotNull),
+                    "{text}"
+                );
+            }
+            for text in [
+                "a IS NOT NULL",
+                "a is not\nnull",
+                "NOT a",
+                "a = 'NOT NULL'",
+                "NOT (a IS NULL)",
+            ] {
+                assert_eq!(
+                    read(engine, Place::Check, text),
+                    Some(false),
+                    "{engine:?} {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_default_of_one_bare_word_needs_quotes() {
+        for engine in [Postgres, Sqlite] {
+            for text in ["abc", "active", "\"abc\"", "today", "key"] {
+                assert_eq!(
+                    refused(engine, Place::Default, text),
+                    Some(K::BareWord),
+                    "{engine:?} {text}"
+                );
+            }
+            for text in [
+                "true",
+                "FALSE",
+                "null",
+                "current_date",
+                "CURRENT_TIMESTAMP",
+                "'abc'",
+                "1",
+            ] {
+                assert_eq!(
+                    read(engine, Place::Default, text),
+                    Some(false),
+                    "{engine:?} {text}"
+                );
+            }
+            // A lone column is a fair check.
+            assert_eq!(
+                read(engine, Place::Check, "active"),
+                Some(false),
+                "{engine:?}"
+            );
+        }
+        for text in [
+            "current_user",
+            "localtimestamp",
+            "session_user",
+            "user",
+            "now()",
+            "'{}'::jsonb",
+        ] {
+            assert_eq!(read(Postgres, Place::Default, text), Some(false), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_sqlite_literal_is_written_bare() {
+        let bare = |engine, text: &str| check(engine, Place::Default, text).map(|a| a.bare);
+        for text in [
+            "1",
+            "-1",
+            "+ 1.5",
+            "- 0x10",
+            "1e3",
+            "'it''s'",
+            "x'ab'",
+            "NULL",
+            "null",
+            "CURRENT_TIMESTAMP",
+            "current_date",
+            " 1 ",
+        ] {
+            assert_eq!(bare(Sqlite, text), Ok(true), "{text}");
+            assert_eq!(
+                check(Sqlite, Place::Check, text).map(|a| a.bare),
+                Ok(false),
+                "{text}"
+            );
+        }
+        for text in [
+            "1 + 1",
+            "(1)",
+            "true",
+            "'a' || 'b'",
+            "datetime('now')",
+            "--1",
+            "- - 1",
+        ] {
+            assert_ne!(bare(Sqlite, text), Ok(true), "{text}");
+        }
+        assert_eq!(bare(Postgres, "1"), Ok(false));
+    }
+
+    #[test]
+    fn an_expression_the_parser_cannot_read_is_left_to_the_server() {
+        for engine in [Postgres, Sqlite] {
+            for place in [Place::Default, Place::Check] {
+                assert_eq!(
+                    read(engine, place, "1 2 3"),
+                    Some(true),
+                    "{engine:?} {place:?}"
+                );
+            }
+        }
+        crate::parse_stack::fail_next_reads(1);
+        assert_eq!(
+            read(Postgres, Place::Check, "a > 0"),
+            Some(true),
+            "no parse worker"
+        );
+        crate::parse_stack::fail_next_reads(0);
+    }
+
+    #[test]
+    fn a_comment_that_comes_first_or_stands_alone_is_refused() {
+        for engine in [Postgres, Sqlite] {
+            for place in PLACES {
+                for text in ["/* x */ int", "-- x\nint", "-- x", "/* x */"] {
+                    assert_eq!(
+                        refused(engine, place, text),
+                        Some(K::Comment),
+                        "{engine:?} {place:?} {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn not_null_alone_is_the_nullable_box_and_not_an_expression() {
+        // As an expression it is NULL, so the default would be NULL and the check would let all in.
+        for engine in [Postgres, Sqlite] {
+            for text in ["NOT NULL", "not\nnull"] {
+                assert_eq!(
+                    refused(engine, Place::Default, text),
+                    Some(K::DefaultNotNull),
+                    "{text}"
+                );
+                assert_eq!(
+                    refused(engine, Place::Check, text),
+                    Some(K::CheckNotNull),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn everyday_defaults_and_checks_are_read() {
+        for (place, text) in [
+            (Place::Default, "gen_random_uuid()"),
+            (Place::Default, "now() + interval '1 day'"),
+            (Place::Default, "nextval('public.s'::regclass)"),
+            (Place::Default, "ARRAY[]::text[]"),
+            (Place::Default, "CURRENT_TIMESTAMP(3)"),
+            (Place::Default, "timezone('utc', now())"),
+            (Place::Default, "DATE '2024-01-01'"),
+            (Place::Check, "a ~ '^[a-z]+$'"),
+            (Place::Check, "a = ANY (ARRAY['x', 'y'])"),
+            (Place::Check, "num_nonnulls(a, b) = 1"),
+            (Place::Check, "a IS NOT DISTINCT FROM b"),
+        ] {
+            assert_eq!(read(Postgres, place, text), Some(false), "{text}");
+        }
+        for (place, text) in [
+            (Place::Default, "strftime('%s', 'now')"),
+            (Place::Default, "lower(hex(randomblob(16)))"),
+            (Place::Default, "(datetime('now', 'localtime'))"),
+            (Place::Check, "json_valid(a)"),
+            (Place::Check, "a GLOB '[a-z]*'"),
+            (Place::Check, "typeof(a) = 'integer'"),
+        ] {
+            assert_eq!(read(Sqlite, place, text), Some(false), "{text}");
+        }
+        for engine in [Postgres, Sqlite] {
+            for text in [
+                "a BETWEEN 1 AND 10",
+                "a IN ('x', 'y')",
+                "a NOT IN (1, 2)",
+                "length(a) <= 10",
+                "a IS NULL OR b IS NOT NULL",
+                "(a IS NULL) <> (b IS NULL)",
+                "a NOT LIKE '%x%'",
+                "CASE WHEN a THEN b > 0 ELSE true END",
+            ] {
+                assert_eq!(
+                    read(engine, Place::Check, text),
+                    Some(false),
+                    "{engine:?} {text}"
+                );
+            }
+        }
     }
 }

@@ -7,7 +7,10 @@ use crate::classify::leading_keyword;
 use crate::ranges::statement_ranges;
 use crate::{Engine, RelationRef, quote_ident};
 
-#[expect(dead_code, reason = "the table writer that calls it comes next")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the table writer that calls it comes next")
+)]
 mod fragment;
 
 /// Postgres cuts a longer name without failing, so the index would get another name than asked.
@@ -283,6 +286,15 @@ pub enum DdlProblemKind {
     /// The type text goes on past the type, or does not start as one.
     #[error("This is more than a type. Use the other fields, or add it in the tab")]
     NotAType,
+    /// A check ends an expression with NOT NULL, which tests the whole of it.
+    #[error("NOT NULL here tests the whole expression. Write IS NOT NULL")]
+    CheckNotNull,
+    /// A default holds NOT NULL, which belongs to the column.
+    #[error("Use the nullable box for NOT NULL")]
+    DefaultNotNull,
+    /// A default is one word without quotes, which SQL reads as a column.
+    #[error("Text needs single quotes: 'abc'")]
+    BareWord,
 }
 
 /// The `CREATE INDEX` statement for `draft` on `engine`, or every problem with it at once in
