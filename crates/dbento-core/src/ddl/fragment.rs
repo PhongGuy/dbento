@@ -73,8 +73,9 @@ pub(super) fn check(engine: Engine, place: Place, text: &str) -> Result<Accepted
     }
 }
 
-/// Checks that `text` is a type and no more. The tokens alone rule out a clause, even a half one
-/// that our own text would complete, so a type the parser cannot read is still safe to write.
+/// Checks that `text` is a type and no more. The tokens alone rule out every clause that starts
+/// with a reserved word, even a half one that our own text would complete. STORAGE, COMPRESSION
+/// and OPTIONS are ordinary names too, so only the parser can tell those clauses from a type.
 fn check_type(
     engine: Engine,
     text: &str,
@@ -119,7 +120,8 @@ fn check_expression(
             DdlProblemKind::CheckNotNull
         });
     }
-    if default && matches!(tokens, [only] if only.is_bare_word()) {
+    let bare_word = matches!(tokens, [only] if only.is_bare_word());
+    if default && (bare_word || is_unquoted_date(engine, text)) {
         return Err(DdlProblemKind::BareWord);
     }
     Ok(Accepted {
@@ -146,6 +148,16 @@ fn has_postfix_not_null(tokens: &[Token<'_>]) -> bool {
         before = token.null_word();
     }
     false
+}
+
+/// Whether `text` is a date such as `2024-01-01`, which SQL subtracts to the number 2022.
+fn is_unquoted_date(engine: Engine, text: &str) -> bool {
+    let date = text.trim_matches(|c| is_space(engine, c)).as_bytes();
+    date.len() == 10
+        && date.iter().enumerate().all(|(i, byte)| match i {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 /// Whether SQLite takes these tokens as a default without brackets: one literal, or a sign and a
@@ -742,6 +754,11 @@ mod tests {
     }
 
     #[test]
+    fn a_clause_word_inside_brackets_is_part_of_the_type() {
+        assert_eq!(read(Postgres, Place::Type, "s.t(null)"), Some(false));
+    }
+
+    #[test]
     fn a_type_the_parser_cannot_read_is_left_to_the_server() {
         assert_eq!(read(Postgres, Place::Type, "t.a%type"), Some(true));
         assert_eq!(read(Postgres, Place::Type, "int foo bar"), Some(true));
@@ -858,6 +875,39 @@ mod tests {
             "'{}'::jsonb",
         ] {
             assert_eq!(read(Postgres, Place::Default, text), Some(false), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unquoted_date_as_a_default_needs_quotes() {
+        for engine in [Postgres, Sqlite] {
+            for text in ["2024-01-01", " 2024-12-31\n"] {
+                assert_eq!(
+                    refused(engine, Place::Default, text),
+                    Some(K::BareWord),
+                    "{engine:?} {text:?}"
+                );
+            }
+            for text in [
+                "'2024-01-01'",
+                "10 - 2 - 3",
+                "2024 - 1",
+                "2024 - 01 - 01",
+                "2024-01",
+                "2024-01-01-01",
+                "12024-01-01",
+            ] {
+                assert_eq!(
+                    read(engine, Place::Default, text),
+                    Some(false),
+                    "{engine:?} {text}"
+                );
+            }
+            assert_eq!(
+                read(engine, Place::Check, "2024-01-01"),
+                Some(false),
+                "{engine:?}"
+            );
         }
     }
 
