@@ -7,6 +7,9 @@ use crate::classify::leading_keyword;
 use crate::ranges::statement_ranges;
 use crate::{Engine, RelationRef, quote_ident};
 
+#[expect(dead_code, reason = "the table writer that calls it comes next")]
+mod fragment;
+
 /// Postgres cuts a longer name without failing, so the index would get another name than asked.
 const PG_NAME_BYTES: usize = 63;
 
@@ -211,8 +214,8 @@ pub enum DdlProblemKind {
     /// The name is empty.
     #[error("Give the index a name")]
     NoName,
-    /// The name holds a NUL character.
-    #[error("A name cannot hold a NUL character")]
+    /// The text holds a NUL character.
+    #[error("This cannot hold a NUL character")]
     Nul,
     /// The name is longer than Postgres keeps.
     #[error("This name is {bytes} bytes; Postgres cuts names after 63")]
@@ -250,6 +253,33 @@ pub enum DdlProblemKind {
     /// The finished text does not read as exactly one statement.
     #[error("The names here do not make one statement")]
     NotOneStatement,
+    /// The text is blank.
+    #[error("Fill this in")]
+    Empty,
+    /// The text is longer than a field takes.
+    #[error("This is longer than 16 KiB")]
+    TooLarge,
+    /// The text has no end to a quote or comment, or a character outside the language.
+    #[error("This leaves a quote or comment open, or holds a character SQL does not know")]
+    Unlexable,
+    /// The text holds a comment.
+    #[error("Leave comments out here")]
+    Comment,
+    /// The text holds a semicolon outside quotes.
+    #[error("A semicolon would end the statement")]
+    Semicolon,
+    /// The text closes a bracket it did not open, or leaves one open.
+    #[error("The brackets do not match")]
+    Brackets,
+    /// The text holds a comma outside quotes and brackets.
+    #[error("A comma outside brackets starts another item")]
+    Comma,
+    /// The text holds a query parameter.
+    #[error("A parameter cannot be used here")]
+    Parameter,
+    /// Some Postgres sessions would end a string of the text at another quote.
+    #[error("Write this text as E'...' with each backslash doubled")]
+    BackslashQuote,
 }
 
 /// The `CREATE INDEX` statement for `draft` on `engine`, or every problem with it at once in
