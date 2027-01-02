@@ -1,7 +1,7 @@
 //! A run that is told how its rows must print looks at the session's settings on its way, and says
 //! before it ends when they are others.
 use crate::support::{Relay, here, pg_spec, slow_my_spec, slow_pg_spec, until_event};
-use dbento_app::runner::{AppLimits, Command, Event, Runner, StatementEnd, spawn_on};
+use dbento_app::runner::{AppLimits, Command, Event, Runner, RunnerTuning, StatementEnd, spawn_on};
 use dbento_core::{PrintSettings, RelationRef};
 use std::time::{Duration, Instant};
 
@@ -157,21 +157,26 @@ async fn a_look_that_fails_adds_no_error() {
     assert_eq!(place(&seen, failed).1, 0, "{seen:?}");
 }
 
-/// Times to the first rows and to the end of a run of `sql`, whose park a Stop ends.
+/// Times to the first rows and to the end of a run of `sql`, whose park a Stop ends. As a tab does,
+/// it pulls again after each batch once the run has paused, since the pause is told only once.
 async fn timed(
     r: &Runner,
     run_id: u64,
     sql: &str,
     like: Option<PrintSettings>,
 ) -> (Duration, Duration) {
-    let (start, mut first) = (Instant::now(), None);
+    let (start, mut first, mut paused) = (Instant::now(), None, false);
     r.send(told(run_id, sql, 500, like));
     loop {
         let e = crate::support::next_event(&r.events()).await;
         assert!(!otherwise(&e), "the settings are unchanged");
         if matches!(e, Event::Batch { .. }) {
             first.get_or_insert_with(|| start.elapsed());
+            if paused {
+                r.send(Command::Pull { run_id });
+            }
         } else if let Event::Paused { run_id, .. } = e {
+            paused = true;
             r.send(Command::Pull { run_id });
         } else if let Event::ParkedAtCap { run_id, .. } = e {
             r.send(Command::Stop { run_id });
@@ -179,6 +184,19 @@ async fn timed(
             return (first.expect("rows"), start.elapsed());
         }
     }
+}
+
+/// Rows that come in small pieces fill several batches past the pause, and each takes a pull of its
+/// own: `timed` must not sit out the wait after which a run reads on by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_run_pulls_every_batch_up_to_its_cap() {
+    let (db, _dir, spec) = pg_spec("").await;
+    db.admin().await.batch_execute(SETUP).await.unwrap();
+    let r = spawn_on(&here(), spec);
+    // The server sends about 35 rows at once, and sleeps before the next ones.
+    let pieces = "SELECT * FROM big WHERE id % 35 > 0 OR pg_sleep(0.01) IS NOT NULL";
+    let (_, end) = timed(&r, 1, pieces, None).await;
+    assert!(end < RunnerTuning::default().idle_complete, "{end:?}");
 }
 
 /// The look travels with what a run sends anyway, so on a slow link it costs no wait of its own.
