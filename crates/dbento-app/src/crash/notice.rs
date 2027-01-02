@@ -17,7 +17,8 @@ use gpui_kit::{
 
 use super::files::{self, Claimed};
 use crate::confirm::{
-    ChoiceStyle, DIALOG_WIDTH, capped, capped_top, footer, frame, title_row, with_keys,
+    ChoiceStyle, DIALOG_WIDTH, capped, capped_top, enter_closes, footer, frame, title_row,
+    with_keys,
 };
 use crate::quit_save::Job;
 use crate::scroll::ScrollArea as _;
@@ -225,7 +226,7 @@ fn show_report(notice: &Entity<CrashNotice>, window: &mut Window, cx: &mut App) 
     let notice = notice.clone();
     window.defer(cx, move |window, cx| {
         window.open_dialog(cx, move |dialog, window, cx| {
-            let frame = frame(dialog, DIALOG_WIDTH, None, cx);
+            let frame = enter_closes(frame(dialog, DIALOG_WIDTH, None, cx));
             let (shown, notice) = (shown.clone(), notice.clone());
             capped(frame, capped_top(window), window, move |column, _, cx| {
                 column.child(report_view(&shown, &notice, cx))

@@ -1,19 +1,20 @@
 //! What a quit writes before the process ends: for each window still open the typed SQL as
-//! drafts, the history still queued, the layout and the state, then the settings and the AI
-//! limits. A closed window wrote its drafts and state before it went; its history is not waited
-//! for. It also removes the crash reports that were dealt with. Nothing is asked.
+//! drafts, the layout and the state, then the settings and the AI limits. Beside them, each on a
+//! thread of its own, the history of every window, a closed one's too: it wrote only its drafts
+//! and state before it went. Crash reports that were dealt with are removed. Nothing is asked.
 
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{AnyWindowHandle, App, Global, Subscription, WeakEntity};
 
 use crate::ai_settings;
 use crate::crash;
 use crate::exit;
+use crate::history;
 use crate::settings_store;
 use crate::shell::Shell;
 
@@ -88,8 +89,18 @@ fn save(cx: &mut App) {
     // for one than a session's end lasts, so it goes last and costs nothing else its time.
     jobs.extend(settings_store::quit_job(cx));
     jobs.extend(ai_settings::quit_jobs(cx));
-    if !run_bounded(jobs, keep_limit(after_close(cx))) {
+    // Collected after the windows' jobs, since making those queues the entries of statements
+    // still running.
+    let closed = after_close(cx);
+    let histories = history::quit_jobs(closed, cx);
+    let mut lanes = vec![jobs];
+    lanes.extend(histories.into_iter().map(|job| vec![job]));
+    let ended = run_lanes(lanes, keep_limit(closed));
+    if !ended[0] {
         report("the last changes were not all written before the app quit");
+    }
+    if ended[1..].contains(&false) {
+        report("the query history was not all written before the app quit");
     }
     exit::work_kept();
 }
@@ -98,8 +109,26 @@ fn save(cx: &mut App) {
 /// ended without a panic, which costs only its own job. False as well when the thread cannot
 /// start.
 pub fn run_bounded(jobs: Vec<Job>, limit: Duration) -> bool {
+    run_lanes(vec![jobs], limit) == [true]
+}
+
+/// `run_bounded` for each of `lanes`, all at once and under the one `limit`, so a lane that is
+/// stuck costs no other its time; how each ended, in order.
+pub fn run_lanes(lanes: Vec<Vec<Job>>, limit: Duration) -> Vec<bool> {
+    let start = Instant::now();
+    let running: Vec<_> = lanes.into_iter().map(start_lane).collect();
+    // An answer that came while an earlier lane was waited for counts, even past the limit.
+    let in_time = |ended: mpsc::Receiver<bool>| {
+        ended.recv_timeout(limit.saturating_sub(start.elapsed())) == Ok(true)
+    };
+    running.into_iter().map(in_time).collect()
+}
+
+// Starts `jobs` on a thread of their own, which says at the end whether none panicked. Without a
+// thread the sender is gone, and so reads as a failure.
+fn start_lane(jobs: Vec<Job>) -> mpsc::Receiver<bool> {
     let (done, ended) = mpsc::channel();
-    let helper = thread::Builder::new()
+    let _ = thread::Builder::new()
         .name("dbento-quit-save".into())
         .spawn(move || {
             // Each job owns what it writes, so one that breaks leaves nothing half done for the rest.
@@ -107,7 +136,7 @@ pub fn run_bounded(jobs: Vec<Job>, limit: Duration) -> bool {
             let failed = jobs.into_iter().filter_map(|job| (!ran(job)).then_some(()));
             let _ = done.send(failed.count() == 0);
         });
-    helper.is_ok() && ended.recv_timeout(limit) == Ok(true)
+    ended
 }
 
 /// Says `what` on stderr, which may be gone after a hangup: a failed print must not panic here.

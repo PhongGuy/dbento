@@ -42,9 +42,9 @@ fn ready() -> Stager {
     })
 }
 
-struct Open {
+pub(crate) struct Open {
     files: tempfile::TempDir,
-    win: AnyWindowHandle,
+    pub(crate) win: AnyWindowHandle,
     updates: Entity<Updates>,
 }
 fn open(cx: &mut TestAppContext, stager: Option<Stager>) -> Open {
@@ -348,6 +348,11 @@ fn open_with_notes(cx: &mut TestAppContext, notes: Notes) -> Open {
         win,
         updates,
     }
+}
+
+/// The app offering a release whose notes are loaded.
+pub(crate) fn with_notes(cx: &mut TestAppContext) -> Open {
+    open_with_notes(cx, notes_hook(Ok(Some(NOTES))))
 }
 
 #[gpui_kit::test]

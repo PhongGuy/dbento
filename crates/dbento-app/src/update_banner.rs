@@ -16,7 +16,7 @@ use gpui_kit::{
     Styled as _, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
+use crate::confirm::{DIALOG_WIDTH, dialog_top, enter_closes, footer, frame, title_row};
 use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
 use crate::theme;
@@ -217,7 +217,7 @@ fn whats_new_dialog(updates: Entity<Updates>, window: &mut Window, cx: &mut App)
                 .label("Close")
                 .h(px(32.))
                 .on_click(|_, window, cx| window.close_dialog(cx));
-            frame(dialog, DIALOG_WIDTH, None, cx)
+            enter_closes(frame(dialog, DIALOG_WIDTH, None, cx))
                 .margin_top(dialog_top(window))
                 .child(
                     v_flex()
