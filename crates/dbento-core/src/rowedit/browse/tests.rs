@@ -9,6 +9,7 @@ use super::{
     key_filter, keyset_fits, keyset_refusal,
 };
 use crate::CellRef;
+use crate::classify::mysql_steady;
 use crate::format::closes_unopened;
 use crate::rowedit::{EditColumn, EditTarget};
 use crate::{ColumnMeta, Engine, RelationRef};
@@ -1750,4 +1751,43 @@ fn a_mysql_filter_by_a_text_with_a_nul_is_accepted() {
     };
     assert!(next("a\0b").unwrap().contains("_utf8mb4 X'610062'"));
     assert_eq!(next("a\0\\b"), Err(unkeyable("title")));
+}
+
+/// The steady check counts SELECTs and calls, which is enough only while no filter reaches past
+/// its parentheses to add a table of its own.
+#[test]
+fn a_mysql_browse_is_steady_only_while_its_filter_names_no_other_table() {
+    let filtered = |filter: &str| browse_sql(&my(), &Browse::new(Some(filter.to_owned()), None));
+    for filter in ["n = 1", "n IN (1, 2) OR (title = 'a) UNION SELECT (')"] {
+        let sql = filtered(filter).unwrap();
+        assert!(mysql_steady(&sql), "{sql}");
+    }
+    for filter in [
+        "id IN (SELECT 1 UNION SELECT id FROM v)",
+        "id IN (TABLE v)",
+        "id IN (TABLE v UNION TABLE w)",
+        "EXISTS (WITH w AS (TABLE v) TABLE w)",
+        "EXISTS (WITH w(id) AS (VALUES ROW(1)) TABLE w)",
+        "id IN (SELECT a.id FROM v a JOIN w b)",
+        "id IN (SELECT a.id FROM v a STRAIGHT_JOIN w b)",
+        "id IN (SELECT v.id FROM v, w)",
+        "id IN (VALUES ROW(f(1)))",
+        "id IN (VALUES (f(1)))",
+    ] {
+        let sql = filtered(filter).unwrap();
+        assert!(!mysql_steady(&sql), "{sql}");
+    }
+    for filter in [
+        "1) UNION (TABLE v",
+        "1) UNION TABLE v UNION (TABLE v",
+        "1) ORDER BY (1",
+        "1); TABLE v; (1",
+        "n = '\\') UNION (TABLE v) -- '",
+        "n = \"\\\") UNION (TABLE v) -- \"",
+        "1) -- ",
+        "1) # ",
+        "1) /*",
+    ] {
+        assert!(filtered(filter).is_err(), "{filter}");
+    }
 }

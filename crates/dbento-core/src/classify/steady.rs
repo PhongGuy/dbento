@@ -3,8 +3,10 @@
 use super::unparsed::name_char;
 use super::{Lexeme, mysql_leading_keyword, mysql_lexemes};
 
-/// Whether `sql` reads one table and calls nothing by a name, so that no stored function runs in it.
-/// The table itself may still be a view that calls one. Anything unclear is not steady.
+/// Whether the browse `sql` calls nothing by a name and reads only its own table, so that no stored
+/// function runs in it. The table itself may still be a view that calls one.
+/// Only the text of a browse may be asked about: its filter stays inside its parentheses, where
+/// another table takes a SELECT or TABLE of its own. Anything unclear is not steady.
 pub(crate) fn mysql_steady(sql: &str) -> bool {
     // The session's sql_mode decides whether a backslash escapes, so both readings must hold.
     [true, false].into_iter().all(|e| calls_nothing(sql, e))
@@ -23,23 +25,11 @@ fn calls_nothing(sql: &str, backslash_escapes: bool) -> bool {
     let code = code.to_ascii_uppercase();
     let words = || code.split(|c| !name_char(c));
     let count = |word: &str| words().filter(|w| *w == word).count();
-    let others = ["TABLE", "UNION", "WITH", "JOIN", "STRAIGHT_JOIN"];
     mysql_leading_keyword(&code) == "SELECT"
         && count("SELECT") == 1
         && count("FROM") == 1
-        && others.iter().all(|word| count(word) == 0)
-        && one_source(&code)
+        && count("TABLE") == 0
         && code.match_indices('(').all(|(at, _)| groups(&code[..at]))
-}
-
-/// Whether no comma stands between FROM and the clause after the table.
-fn one_source(code: &str) -> bool {
-    let spaced = code.replace(',', " , ");
-    let mut source = spaced
-        .split(|c| !name_char(c) && c != ',')
-        .skip_while(|word| *word != "FROM")
-        .take_while(|word| !["WHERE", "ORDER", "LIMIT"].contains(word));
-    !source.any(|word| word == ",")
 }
 
 /// Whether a parenthesis after `before` groups or lists, and is not the one of a call.
@@ -107,8 +97,6 @@ mod tests {
             "TABLE v",
             "SELECT * FROM t UNION TABLE v",
             "WITH v AS (SELECT 1) SELECT * FROM t",
-            "SELECT * FROM t JOIN v",
-            "SELECT * FROM t, v",
             "SELECT 1",
             "(SELECT * FROM t)",
             "SET time_zone = 'x'",
