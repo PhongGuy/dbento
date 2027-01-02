@@ -1604,6 +1604,13 @@ fn note_complete(looks: Option<&PrintLooks>) {
     }
 }
 
+/// Notes for the script's looks that the session is closed on unread rows, by Dbento if `own`.
+fn note_close(looks: Option<&PrintLooks>, own: bool) {
+    if let Some(looks) = looks {
+        looks_of(looks).let_go = own;
+    }
+}
+
 /// `finish` without what the end means for the statement's fate.
 async fn read_to_end(
     u: &mut Unread,
@@ -1653,10 +1660,8 @@ async fn read_to_end(
                 *phase = Phase::Stopping;
                 *left = cancel.wait + CAP_WAIT_MAX;
             }
-            read @ (Read::TimedOut | Read::Broke) => {
-                if let (Read::TimedOut, Some(looks)) = (read, &looks) {
-                    looks_of(looks).let_go = true;
-                }
+            Read::TimedOut | Read::Broke => {
+                note_close(looks.as_ref(), matches!(read, Read::TimedOut));
                 end_session(owed, abort);
                 return End::Lost;
             }
@@ -1683,6 +1688,7 @@ async fn read_to_end(
     if matches!(read, Read::Ended) {
         return End::Ended;
     }
+    note_close(looks.as_ref(), stopped || matches!(read, Read::TimedOut));
     end_session(owed, abort);
     if stopped { End::Stopped } else { End::Lost }
 }
@@ -1794,7 +1800,23 @@ fn server_ended(e: &tokio_postgres::Error) -> bool {
 /// assignment cast, operator-family operator or support function in the database counts.
 /// So does any domain CHECK whose stored tree has a number that is the oid of a volatile
 /// function or of an operator over one, since coercion into a domain is unnamed too.
+///
+/// The second column asks only whether a setting may change, so it forgives volatile casts,
+/// operators and support functions written in C: extensions leave theirs unmarked, which would
+/// fail every read. A domain CHECK is not forgiven, since it may call `set_config` itself.
 const READ_CHECK_SQL: &str = "
+SELECT r.ok AND w.found = 0, r.ok AND w.found = w.native
+FROM (SELECT count(*) AS found,
+             count(*) FILTER (WHERE l.lanname IN ('c', 'internal')) AS native
+      FROM (SELECT c.castfunc FROM pg_catalog.pg_cast c WHERE c.castcontext IN ('i', 'a')
+            UNION ALL
+            SELECT x.oprcode FROM pg_catalog.pg_amop a
+              JOIN pg_catalog.pg_operator x ON x.oid = a.amopopr
+            UNION ALL
+            SELECT a.amproc FROM pg_catalog.pg_amproc a) u(f)
+        JOIN pg_catalog.pg_proc q ON q.oid = u.f
+        JOIN pg_catalog.pg_language l ON l.oid = q.prolang
+      WHERE q.provolatile = 'v') w, (
 SELECT NOT EXISTS (
     SELECT FROM unnest($1::text[], $2::text[]) AS f(s, n),
       LATERAL (SELECT array_agg(oid) AS nss FROM pg_catalog.pg_namespace WHERE nspname = ANY (
@@ -1834,14 +1856,6 @@ AND NOT EXISTS (
     SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     WHERE p.proname = ANY ($9::text[]) AND n.nspname = ANY (pg_catalog.current_schemas(true))
       AND p.provolatile = 'v')
-AND NOT EXISTS (SELECT FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc q ON q.oid = c.castfunc
-                WHERE c.castcontext IN ('i', 'a') AND q.provolatile = 'v')
-AND NOT EXISTS (SELECT FROM pg_catalog.pg_amop a
-                  JOIN pg_catalog.pg_operator x ON x.oid = a.amopopr
-                  JOIN pg_catalog.pg_proc q ON q.oid = x.oprcode
-                WHERE q.provolatile = 'v')
-AND NOT EXISTS (SELECT FROM pg_catalog.pg_amproc a JOIN pg_catalog.pg_proc q ON q.oid = a.amproc
-                WHERE q.provolatile = 'v')
 AND NOT EXISTS (
     SELECT FROM pg_catalog.pg_constraint c,
          pg_catalog.regexp_matches(c.conbin::text, '\\d+', 'g') AS m(t),
@@ -1850,7 +1864,7 @@ AND NOT EXISTS (
     WHERE c.contype = 'c' AND c.contypid <> 0
       AND (EXISTS (SELECT FROM pg_catalog.pg_proc q WHERE q.oid = y.o AND q.provolatile = 'v')
         OR EXISTS (SELECT FROM pg_catalog.pg_operator x JOIN pg_catalog.pg_proc q ON q.oid = x.oprcode
-                   WHERE x.oid = y.o AND q.provolatile = 'v')))";
+                   WHERE x.oid = y.o AND q.provolatile = 'v'))) AS ok) r";
 
 /// The block state the server reported in its last ReadyForQuery.
 fn block_state(client: &Client) -> TxnState {
@@ -1860,28 +1874,39 @@ fn block_state(client: &Client) -> TxnState {
 /// What a statement classified as a read may do. Inside an open block close never commits, so
 /// the check, whose failure would abort the user's transaction, is never sent; elsewhere
 /// `nothing_volatile` decides. The state is read when this is called, so a prepare joined with
-/// the returned future cannot move it first.
+/// the returned future cannot move it first. Also tells whether the read is known to leave the
+/// session's settings alone.
 fn read_effect<'a>(
     client: &'a Client,
     check: &'a ReadCheckState,
     reach: Option<PgReach>,
-) -> impl Future<Output = Effect> + 'a {
+) -> impl Future<Output = (Effect, bool)> + 'a {
     let state = block_state(client);
     async move {
         match state {
-            TxnState::Open => Effect::InBlock,
-            TxnState::Idle if nothing_volatile(client, check, reach).await => Effect::None,
-            TxnState::Idle | TxnState::Failed | TxnState::Unknown => Effect::MayWrite,
+            TxnState::Open => (Effect::InBlock, false),
+            TxnState::Idle => match nothing_volatile(client, check, reach).await {
+                (true, steady) => (Effect::None, steady),
+                (false, steady) => (Effect::MayWrite, steady),
+            },
+            TxnState::Failed | TxnState::Unknown => (Effect::MayWrite, false),
         }
     }
 }
 
 /// Runs `READ_CHECK_SQL` for `reach`, preparing it on first use; anything but a proof of no
-/// volatile object, including a statement the parser could not walk, is false.
-async fn nothing_volatile(client: &Client, check: &ReadCheckState, reach: Option<PgReach>) -> bool {
+/// volatile object, including a statement the parser could not walk, is false. The second answer
+/// forgives what the second column of the check does.
+async fn nothing_volatile(
+    client: &Client,
+    check: &ReadCheckState,
+    reach: Option<PgReach>,
+) -> (bool, bool) {
     // Even a read that names nothing can reach an implicit cast or implied operator, so
     // every read is checked.
-    let Some(reach) = reach else { return false };
+    let Some(reach) = reach else {
+        return (false, false);
+    };
     let cache = &check.statement;
     let cached = cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let statement = match cached {
@@ -1894,7 +1919,7 @@ async fn nothing_volatile(client: &Client, check: &ReadCheckState, reach: Option
                 let mut slot = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 slot.get_or_insert(statement).clone()
             }
-            Err(_) => return false,
+            Err(_) => return (false, false),
         },
     };
     let split =
@@ -1906,8 +1931,11 @@ async fn nothing_volatile(client: &Client, check: &ReadCheckState, reach: Option
     let attrs = reach.attrs;
     let params: [&(dyn ToSql + Sync); 9] = [&fs, &fns, &os, &ons, &rs, &rns, &ts, &tns, &attrs];
     match client.query(&statement, &params).await {
-        Ok(rows) => rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()) == Some(true),
-        Err(_) => false,
+        Ok(rows) => {
+            let holds = |i| rows.first().and_then(|r| r.try_get(i).ok()) == Some(true);
+            (holds(0), holds(1))
+        }
+        Err(_) => (false, false),
     }
 }
 
@@ -2349,11 +2377,6 @@ impl Driver for PgDriver {
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
             (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sent));
-        // A function named may belie its label, so a statement that calls one proves nothing.
-        let called = reach
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map(|r| r.funcs.len());
         // The wrapper travels alone, before the user's text: its SELECT takes the snapshot,
         // so the statement cannot make the transaction read-write. It is owed from before
         // it is sent, so any failure after this point ends it.
@@ -2376,7 +2399,7 @@ impl Driver for PgDriver {
         };
         // Prepare runs nothing and rejects multi-statement text, so a failure ends the script
         // before any of the statement's effects.
-        let (prepared, effect) = match reach {
+        let (prepared, (effect, steady)) = match reach {
             Some(reach) => {
                 futures_util::future::join(
                     script.client.prepare(&sent),
@@ -2384,19 +2407,19 @@ impl Driver for PgDriver {
                 )
                 .await
             }
-            None if script.read_only => (script.client.prepare(&sent).await, Effect::None),
+            None if script.read_only => (script.client.prepare(&sent).await, (Effect::None, false)),
             None => {
                 let effect = match class.block_end {
                     Some(BlockEnd::Commit) => Effect::EndsBlock,
                     Some(BlockEnd::Rollback | BlockEnd::RollbackTo) => Effect::RollsBack,
                     None => Effect::MayWrite,
                 };
-                (script.client.prepare(&sent).await, effect)
+                (script.client.prepare(&sent).await, (effect, false))
             }
         };
         script.current_effect = effect;
         if let Some(looks) = &script.looks {
-            looks_of(looks).steady = effect == Effect::None && called == Some(0);
+            looks_of(looks).steady = steady;
         }
         match prepared {
             Ok(statement) => {
