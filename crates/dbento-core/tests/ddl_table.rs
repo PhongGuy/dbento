@@ -173,3 +173,12 @@ fn only_the_blanks_every_server_skips_are_cut() {
         );
     }
 }
+
+#[test]
+fn a_refused_not_null_says_how_to_keep_null_out() {
+    // `a > 0 IS NOT NULL` would let -1 in, so the message shows the two tests apart.
+    assert_eq!(
+        K::CheckNotNull.to_string(),
+        "NOT NULL here tests the whole expression. Write it apart: a > 0 AND a IS NOT NULL"
+    );
+}

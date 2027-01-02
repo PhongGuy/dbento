@@ -336,7 +336,7 @@ pub enum DdlProblemKind {
     #[error("This is more than a type. Use the other fields, or add it in the tab")]
     NotAType,
     /// A check ends an expression with NOT NULL, which tests the whole of it.
-    #[error("NOT NULL here tests the whole expression. Write IS NOT NULL")]
+    #[error("NOT NULL here tests the whole expression. Write it apart: a > 0 AND a IS NOT NULL")]
     CheckNotNull,
     /// A default holds NOT NULL, which belongs to the column.
     #[error("Use the nullable box for NOT NULL")]
