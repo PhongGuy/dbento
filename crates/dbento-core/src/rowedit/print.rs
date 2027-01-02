@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// How long `PrintCheck::alike` waits for an answer that follows rows already read.
-const ANSWER_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// The session settings that shape the text of keys and values.
 #[non_exhaustive]
@@ -46,6 +46,8 @@ pub(crate) struct Looks {
     pub(crate) completed: bool,
     /// Dbento itself closed the connection on the unread rest.
     pub(crate) let_go: bool,
+    /// Steady, on an engine where that alone answers for the rows however their statement ends.
+    pub(crate) sure: bool,
 }
 
 impl PrintCheck {
@@ -55,11 +57,7 @@ impl PrintCheck {
 
     /// Whether the settings are known to differ, or not to be known, once the rows begin.
     pub fn differs(&self) -> bool {
-        let looks = lock(&self.looks);
-        looks
-            .before
-            .as_ref()
-            .is_some_and(|s| !self.fits(s.as_ref()))
+        self.differs_in(&lock(&self.looks))
     }
 
     /// Whether every row is known to print as expected once the rows begin.
@@ -77,6 +75,9 @@ impl PrintCheck {
             if looks.before.is_none() {
                 return true;
             }
+            if looks.sure {
+                return steady;
+            }
             (looks.after.take(), looks.let_go)
         };
         let Some(after) = after.filter(|_| !let_go) else {
@@ -87,6 +88,21 @@ impl PrintCheck {
         matches!(found, Ok(Ok(found)) if self.fits(found.as_ref()))
             && !self.differs()
             && (completed || steady)
+    }
+
+    /// Whether only a second look can still tell, and none was sent.
+    pub(crate) fn wants_look(&self) -> bool {
+        let looks = lock(&self.looks);
+        looks.before.is_some() && !looks.sure && looks.after.is_none() && !self.differs_in(&looks)
+    }
+
+    /// As `alike`, for a second look that `found` this.
+    pub(crate) fn alike_as(&self, found: Option<&PrintSettings>) -> bool {
+        self.fits(found) && !self.differs()
+    }
+
+    fn differs_in(&self, looks: &Looks) -> bool {
+        (looks.before.as_ref()).is_some_and(|s| !self.fits(s.as_ref()))
     }
 
     fn fits(&self, found: Option<&PrintSettings>) -> bool {

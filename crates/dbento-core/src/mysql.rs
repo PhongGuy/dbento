@@ -33,12 +33,12 @@ use crate::ca::CaPem;
 use crate::classify::{
     MissingTarget, mysql_broke_before_the_tail, mysql_changes_settings, mysql_classification,
     mysql_counts_rows, mysql_missing_target, mysql_refusal_ran_nothing,
-    mysql_sets_next_transaction, mysql_table_locks, mysql_unparsable_text,
+    mysql_sets_next_transaction, mysql_steady, mysql_table_locks, mysql_unparsable_text,
     mysql_wraps_more_than_a_read,
 };
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
-use crate::rowedit::{EditValue, Param};
+use crate::rowedit::{ANSWER_WAIT, EditValue, Param, PrintLooks, PrintSettings, looks_of};
 use crate::session::withheld::{because, first_flagged};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, ConnectReason, DRAIN_CAP, Driver, ExecuteError,
@@ -87,6 +87,8 @@ pub(crate) struct MysqlDriver {
     opened_on: Option<String>,
     /// The warning count the last bound statement's OK packet reported.
     last_warnings: u16,
+    /// What the next script notes of its settings, when it is asked to.
+    looks: Option<PrintLooks>,
 }
 
 /// What holds a read-only session's statements. Fixed at connect.
@@ -128,6 +130,7 @@ pub(crate) struct MysqlScript {
     /// writable session has only the prepare to tell what the text does.
     refuses_unprepared: bool,
     server: ServerInfo,
+    looks: Option<PrintLooks>,
 }
 
 /// A running statement, holding the session's connection until it is dropped.
@@ -705,6 +708,8 @@ struct Slot {
     unanswered: bool,
     /// Set by `close`; see `MysqlDriver::later_lost`.
     later_lost: Arc<AtomicBool>,
+    /// The session's print settings as last seen; None once a statement may have changed them.
+    printing: Option<PrintSettings>,
 }
 
 impl Slot {
@@ -726,6 +731,7 @@ impl Slot {
             end_unseen: Arc::default(),
             unanswered: false,
             later_lost: Arc::default(),
+            printing: None,
         }
     }
 
@@ -1044,6 +1050,7 @@ impl MysqlDriver {
             resets_timeout: read_only,
             refuses_unprepared: false,
             server: self.server,
+            looks: self.looks.take(),
         }
     }
 
@@ -1173,7 +1180,40 @@ impl MysqlDriver {
     /// request does; rows come from the text protocol, so every cell is bytes or NULL. It is a
     /// statement of its own generation, so the timeout and cancel stop it as they stop a query.
     pub(crate) async fn catalog(&mut self, sql: &str) -> Result<Vec<Row>, IntrospectError> {
-        Ok(self.ask(sql.to_owned(), Vec::new()).await?.rows)
+        // Dbento's own reads change no setting, so what was known before one still holds.
+        let known = lock(&self.shared).printing.take();
+        let rows = self.ask(sql.to_owned(), Vec::new()).await?.rows;
+        lock(&self.shared).printing = known;
+        Ok(rows)
+    }
+
+    /// Has the next script note whether its settings are as expected.
+    pub(crate) fn look_at_print(&mut self) -> PrintLooks {
+        Arc::clone(self.looks.insert(Arc::default()))
+    }
+
+    /// Reads the settings that shape printed text, those an apply session takes on first, and
+    /// remembers them until a statement may change one.
+    pub(crate) async fn print_settings(&mut self) -> Result<PrintSettings, IntrospectError> {
+        let rows = self.catalog(PRINT_SQL).await?;
+        let row = rows.first().ok_or_else(|| IntrospectError::Unexpected {
+            message: "the session settings are missing".to_owned(),
+        })?;
+        let found = print_settings_of(row)?;
+        lock(&self.shared).printing = Some(found.clone());
+        Ok(found)
+    }
+
+    /// The settings behind a settled result; None when the server does not tell them. A cancel
+    /// meant for the result may meet the first question, so it is asked again.
+    pub(crate) async fn look_behind(&mut self) -> Option<PrintSettings> {
+        let asked = async {
+            match self.print_settings().await {
+                Ok(found) => Some(found),
+                Err(_) => self.print_settings().await.ok(),
+            }
+        };
+        tokio::time::timeout(ANSWER_WAIT, asked).await.ok()?
     }
 
     /// As `catalog`, with `params` bound as text (binary protocol); select only text columns.
@@ -1320,6 +1360,7 @@ impl MysqlDriver {
         command: bool,
     ) -> Result<Answer, ExecuteError> {
         let cancel = &self.cancel;
+        lock(&self.shared).printing = None;
         let Some(g) = cancel.begin().await else {
             return Err(ExecuteError::Cancelled);
         };
@@ -1565,6 +1606,7 @@ impl Driver for MysqlDriver {
             fold_names,
             opened_on,
             last_warnings: 0,
+            looks: None,
         })
     }
 
@@ -1671,6 +1713,36 @@ impl Driver for MysqlDriver {
             cancel.end();
             return Err(closing(&script.shared, ExecuteError::SessionClosed));
         };
+        // Rows of an open block never take a save, so nothing is looked at there.
+        let looks = (script.looks.take()).filter(|_| script.transaction_state() == TxnState::Idle);
+        let known = lock(&script.shared).printing.take();
+        if let Some(looks) = &looks {
+            let before = match known {
+                Some(known) => Some(known),
+                None => match unless_abandoned(&cancel, g, look(conn)).await {
+                    None => {
+                        drop(held);
+                        return Err(abandoned_error(&script.shared, &cancel, g));
+                    }
+                    Some(Err(e)) if e.is_fatal() => {
+                        return Err(
+                            failed(&script.shared, &script.door, &cancel, g, held, &e).await
+                        );
+                    }
+                    Some(found) => found.ok().flatten(),
+                },
+            };
+            // A stop that met the look was meant for the statement, which then is not sent.
+            if let Some(stop) = cancel.stopped(g) {
+                cancel.end();
+                lock(&script.shared).held = Some(Held::Idle(held));
+                return Err(stop.error());
+            }
+            let sure = before.is_some() && mysql_steady(&sql);
+            lock(&script.shared).printing = before.clone().filter(|_| sure);
+            let mut looks = looks_of(looks);
+            (looks.steady, looks.sure, looks.before) = (sure, sure, Some(before));
+        }
         // A parked result may wait on the client for long, so the server must not time out
         // writing its next row: net_write_timeout is raised to an hour, once until a user SET.
         let raise = limits.on_truncate == OnTruncate::Park
@@ -2814,6 +2886,31 @@ fn unprepared() -> ExecuteError {
 /// 1295 (the statement cannot be prepared) on text the splitter sees as exactly one statement.
 fn prepare_refused(code: u16, sql: &str) -> bool {
     code != 1792 && (code != 1295 || crate::ranges::statement_ranges(Engine::Mysql, sql).len() != 1)
+}
+
+/// How many of `PRINT_SETTINGS`, from the first, an apply session takes on.
+pub(crate) const MY_PINNED: usize = 2;
+const PRINT_SETTINGS: [&str; 3] = ["time_zone", "sql_mode", "character_set_results"];
+const PRINT_SQL: &str =
+    "SELECT @@SESSION.time_zone, @@SESSION.sql_mode, @@SESSION.character_set_results";
+
+/// The settings in the row `PRINT_SQL` answers; a NULL, which only the last may be, reads as empty.
+fn print_settings_of(row: &Row) -> Result<PrintSettings, IntrospectError> {
+    let value = |(ix, name): (usize, &&str)| {
+        Ok((
+            (*name).to_owned(),
+            catalog::cell(row, ix)?.unwrap_or_default(),
+        ))
+    };
+    let values = PRINT_SETTINGS.iter().enumerate().map(value);
+    let values = values.collect::<Result<_, IntrospectError>>()?;
+    Ok(PrintSettings { values })
+}
+
+/// The print settings of `conn`, at rest; None when the answer does not read.
+async fn look(conn: &mut Conn) -> mysql_async::Result<Option<PrintSettings>> {
+    let row = conn.query_first::<Row, _>(PRINT_SQL).await?;
+    Ok(row.and_then(|row| print_settings_of(&row).ok()))
 }
 
 /// Takes the slot's connection at rest; `settle` has already finished any read or drain.
@@ -4075,6 +4172,7 @@ mod tests {
             end_unseen: Arc::default(),
             unanswered: false,
             later_lost: Arc::default(),
+            printing: None,
         }))
     }
 
@@ -5167,6 +5265,7 @@ mod tests {
             fold_names: false,
             opened_on: None,
             last_warnings: 0,
+            looks: None,
             fence: Fence::Lock,
         }
     }

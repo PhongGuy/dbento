@@ -1,5 +1,5 @@
 //! A script tells whether its rows print under the settings their table was described under.
-use crate::support::{Cell, PgFixture, my_fixtures, pg_fixture, run, sqlite_fixture};
+use crate::support::{Cell, PgFixture, pg_fixture, run, sqlite_fixture};
 use dbento_core::{ExecuteError, Limits, PrintSettings, Session, SessionOptions};
 use std::time::Duration;
 
@@ -238,7 +238,7 @@ async fn steadies(s: &mut Session, like: &PrintSettings, sql: &str, steady: bool
 
 /// A script that asks for no look is not looked at, and neither is an engine without one.
 #[tokio::test]
-async fn only_postgres_looks_and_only_when_asked() {
+async fn a_script_is_looked_at_only_when_asked_and_never_on_sqlite() {
     let (_fx, mut s, like) = described().await;
     let check = s.check_print(like.clone()).unwrap();
     run(&mut s, "SELECT * FROM t", Limits::default()).await;
@@ -250,9 +250,4 @@ async fn only_postgres_looks_and_only_when_asked() {
     assert!(lite.target("t").await.print_settings().is_empty());
     let mut s = lite.session(SessionOptions::default()).await;
     assert!(s.check_print(like).is_none());
-    for (what, my) in my_fixtures("").await {
-        my.exec("CREATE TABLE t(id int PRIMARY KEY)").await;
-        let like = my.target("t").await.print_settings();
-        assert!(like.is_empty(), "{what}");
-    }
 }

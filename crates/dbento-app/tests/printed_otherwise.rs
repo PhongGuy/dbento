@@ -1,6 +1,6 @@
 //! A run that is told how its rows must print looks at the session's settings on its way, and says
 //! before it ends when they are others.
-use crate::support::{Relay, here, pg_spec, slow_pg_spec, until_event};
+use crate::support::{Relay, here, pg_spec, slow_my_spec, slow_pg_spec, until_event};
 use dbento_app::runner::{AppLimits, Command, Event, Runner, StatementEnd, spawn_on};
 use dbento_core::{PrintSettings, RelationRef};
 use std::time::{Duration, Instant};
@@ -31,7 +31,9 @@ fn otherwise(e: &Event) -> bool {
 }
 /// The settings `t` is described under now.
 async fn described(r: &Runner) -> PrintSettings {
-    let rel = RelationRef::new("public", "t");
+    described_as(r, RelationRef::new("public", "t")).await
+}
+async fn described_as(r: &Runner, rel: RelationRef) -> PrintSettings {
     r.send(Command::Target { rel });
     let (seen, _) = until_event(&r.events(), |e| matches!(e, Event::Target { .. })).await;
     match seen.into_iter().last() {
@@ -202,5 +204,48 @@ async fn the_look_costs_no_round_trip() {
         println!("{sql}: first row and end, without {without:?}, with {with:?}");
         assert!(with.0 < without.0 + TRIP / 2, "{sql}: the first row waits");
         assert!(with.1 < without.1 + TRIP / 2, "{sql}: the end waits");
+    }
+}
+
+/// On MySQL a look is a request of its own, so a table that cannot change a setting is not looked
+/// at once it was described: not as it opens, nor on a refresh, nor for its next page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steady_mysql_table_costs_no_round_trip() {
+    const TRIP: Duration = Duration::from_millis(50);
+    let big = "CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3); \
+        CREATE TABLE big(id int PRIMARY KEY, pad varchar(200)); \
+        INSERT INTO big WITH RECURSIVE g(n) AS \
+            (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1000) \
+        SELECT a.n * 1000 + b.n, repeat('x', 200) FROM g a JOIN g b ON b.n <= 20;";
+    for db in [
+        dbento_testkit::mysql_db().await,
+        dbento_testkit::mariadb_db().await,
+    ] {
+        db.scalar(big).await;
+        let (_dir, spec, _relay) = slow_my_spec(&db, TRIP / 2).await;
+        let r = spawn_on(&here(), spec);
+        let rel = RelationRef::new(db.database(), "t");
+        let mut run_id = 0;
+        for sql in [
+            TABLE,
+            "SELECT * FROM big ORDER BY id",
+            "SELECT * FROM big WHERE (id) > ('1500') ORDER BY id",
+        ] {
+            let mut best = [(Duration::MAX, Duration::MAX); 2];
+            for (looks, best) in best.iter_mut().enumerate() {
+                let like = described_as(&r, rel.clone()).await;
+                for _ in 0..4 {
+                    run_id += 1;
+                    let like = (looks == 1).then(|| like.clone());
+                    let took = timed(&r, run_id, sql, like).await;
+                    *best = (best.0.min(took.0), best.1.min(took.1));
+                }
+            }
+            let [without, with] = best;
+            let what = format!("{:?}, {sql}", db.flavor());
+            println!("{what}: first row and end, without {without:?}, with {with:?}");
+            assert!(with.0 < without.0 + TRIP / 2, "{what}: the first row waits");
+            assert!(with.1 < without.1 + TRIP / 2, "{what}: the end waits");
+        }
     }
 }
